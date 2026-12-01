@@ -188,7 +188,8 @@ steps:
   implement:
     prompt: Implement the requested change.
     quality_gates:
-      - command: cargo test
+      - command: ./scripts/test-workspace.sh
+        covers: ["cargo test --workspace"]
       - command: cargo clippy
         timeout: 10m
     if:
@@ -201,6 +202,8 @@ steps:
 ```
 
 每个条目都必须包含非空白的 `command`，并且可以使用常规的秒数、`m` 或 `h` 语法指定一个正的 `timeout`。命令会在提示尝试成功后按顺序运行，包括最后一个步骤，并在首次失败时停止。退出码为零，且未超时、未收到信号时，视为通过。已跳过的步骤、失败的提示尝试，以及被 `if.no-file-changes: retry` 丢弃的尝试都不会运行门禁。只有门禁通过后，才会应用待执行的 `if.file-changed` 和 `if.head-changed` 转移。
+
+可用 `covers` 告知代理哪些最终检查由门禁在该步骤的工作目录中完成。上例中的脚本会运行 `cargo test --workspace`，代理在开发时仍可运行针对性的测试。每一项都以原文传入提示，cruise 仅执行门禁的 `command`。
 
 门禁失败时，会先重试同一个提示步骤，再应用其正常转移。下一次提示会收到经过清理且长度受限的命令输出片段，并将其作为不可信数据处理。门禁输出不会替换 `{prev.*}`。
 

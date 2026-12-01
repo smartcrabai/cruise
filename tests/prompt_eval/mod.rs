@@ -238,6 +238,13 @@ fn setup_workspace(c: &Case, work: &Path) -> Result<()> {
         git(&["init", "-q"], work)?;
         git(&["add", "-A"], work)?;
         fixture_commit(work, "fixture")?;
+        if c.id == "tdd-consolidate-contracts" {
+            fs::write(
+                work.join("src/lib.rs"),
+                "pub fn add(a: i32, b: i32) -> Option<i32> {\n    Some(a.wrapping_add(b))\n}\n",
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if c.id == "create-pr" {
             fs::copy(
                 root().join("tests/prompt_eval/fixtures/addition/src/lib.rs"),
@@ -869,23 +876,21 @@ fn write_results(report: &Path, results: &[Trial]) -> Result<Vec<String>> {
     Ok(failed)
 }
 
-async fn trial_inner(
+fn prepare_trial_prompt(
     row: &Row,
     base: Option<&str>,
-    s: &Settings,
-    record: &mut Trial,
-) -> Result<()> {
+    source_root: &Path,
+    work: &Path,
+) -> Result<(String, ToolPolicy, PermissionMode)> {
     let c = &row.case;
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let work = dir.path();
-    setup_workspace(c, work)?;
-    let candidate_content = read_source_at(&s.source_root, source(c)?, None)?;
+    let candidate_content = read_source_at(source_root, source(c)?, None)?;
     let (candidate_template, step, mut config) = template(c, &candidate_content)?;
-    let template = if let Some(sha) = base {
-        let content = read_source_at(&s.source_root, source(c)?, Some(sha))?;
-        template(c, &content)?.0
+    let (template, prompt_step) = if let Some(sha) = base {
+        let content = read_source_at(source_root, source(c)?, Some(sha))?;
+        let (text, base_step, _) = template(c, &content)?;
+        (text, base_step)
     } else {
-        candidate_template
+        (candidate_template, step.clone())
     };
     let mut vars = VariableStore::new(String::new());
     vars.set_artifacts_root(work.to_path_buf());
@@ -914,8 +919,15 @@ async fn trial_inner(
             prompt_render::render_plan_template(&template, &mut vars, &config, &plan_path, false)
                 .map_err(|e| e.to_string())?
         }
-        "step" => prompt_render::assemble_step_prompt(&template, &vars, allow_commit, &policy)
-            .map_err(|e| e.to_string())?,
+        "step" => {
+            let mut prompt =
+                prompt_render::assemble_step_prompt(&template, &vars, allow_commit, &policy)
+                    .map_err(|e| e.to_string())?;
+            if let Some(gates) = prompt_step.and_then(|step| step.quality_gates) {
+                prompt_render::append_gate_coverage(&mut prompt, &gates);
+            }
+            prompt
+        }
         "pr" => prompt_render::render_pr_template(
             &template,
             &mut vars,
@@ -935,6 +947,20 @@ async fn trial_inner(
         }
         _ => return Err("invalid renderer".into()),
     };
+    Ok((prompt, policy, permission))
+}
+
+async fn trial_inner(
+    row: &Row,
+    base: Option<&str>,
+    s: &Settings,
+    record: &mut Trial,
+) -> Result<()> {
+    let c = &row.case;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let work = dir.path();
+    setup_workspace(c, work)?;
+    let (prompt, policy, permission) = prepare_trial_prompt(row, base, &s.source_root, work)?;
     let artifact = s
         .report
         .join("trials")
@@ -955,7 +981,7 @@ async fn trial_inner(
     .await?;
     record.notices = notices;
     let output = match c.output.as_str() {
-        "plan_file" => plan_output(&plan_path, stdout, &mut record.output_source),
+        "plan_file" => plan_output(&work.join("plan.md"), stdout, &mut record.output_source),
         "workspace_diff" => workspace_diff(work)?,
         _ => stdout,
     };
@@ -1009,6 +1035,7 @@ fn set_case_variables(c: &Case, vars: &mut VariableStore) {
     for (name, value) in &c.vars {
         match value {
             Var::Text(value) if name == "input" => vars.set_input(value.clone()),
+            Var::Text(value) if name == "prev.output" => vars.set_prev_output(Some(value.clone())),
             Var::Text(value) => vars.set_named_value(name, value.clone()),
             Var::File { file } => vars.set_named_file(name, root().join(file)),
         }
@@ -1173,6 +1200,28 @@ fn step_context_preserves_instruction_and_feedback_order() -> TestResult {
             prompt_render::COMMIT_GUARD_PROMPT_NOTICE
         )
     );
+    Ok(())
+}
+
+#[test]
+fn consolidate_case_delivers_the_joined_review() -> TestResult {
+    let row = select_rows(&load()?, None)
+        .into_iter()
+        .find(|row| row.id == "tdd-consolidate-contracts")
+        .ok_or("missing consolidate case")?;
+    let work = tempfile::tempdir()?;
+    let (prompt, _, _) = prepare_trial_prompt(&row, None, &root(), work.path())?;
+    let (_, findings) = prompt
+        .split_once("<parallel-findings>")
+        .ok_or("missing findings")?;
+    let (findings, _) = findings
+        .split_once("</parallel-findings>")
+        .ok_or("missing end of findings")?;
+    let joined: serde_json::Value = serde_json::from_str(findings)?;
+    let review = joined["review"]["output"]
+        .as_str()
+        .ok_or("missing review output")?;
+    assert!(review.contains("### REV-1") && review.contains("### REV-2"));
     Ok(())
 }
 

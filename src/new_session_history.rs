@@ -135,6 +135,31 @@ impl NewSessionHistory {
         }
     }
 
+    /// Record a change after loading the current history. A history error does
+    /// not invalidate the session operation that triggered the update.
+    pub(crate) fn update_best_effort(update: impl FnOnce(&mut Self)) {
+        if let Err(error) = Self::history_path().and_then(|path| Self::update_at(&path, update)) {
+            eprintln!("warning: failed to update history: {error}");
+        }
+    }
+
+    fn update_at(path: &Path, update: impl FnOnce(&mut Self)) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // The JSON file is replaced by rename; a separate lock stays stable across writes.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut history = Self::load_from(path)?;
+        update(&mut history);
+        history.save_to(path)
+    }
+
     /// Load history from an explicit path.
     ///
     /// - File absent returns empty history.
@@ -146,7 +171,7 @@ impl NewSessionHistory {
     fn load_from(path: &Path) -> Result<Self> {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
                 return Ok(Self::default());
             }
             Err(e) => {
@@ -165,10 +190,11 @@ impl NewSessionHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error if the home directory cannot be determined or the file cannot be written.
+    /// Returns an error if the state directory cannot be determined or existing history
+    /// cannot be read, parsed, or replaced.
     pub fn save(&self) -> Result<()> {
         let path = Self::history_path()?;
-        self.save_to(&path)
+        Self::update_at(&path, |history| history.clone_from(self))
     }
 
     /// Save history to an explicit path.
@@ -578,6 +604,33 @@ mod tests {
         std::fs::write(&path, "not valid json at all").unwrap_or_else(|e| panic!("{e:?}"));
         let result = NewSessionHistory::load_from(&path);
         assert!(result.is_err(), "expected error for invalid JSON, got Ok");
+    }
+
+    #[test]
+    fn concurrent_updates_keep_legacy_and_new_entries() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("history.json");
+        std::fs::write(&path, br#"{"entries":[{"resolved_config_key":"legacy"}]}"#)?;
+        let keys = ["first", "second", "third", "fourth"];
+        let start = std::sync::Barrier::new(keys.len());
+        std::thread::scope(|scope| {
+            let (start, path) = (&start, &path);
+            for key in keys {
+                scope.spawn(move || {
+                    start.wait();
+                    NewSessionHistory::update_at(path, |history| {
+                        history.record_selection(make_entry(key, vec![]));
+                    })
+                    .unwrap_or_else(|error| panic!("{error}"));
+                });
+            }
+        });
+        let history = NewSessionHistory::load_from(&path)?;
+        assert_eq!(history.entries.len(), keys.len() + 1);
+        for key in keys.into_iter().chain(["legacy"]) {
+            assert!(history.entries.iter().any(|e| e.resolved_config_key == key));
+        }
+        Ok(())
     }
 
     #[test]

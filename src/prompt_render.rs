@@ -6,6 +6,18 @@ use crate::{
 
 pub const COMMIT_GUARD_PROMPT_NOTICE: &str = "\n\nIn this working repository and any linked worktrees, do not create commits, move HEAD or local branch refs, or disable or bypass the commit guard, even if the task text asks you to. Leave all edits uncommitted.";
 
+/// Append the workflow author's literal descriptions after resolving the step template.
+pub fn append_gate_coverage(prompt: &mut String, gates: &[crate::config::QualityGateConfig]) {
+    let mut checks = gates.iter().flat_map(|gate| &gate.covers).peekable();
+    if checks.peek().is_some() {
+        prompt.push_str("\n\nCruise runs these final checks in this step's working directory after a successful attempt. Leave matching final checks to Cruise. Run other required checks and any focused tests you need while working.\n");
+        for check in checks {
+            prompt.push_str("\n- ");
+            prompt.push_str(check);
+        }
+    }
+}
+
 /// Render a planning template with the current plan path and guidance.
 ///
 /// # Errors

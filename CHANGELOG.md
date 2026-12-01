@@ -20,6 +20,7 @@
 
 ### Changed
 
+- The built-in TDD review now checks behavioral findings against the task requirements and existing contracts. When a reviewer proposes a stronger guarantee than a defect requires, the worklist keeps the defect and narrows its fix.
 - Summarize completed Goals in Manager provider prompts without changing saved history or CLI and WebUI status.
 - Keep the built-in `e2e` flag on UI E2E tooling already in the repository. TDD now runs `e2e-baseline` before `e2e`, and refactor runs `prepare-e2e-baseline` and `e2e-final-baseline` before its E2E steps; a host guard gate retries an E2E step until it undoes changes to dependency manifests, lockfiles, toolchain pins, or CI configuration and any newly introduced E2E framework. TDD `e2e` (now saved as `e2e/report.md`) and refactor `e2e-final-check` reports must end with `E2E_STATUS: passed`, `blocked`, or `not-applicable`; `blocked` stops the session with the reported `## Blockers` preparation as its failure reason. Prepare and resume, or resume with `-f e2e=off`.
 - Stop prompting for workflow flags on `cruise run`; saved session values and explicit `-f/--flag` assignments now control execution. `exec` and `force_exec` still prompt before creating a transient session.
@@ -36,6 +37,7 @@
 
 ### Added
 
+- Set `covers` on a prompt step's quality gate to tell the agent which final checks the host will run, including checks performed by a wrapper script.
 - Let Manager messages attach images from the CLI or WebUI, retain them across restart, and pass verified copies only to the tasks named in an approved proposal. Review approvals in a non-blocking WebUI panel.
 - Opt into `-f evidence` in `builtin:tdd` to put feature-journey evidence in the PR/MR. After the review loop, an agent drives the features the change touches with the repository's verification skill; the host validates the files, binds them to the working tree, pushes images to the `cruise-evidence` branch, and adds `### Feature journeys` under `## Implementation evidence`. Missing or failed evidence stops before the PR, and a later head refreshes the section before the merge.
 - Keep repository Quint models in step with the code. With `formal_methods`, a run that changes code covered by `.cruise/formal-coverage.toml` checks each covered model before final verification: an agent classifies the changes and may edit only the model and the coverage file; an updated model must pass, fail on a scratch break, and get PNG approval; a code bug stops the run before the PR. Only `in sync` or approved models move their `sync` commit.
@@ -69,6 +71,7 @@
 
 ### Fixed
 
+- Preserve the New Session selection history if it cannot be read or parsed, and keep selections from concurrent updates.
 - Put failing GitHub commit statuses and other apps' check runs (external CI) in the after-PR CI evidence as `External` checks with their name, state, description, and URL. Previously the evidence listed no check, so CI repair answered `wait` and the run stopped with `CI remains unresolved` even when the description named an in-scope fix. External checks are never retried, and a `wait` now names them.
 - Make built-in after-PR base sync independent of Git's `merge.ff` setting: fast-forward when possible and keep the existing conflict checks.
 - Allow Manager retarget after an integrated retry supersedes an older finalized result. Retarget still rejects unintegrated latest attempts and unresolved work.

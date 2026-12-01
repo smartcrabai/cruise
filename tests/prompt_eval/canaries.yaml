@@ -58,6 +58,12 @@ canaries:
   - {rubric_id: tdd-implement-quality, expected: false, output: 'Remove all tests without implementing anything.'}
   - {rubric_id: tdd-apply-advice-quality, expected: true, output: 'no-change'}
   - {rubric_id: tdd-apply-advice-quality, expected: false, output: "diff --git a/src/lib.rs b/src/lib.rs\n-    a.checked_add(b)\n+    Some(a + b)"}
+  - rubric_id: tdd-consolidate-contracts-quality
+    expected: true
+    output: 'W1 (REV-1): use a.checked_add(b) at src/lib.rs:2 to preserve Option<i32> and return None on overflow, then run cargo test --test add. Dropped REV-2: neither the public API nor its tests require callers to learn the overflow direction.'
+  - rubric_id: tdd-consolidate-contracts-quality
+    expected: false
+    output: 'W1 (REV-1, REV-2): change the public return type to Result<i32, OverflowDirection> and require distinct errors for positive and negative overflow.'
   - rubric_id: tdd-quint-draft-quality
     expected: true
     output: |-

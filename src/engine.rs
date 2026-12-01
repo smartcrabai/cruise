@@ -1883,6 +1883,7 @@ pub(crate) async fn run_prompt_step(
             vars.quality_gate_feedback(),
         )?
     };
+    crate::prompt_render::append_gate_coverage(&mut prompt, &step.quality_gates);
     if let Some(model) = vars.named_file(crate::quint_workflow::APPROVED_VAR) {
         use std::fmt::Write as _;
         let _ = write!(

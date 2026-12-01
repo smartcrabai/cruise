@@ -188,7 +188,8 @@ steps:
   implement:
     prompt: Implement the requested change.
     quality_gates:
-      - command: cargo test
+      - command: ./scripts/test-workspace.sh
+        covers: ["cargo test --workspace"]
       - command: cargo clippy
         timeout: 10m
     if:
@@ -201,6 +202,8 @@ steps:
 ```
 
 各 entry には空白でない `command` が必要です。通常の秒、`m`、`h` 構文による正の `timeout` を指定できます。command は prompt の成功試行後に順次実行され、最終 step でも実行されます。最初の failure で停止します。skip された step、prompt が失敗した試行、`if.no-file-changes: retry` により破棄された試行では gate は実行されません。保留中の `if.file-changed` と `if.head-changed` 遷移は gate 通過時のみ適用されます。
+
+`covers` には、そのステップの作業ディレクトリでゲートが引き受ける最終確認を列挙できます。上の例ではスクリプトが `cargo test --workspace` を実行するため、エージェントは全体テストをゲートに任せ、開発中は必要なテストだけを実行できます。各項目はそのままプロンプトに表示され、cruise が実行するのはゲートの `command` だけです。
 
 gate 失敗時は通常遷移を適用する前に同じ prompt step を retry します。次の prompt は command output の無害化済み・サイズ制限付き抜粋を untrusted data として受け取ります。gate output は `{prev.*}` を置き換えません。
 

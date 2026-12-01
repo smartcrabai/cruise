@@ -57,6 +57,50 @@ fn blank_gate_command_is_rejected() {
 }
 
 #[test]
+fn covers_preserves_literal_checks_and_defaults_to_empty() {
+    let config = parse(
+        "command: [echo]
+steps:
+  work:
+    prompt: implement
+    quality_gates:
+      - command: legacy
+      - command: check
+        covers: []
+      - command: verify
+        covers: ['true', 'cargo test -- {input}', '  42  ']
+",
+    );
+    validate_config(&config).unwrap_or_else(|error| panic!("covers should validate: {error}"));
+    let gates = config.steps["work"]
+        .quality_gates
+        .as_deref()
+        .unwrap_or_else(|| panic!("missing quality gates"));
+    assert_eq!(gates[0].covers, Vec::<String>::new());
+    assert_eq!(gates[1].covers, gates[0].covers);
+    assert_eq!(gates[2].covers, ["true", "cargo test -- {input}", "  42  "]);
+    compile(config).unwrap_or_else(|error| panic!("covers should compile: {error}"));
+}
+
+#[test]
+fn covers_rejects_blank_and_non_string_entries() {
+    let yaml = |covers: &str| {
+        format!(
+            "steps:\n  work:\n    prompt: implement\n    quality_gates: [{{command: verify, covers: {covers}}}]\n"
+        )
+    };
+    for covers in ["['']", "['cargo test', '   ']"] {
+        assert_invalid_gate(&yaml(covers), "covers");
+    }
+    for covers in ["null", "cargo test", "[true]", "[42]", "[null]", "[{}]"] {
+        let error = WorkflowConfig::from_yaml(&yaml(covers))
+            .err()
+            .unwrap_or_else(|| panic!("covers should reject {covers}"));
+        assert!(error.to_string().contains("covers"), "{covers}: {error}");
+    }
+}
+
+#[test]
 fn stop_exit_codes_must_be_nonempty_and_nonzero() {
     let valid = parse(
         "command: [echo]\nsteps:\n  implement:\n    prompt: implement\n    quality_gates: [{command: 'true', stop_exit_codes: [75]}]\n",

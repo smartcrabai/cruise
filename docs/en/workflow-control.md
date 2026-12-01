@@ -195,7 +195,8 @@ steps:
   implement:
     prompt: Implement the requested change.
     quality_gates:
-      - command: cargo test
+      - command: ./scripts/test-workspace.sh
+        covers: ["cargo test --workspace"]
       - command: cargo clippy
         timeout: 10m
     if:
@@ -208,6 +209,8 @@ steps:
 ```
 
 Each entry requires a nonblank `command` and may specify a positive `timeout` using the usual seconds, `m`, or `h` syntax. Commands run in order after a successful prompt attempt, including the final step, and stop at the first failure. Exit zero without a timeout or signal passes. Skipped steps, failed prompt attempts, and attempts discarded by `if.no-file-changes: retry` do not run gates. Pending `if.file-changed` and `if.head-changed` transitions are applied only if the gates pass.
+
+Use `covers` to tell the agent which final checks a gate handles in the step's working directory. For example, the script above runs `cargo test --workspace`. The agent can still run a focused test while developing. Each entry is literal text for the prompt. Cruise executes only the gate's `command`.
 
 A failed gate retries the same prompt step before applying its normal transition. The next prompt receives a sanitized, bounded excerpt of the command output as untrusted data. Gate output does not replace `{prev.*}`.
 
