@@ -87,6 +87,13 @@ pub const DEFAULT_MAX_RETRIES: usize = 3;
 #[serde(deny_unknown_fields)]
 pub struct QualityGateConfig {
     pub command: String,
+    /// Final checks performed by this command, shown literally in the prompt.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_gate_covers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub covers: Vec<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -100,6 +107,21 @@ pub struct QualityGateConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub stop_exit_codes: Option<Vec<u8>>,
+}
+
+fn deserialize_gate_covers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let serde_yaml::Value::Sequence(checks) = serde_yaml::Value::deserialize(deserializer)? else {
+        return Err(serde::de::Error::custom("covers must be a list of strings"));
+    };
+    checks
+        .into_iter()
+        .map(|check| match check {
+            serde_yaml::Value::String(text) => Ok(text),
+            _ => Err(serde::de::Error::custom("covers entries must be strings")),
+        })
+        .collect()
 }
 
 // An omitted field is optional, but an explicitly present field must have its
@@ -1518,6 +1540,9 @@ pub(crate) fn validate_quality_gates(config: &WorkflowConfig) -> crate::error::R
             for gate in gates {
                 if gate.command.trim().is_empty() {
                     return Err(invalid("command must not be blank"));
+                }
+                if gate.covers.iter().any(|check| check.trim().is_empty()) {
+                    return Err(invalid("covers entries must not be blank"));
                 }
                 if let Some(timeout) = &gate.timeout {
                     crate::timeout::parse_timeout(timeout)

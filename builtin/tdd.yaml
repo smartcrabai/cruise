@@ -157,11 +157,14 @@ groups:
 
               ## Scope and evidence
 
+              Original request: {input}
+              Approved plan, when available: {plan}
+
               Review task-caused changes across production behavior/removals, cross-file/API impact, language/runtime failure paths, AI antipatterns, security, tests, and exact repository conventions. Pre-existing defects are out of scope unless this change depends on, expands, or newly exposes them. No style preferences, speculative hardening, or reduction requests.
 
               Task change set = base-branch commits for this task plus staged, unstaged, and untracked source files.
 
-              A finding requires a stable `REV-<n>` ID, current file:line, critical/major/minor severity, concrete reproduction input/sequence/state, expected vs actual observable behavior, and evidence tying the cause to this task. Suggestions and unsupported possibilities are not findings. A failed check is reportable only when causally tied to task changes.
+              A finding requires a stable `REV-<n>` ID, current file:line, critical/major/minor severity, concrete reproduction input/sequence/state, expected vs actual observable behavior, and evidence tying the cause to this task. Ground the expected behavior in the task or an existing contract and account for existing guards. A failed check is reportable only when causally tied to task changes.
 
               The shared finding record:
 
@@ -284,6 +287,9 @@ groups:
 
           ## Input and ledger
 
+          Original request: {input}
+          Approved plan, when available: {plan}
+
           `<parallel-findings>` is a JSON object keyed by child name in declaration order. This workflow may run only a subset of `plan-implementation`, `wiring`, `simplify`, `review`, `docs`; absent keys are out of scope, not unavailable. A present entry has `output`, `stderr`, `success`, `skipped`; false success, skipped, or null output makes that source unavailable. List it under `## Unavailable sources`, continue with others, and never read sibling artifacts: the joined object is the only sibling input.
 
           Preserve source IDs/prefixes: `PLAN-<n>`, `WIRE-<n>`, `SIMP-<n>`, `REV-<n>`, `DOC-<n>`.
@@ -296,6 +302,8 @@ groups:
           ## Filter and merge
 
           Re-check each finding against current files and this task change set. Keep it only with current `file:line`, concrete expected/actual observable behavior, current causal evidence, complete minimal proposed change, and apply-step verification (do not run checks). Drop below-bar findings even if confidently reported; retain source ID under `## Dropped` as `below bar` with specific missing/disproven evidence. Failed checks alone do not prove causality.
+
+          For behavioral findings, identify the task requirement or existing contract violated. Keep a proven defect even if the proposed remedy adds an unsupported guarantee, and narrow the work item to the required behavior. Drop a standalone request for the stronger guarantee unless it has its own contract and concrete violation. Reopen a resolved finding only when its original acceptance condition fails again.
 
           Deduplicate by root cause, list every contributing ID, and keep the highest severity. For conflicting items on the same code, retain the higher-precedence item and record every dropped ID/reason/evidence; never silently discard an ID. Precedence is exactly:
 

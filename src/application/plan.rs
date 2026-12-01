@@ -112,13 +112,13 @@ impl CruiseApplication {
             HistoryScope::Directory(base_dir.as_ref()),
             HistoryScope::Repo,
         );
-        let mut history = NewSessionHistory::load_best_effort();
-        history.record_skip_selection_for_scope(
-            scope,
-            &resolved_config_key,
-            state.skipped_steps.clone(),
-        );
-        history.save_best_effort();
+        NewSessionHistory::update_best_effort(|history| {
+            history.record_skip_selection_for_scope(
+                scope,
+                &resolved_config_key,
+                state.skipped_steps.clone(),
+            );
+        });
         Ok(state)
     }
     /// Apply a fully specified fix-plan request while preserving its retry and context settings.

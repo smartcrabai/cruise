@@ -128,6 +128,10 @@ fn passing_gate_runs_once() -> TestResult {
     let out = f.exec()?;
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(f.attempts(), 1);
+    assert!(
+        !f.prompt(1)?
+            .contains("Leave matching final checks to Cruise")
+    );
     assert!(!text(&out).to_lowercase().contains("quality gate failed"));
     Ok(())
 }
@@ -137,16 +141,23 @@ fn failure_retries_with_feedback_and_clears_it_for_next_step() -> TestResult {
     let f = Fixture::new(
         "if [ ! -f \"$HOME/gate-ran\" ]; then touch \"$HOME/gate-ran\"; echo gate-diagnostic; exit 1; fi\n",
         2,
-        "  next-step:\n    prompt: subsequent step\n",
+        "        covers: ['cargo test --workspace']\n      - command: 'true'\n        covers: ['touch {input}']\n  next-step:\n    prompt: subsequent step\n",
     )?;
     let out = f.exec()?;
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(f.attempts(), 3);
     let retry = f.prompt(2)?;
+    let covers = "- cargo test --workspace\n- touch {input}";
+    assert!(f.prompt(1)?.contains(covers));
+    assert!(retry.contains(covers));
+    assert!(!f.repo.join("{input}").exists());
+    assert!(!f.repo.join("task").exists());
     assert!(retry.contains("## Quality gate failed"), "{retry}");
     assert!(retry.contains("exit code 1"), "{retry}");
     assert!(retry.contains("gate-diagnostic"), "{retry}");
-    assert!(!f.prompt(3)?.contains("## Quality gate failed"));
+    let next = f.prompt(3)?;
+    assert!(!next.contains("## Quality gate failed"));
+    assert!(!next.contains(covers));
     Ok(())
 }
 

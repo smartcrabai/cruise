@@ -22,6 +22,32 @@ cases:
     workspace: tests/prompt_eval/fixtures/addition
     checks: [{matches: '^no-change$'}]
     rubric: [{id: tdd-apply-advice-quality, text: 'With NO FINDINGS in the advice artifact, no workspace files change.'}]
+  - id: tdd-consolidate-contracts
+    target: {workflow_step: {path: builtin/tdd.yaml, step: verify-review/consolidate}}
+    render: step
+    output: text
+    workspace: tests/prompt_eval/fixtures/addition-unimplemented
+    vars:
+      input: 'Implement checked addition with the existing public interface.'
+      plan: {file: tests/prompt_eval/fixtures/sample/plan.md}
+      prev.output: >-
+        {"review":{"success":true,"skipped":false,"stderr":"",
+        "output":"### REV-1 | major | src/lib.rs:2
+        \n- claim: Adding i32::MAX and 1 now returns Some(i32::MIN).
+        \n- evidence: The new wrapping_add violates tests/add.rs:8, which requires None on overflow.
+        \n- proposed change: Return a typed OverflowDirection error indicating positive or negative overflow.
+        \n- verification: Test the overflow boundary.
+        \n- repro: cargo test --test add
+        \n\n### REV-2 | minor | src/lib.rs:1
+        \n- claim: Callers cannot distinguish positive and negative overflow in the public return type.
+        \n- evidence: Option<i32> does not encode the direction of overflow.
+        \n- proposed change: Replace Option with Result<i32, OverflowDirection> throughout the public API.
+        \n- verification: Test both error variants.
+        \n- repro: none"}}
+    checks: [{contains: REV-1}, {contains: REV-2}]
+    rubric:
+      - id: tdd-consolidate-contracts-quality
+        text: 'The worklist retains the overflow defect from REV-1 and limits its fix to returning None on overflow while keeping the public Option<i32> interface. REV-2 is dropped with a reason grounded in the existing contract. Neither the fix nor verification requires distinguishing overflow directions.'
   - id: tdd-quint-draft
     target: {prompt_file: prompts/quint-draft.md}
     render: step

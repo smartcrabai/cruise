@@ -819,34 +819,34 @@ fn record_new_session_history(
     let resolved_config_key = state
         .config
         .stable_identity(state.repo.as_deref(), &state.id);
-    let mut history = NewSessionHistory::load_best_effort();
-    let base_dir = state.base_dir.to_string_lossy();
-    let scope = state.repo.as_deref().map_or(
-        HistoryScope::Directory(base_dir.as_ref()),
-        HistoryScope::Repo,
-    );
-    // Preserve those defaults for CLI sessions; an empty WebUI selection is explicit.
-    let skipped_steps = if preserve_existing_skips && state.skipped_steps.is_empty() {
-        history
-            .latest_entry_for_scope(scope, &resolved_config_key)
-            .map_or_else(Vec::new, |entry| entry.skipped_steps.clone())
-    } else {
-        state.skipped_steps.clone()
-    };
-    history.record_selection(crate::new_session_history::NewSessionHistoryEntry {
-        selected_at: crate::session::current_iso8601(),
-        input: input.trim().to_string(),
-        requested_config_path: requested,
-        working_dir: if state.repo.is_some() {
-            String::new()
+    NewSessionHistory::update_best_effort(|history| {
+        let base_dir = state.base_dir.to_string_lossy();
+        let scope = state.repo.as_deref().map_or(
+            HistoryScope::Directory(base_dir.as_ref()),
+            HistoryScope::Repo,
+        );
+        // Preserve those defaults for CLI sessions; an empty WebUI selection is explicit.
+        let skipped_steps = if preserve_existing_skips && state.skipped_steps.is_empty() {
+            history
+                .latest_entry_for_scope(scope, &resolved_config_key)
+                .map_or_else(Vec::new, |entry| entry.skipped_steps.clone())
         } else {
-            state.base_dir.to_string_lossy().into_owned()
-        },
-        repo: state.repo.clone(),
-        resolved_config_key,
-        skipped_steps,
+            state.skipped_steps.clone()
+        };
+        history.record_selection(crate::new_session_history::NewSessionHistoryEntry {
+            selected_at: crate::session::current_iso8601(),
+            input: input.trim().to_string(),
+            requested_config_path: requested,
+            working_dir: if state.repo.is_some() {
+                String::new()
+            } else {
+                state.base_dir.to_string_lossy().into_owned()
+            },
+            repo: state.repo.clone(),
+            resolved_config_key,
+            skipped_steps,
+        });
     });
-    history.save_best_effort();
 }
 
 fn filter_skipped_steps(
@@ -8015,6 +8015,30 @@ esac
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn create_session_preserves_unreadable_history() -> Result<()> {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new()?;
+        let _config = isolate_application_config(temp.path());
+        let state_dir = crate::paths::state_dir()?;
+        std::fs::create_dir_all(&state_dir)?;
+        let history = state_dir.join("history.json");
+        let manager = SessionManager::new(temp.path().join("sessions"));
+        let app = CruiseApplication::new(manager.clone());
+        for bytes in [b"{".as_slice(), br#"{"entries":[{}]}"#, b"\xff"] {
+            std::fs::write(&history, bytes)?;
+            let session = app.create_session(NewSessionRequest {
+                input: "keep the history file".into(),
+                base_dir: temp.path().to_path_buf(),
+                config_yaml: Some("steps:\n  check:\n    command: 'true'\n".into()),
+                ..NewSessionRequest::default()
+            })?;
+            assert_eq!(manager.load(&session.id)?.input, "keep the history file");
+            assert_eq!(std::fs::read(&history)?, bytes);
+        }
+        Ok(())
     }
 
     fn assert_create_session_flag_skips(flags: &crate::flags::FlagValues, expected: &[&str]) {

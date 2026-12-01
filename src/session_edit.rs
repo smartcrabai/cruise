@@ -221,22 +221,22 @@ fn record_history(session: &SessionState, requested_config_path: Option<&String>
     let resolved_config_key = session
         .config
         .stable_identity(session.repo.as_deref(), &session.id);
-    let mut history = NewSessionHistory::load_best_effort();
-    history.record_selection(NewSessionHistoryEntry {
-        selected_at: current_iso8601(),
-        input: session.input.clone(),
-        requested_config_path: requested_config_path.cloned(),
-        // Clone paths are temporary; never expose them as recent directories.
-        working_dir: if session.repo.is_some() {
-            String::new()
-        } else {
-            session.base_dir.to_string_lossy().into_owned()
-        },
-        repo: session.repo.clone(),
-        resolved_config_key,
-        skipped_steps: session.skipped_steps.clone(),
+    NewSessionHistory::update_best_effort(|history| {
+        history.record_selection(NewSessionHistoryEntry {
+            selected_at: current_iso8601(),
+            input: session.input.clone(),
+            requested_config_path: requested_config_path.cloned(),
+            // Clone paths are temporary; never expose them as recent directories.
+            working_dir: if session.repo.is_some() {
+                String::new()
+            } else {
+                session.base_dir.to_string_lossy().into_owned()
+            },
+            repo: session.repo.clone(),
+            resolved_config_key,
+            skipped_steps: session.skipped_steps.clone(),
+        });
     });
-    history.save_best_effort();
 }
 
 fn validate_current_step_name(
