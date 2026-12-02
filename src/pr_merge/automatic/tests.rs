@@ -712,6 +712,150 @@ async fn github_allows_the_exact_plan_limited_branch_rules_error() {
         );
     }
 }
+#[tokio::test]
+async fn github_merges_confirmed_checkless_head_with_private_free_rules_limit() {
+    for rollup in [
+        Value::Null,
+        json!({
+            "state": "SUCCESS",
+            "commit": { "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            "contexts": {
+                "totalCount": 0,
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": []
+            }
+        }),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut status = github_status(&fixture.head);
+        if !rollup.is_null() {
+            status["data"]["repository"]["pullRequest"]["statusCheckRollup"] = rollup;
+            status["data"]["repository"]["pullRequest"]["statusCheckRollup"]["commit"]["oid"] =
+                json!(fixture.head);
+        } else {
+            status["data"]["repository"]["pullRequest"]["statusCheckRollup"] = rollup;
+        }
+        fixture.configure_github(&github_open_identity(&fixture.head), &status, &json!([]));
+        if status["data"]["repository"]["pullRequest"]["statusCheckRollup"].is_null() {
+            let unrelated_suite = github_check_suites(&[github_check_suite(false, "QUEUED", None)]);
+            fixture.configure_github_suite_sequence(&[unrelated_suite]);
+        }
+        fixture
+            .env
+            .insert("FAKE_GH_RULES_ERROR".to_string(), "1".to_string());
+        write_json(
+            &fixture.gh_rules,
+            &json!({
+                "message": "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                "status": "403"
+            }),
+        );
+
+        let result =
+            squash_merge(fixture.request("https://github.com/acme/service/pull/7", None)).await;
+
+        assert_eq!(result, Ok(AutoSquashOutcome::Merged));
+        assert_eq!(fixture.effect_lines().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn github_rejects_empty_rollup_with_pending_failure_or_required_checks() {
+    let fixture = Fixture::new();
+    let mut pending = github_status(&fixture.head);
+    pending["data"]["repository"]["pullRequest"]["mergeStateStatus"] = json!("UNSTABLE");
+    pending["data"]["repository"]["pullRequest"]["statusCheckRollup"]["state"] = json!("EXPECTED");
+    pending["data"]["repository"]["pullRequest"]["statusCheckRollup"]["contexts"]["totalCount"] =
+        json!(0);
+    pending["data"]["repository"]["pullRequest"]["statusCheckRollup"]["contexts"]["nodes"] =
+        json!([]);
+    fixture.configure_github(&github_open_identity(&fixture.head), &pending, &json!([]));
+
+    let result = run_github_with_ci_pending_limit(
+        &fixture,
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+    )
+    .await;
+
+    assert!(
+        matches!(&result, Err(AutoSquashError::Rejected(reason)) if reason.contains("readiness timed out")),
+        "pending no-context rollup must remain blocked: {result:?}"
+    );
+    assert!(fixture.effect_lines().is_empty());
+
+    let fixture = Fixture::new();
+    let mut failed = github_status(&fixture.head);
+    failed["data"]["repository"]["pullRequest"]["statusCheckRollup"]["state"] = json!("FAILURE");
+    failed["data"]["repository"]["pullRequest"]["statusCheckRollup"]["contexts"]["totalCount"] =
+        json!(0);
+    failed["data"]["repository"]["pullRequest"]["statusCheckRollup"]["contexts"]["nodes"] =
+        json!([]);
+    assert_github_rejected(
+        &fixture,
+        "failed empty rollup",
+        &github_open_identity(&fixture.head),
+        &failed,
+        &json!([]),
+    )
+    .await;
+
+    let fixture = Fixture::new();
+    let mut no_checks = github_status(&fixture.head);
+    no_checks["data"]["repository"]["pullRequest"]["statusCheckRollup"] = Value::Null;
+    let required = json!([{
+        "type": "required_status_checks",
+        "parameters": {
+            "required_status_checks": [{ "context": "ci/build" }]
+        }
+    }]);
+    assert_github_rejected(
+        &fixture,
+        "unreported required check",
+        &github_open_identity(&fixture.head),
+        &no_checks,
+        &required,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_rejects_api_and_auth_errors_instead_of_treating_them_as_no_ci() {
+    let fixture = Fixture::new();
+    let mut no_checks = github_status(&fixture.head);
+    no_checks["data"]["repository"]["pullRequest"]["statusCheckRollup"] = Value::Null;
+    fixture.configure_github(&github_open_identity(&fixture.head), &no_checks, &json!([]));
+    fixture.configure_github_suite_sequence(&[
+        json!({"errors":[{"message":"Resource not accessible by integration"}]}),
+    ]);
+
+    let result =
+        squash_merge(fixture.request("https://github.com/acme/service/pull/7", None)).await;
+
+    assert!(matches!(result, Err(AutoSquashError::CommandFailed(_))));
+    assert!(fixture.effect_lines().is_empty());
+
+    let mut fixture = Fixture::new();
+    let mut no_checks = github_status(&fixture.head);
+    no_checks["data"]["repository"]["pullRequest"]["statusCheckRollup"] = Value::Null;
+    fixture.configure_github(&github_open_identity(&fixture.head), &no_checks, &json!([]));
+    fixture
+        .env
+        .insert("FAKE_GH_RULES_ERROR".to_string(), "1".to_string());
+    write_json(
+        &fixture.gh_rules,
+        &json!({
+            "message": "Resource not accessible by integration",
+            "status": "403"
+        }),
+    );
+
+    let result =
+        squash_merge(fixture.request("https://github.com/acme/service/pull/7", None)).await;
+
+    assert!(matches!(result, Err(AutoSquashError::CommandFailed(_))));
+    assert!(fixture.effect_lines().is_empty());
+}
 
 #[tokio::test]
 async fn github_rejects_other_or_malformed_branch_rules_errors_without_merge() {

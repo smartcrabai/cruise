@@ -347,6 +347,7 @@ struct GitHubSnapshotPage {
 
 struct GitHubCheckSuitePage {
     check_count: usize,
+    workflow_run_count: usize,
     check_status: GitHubCheckStatus,
     has_next_page: bool,
     end_cursor: Option<String>,
@@ -962,11 +963,20 @@ fn parse_github_check_suite_page(value: &Value) -> Result<GitHubCheckSuitePage, 
         ));
     }
     let mut check_status = GitHubCheckStatus::Green;
+    let workflow_run_count = nodes
+        .iter()
+        .filter(|suite| {
+            suite
+                .get("workflowRun")
+                .is_some_and(|workflow_run| !workflow_run.is_null())
+        })
+        .count();
     for suite in nodes {
         check_status = check_status.combine(parse_github_check_suite_status(suite)?);
     }
     Ok(GitHubCheckSuitePage {
         check_count,
+        workflow_run_count,
         check_status,
         has_next_page,
         end_cursor,
@@ -1125,11 +1135,12 @@ async fn inspect_github_check_suites(
     reference: &ProviderRef,
     request: &AutoSquashRequest<'_>,
     head_oid: &str,
-) -> Result<GitHubCheckStatus, AutoSquashError> {
+) -> Result<(usize, GitHubCheckStatus), AutoSquashError> {
     let mut cursor = None;
     let mut total_count = None;
     let mut node_count = 0usize;
     let mut seen_cursors = HashSet::new();
+    let mut workflow_run_count = 0usize;
     let mut check_status = GitHubCheckStatus::Green;
     loop {
         let value =
@@ -1141,6 +1152,7 @@ async fn inspect_github_check_suites(
             ));
         }
         total_count = Some(page.check_count);
+        workflow_run_count = workflow_run_count.saturating_add(page.workflow_run_count);
         let page_nodes = value
             .pointer("/data/repository/object/checkSuites/nodes")
             .and_then(Value::as_array)
@@ -1162,10 +1174,10 @@ async fn inspect_github_check_suites(
     }
     if total_count != Some(node_count) {
         return Err(AutoSquashError::Rejected(
-            "GitHub CI suites are missing or incomplete".to_string(),
+            "GitHub CI suites are missing or incomplete".into(),
         ));
     }
-    Ok(check_status)
+    Ok((workflow_run_count, check_status))
 }
 
 async fn github_identity(
@@ -1860,7 +1872,7 @@ async fn github_merge_readiness(
             "GitHub pull request is not open".to_string(),
         ));
     }
-    let (snapshot, check_names, mut check_status) =
+    let (snapshot, check_names, snapshot_check_status) =
         inspect_github(reference, request, expected_head, observation).await?;
     if snapshot.metadata.head_oid != expected_head {
         observation.reason = Some("head_mismatch");
@@ -1876,22 +1888,41 @@ async fn github_merge_readiness(
     }
     let current_head_rollup =
         snapshot.contexts_registered && snapshot.check_commit_oid.as_deref() == Some(expected_head);
-    let current_head_ci = current_head_rollup && snapshot.context_total > 0;
-    if current_head_rollup && check_status != GitHubCheckStatus::Failed {
-        check_status = check_status
-            .combine(inspect_github_check_suites(reference, request, expected_head).await?);
-    }
-    if current_head_rollup && check_status == GitHubCheckStatus::Failed {
+    let no_rollup = !snapshot.contexts_registered
+        && snapshot.check_state.is_none()
+        && snapshot.check_commit_oid.is_none();
+    let mut check_status = if current_head_rollup {
+        snapshot_check_status
+    } else {
+        GitHubCheckStatus::Green
+    };
+    let check_suite_count =
+        if check_status != GitHubCheckStatus::Failed && (current_head_rollup || no_rollup) {
+            let (count, suite_status) =
+                inspect_github_check_suites(reference, request, expected_head).await?;
+            check_status = check_status.combine(suite_status);
+            Some(count)
+        } else {
+            None
+        };
+    if check_status == GitHubCheckStatus::Failed {
         return Err(AutoSquashError::Rejected(
             "GitHub CI failed for the current pull request head".to_string(),
         ));
     }
+    let no_ci = check_suite_count == Some(0)
+        && (no_rollup
+            || (current_head_rollup
+                && snapshot.context_total == 0
+                && snapshot.check_state.as_deref() == Some("SUCCESS")));
+    let current_head_checks_confirmed =
+        (current_head_rollup && snapshot.context_total > 0) || no_ci;
     validate_github_review_policy(
         reference,
         request,
         &snapshot.metadata,
         &check_names,
-        current_head_ci,
+        current_head_checks_confirmed,
     )
     .await?;
     if let Some(reason) = github_resync_reason(
@@ -1913,7 +1944,9 @@ async fn github_merge_readiness(
     ) {
         ("MERGEABLE", "CLEAN") => false,
         ("MERGEABLE", "UNSTABLE")
-            if !current_head_ci || check_status == GitHubCheckStatus::Pending =>
+            if !current_head_checks_confirmed
+                || check_status == GitHubCheckStatus::Pending
+                || no_ci =>
         {
             true
         }
@@ -1926,7 +1959,7 @@ async fn github_merge_readiness(
         }
     };
 
-    let (readiness, reason) = if !current_head_ci {
+    let (readiness, reason) = if !current_head_checks_confirmed {
         (
             GitHubReadiness::Pending,
             Some(if snapshot.context_total > 0 {

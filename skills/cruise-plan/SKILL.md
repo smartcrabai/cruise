@@ -22,8 +22,8 @@ Choose these before writing the plan or creating a session; select by the actual
 |---|---|
 | `builtin:tdd` | Default for ordinary feature work and bug fixes; test-first implementation. |
 | `builtin:refactor` | Explicit behavior-preserving refactors. |
-| `builtin:add-tests` | Auditing or improving repository tests, quality gates, and CI. |
-| `builtin:add-formal-specs` | Requested executable Quint, Alloy, and Gherkin specifications with CI. |
+| `builtin:add-tests` | Auditing or improving repository tests, quality gates, and policy-permitted existing verification CI. |
+| `builtin:add-formal-specs` | Requested executable Quint, Alloy, and Gherkin specifications with local verification and policy-permitted integration into existing CI. |
 | `builtin:research` | Read-only investigation and a cited report. |
 | `builtin:security` | Evidence-led security audit and repair of confirmed defects. |
 

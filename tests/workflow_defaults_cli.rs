@@ -891,7 +891,9 @@ fn assert_wait_ci_internal_calls(output: &Output, calls: &Path, capture: &Path) 
         .find(|line| line.starts_with("CRUISE_CI_DIAGNOSTIC_V4 "));
     let expected_capture = marker.is_some_and(|line| line.split(' ').nth(2) == Some("ci_failed"));
     // A confirmed green head resets the premise counts for CI checks.
-    let passed = String::from_utf8_lossy(&output.stdout).contains("GitHub CI passed for HEAD");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let passed = stdout.contains("GitHub CI passed for HEAD")
+        || stdout.contains("GitHub confirmed no CI checks or Actions workflows for HEAD");
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
         if expected_capture {
@@ -1496,10 +1498,11 @@ fn builtin_github_wait_ci_unknown_mergeability_waits_until_deadline() {
         "UNKNOWN",
         "UNKNOWN",
     );
-    let output = fixture.run(&builtin_wait_ci_command("tdd"), &[response], true);
+    let suites = github_ci_suites_response(&fixture.head, &fixture.head, &[], 0, false, None);
+    let output = fixture.run(&builtin_wait_ci_command("tdd"), &[response, suites], true);
     let terminal = text(&output);
     assert!(output.status.success(), "{terminal}");
-    assert_eq!(fixture.gh_calls(), 1, "{terminal}");
+    assert_eq!(fixture.gh_calls(), 2, "{terminal}");
     assert!(
         fixture.date_calls() >= 2,
         "did not wait for deadline: {terminal}"
@@ -1639,12 +1642,24 @@ fn builtin_github_wait_ci_pins_local_head_and_waits_for_registered_checks() {
     {
         let fixture = GithubWaitCiFixture::new();
         let command = builtin_wait_ci_command(workflow.name);
+        let no_suites =
+            github_ci_suites_response(&fixture.head, &fixture.head, &[], 0, false, None);
         let output = fixture.run(
             &command,
             &[
                 github_ci_response(&fixture.head, old_head, Some("SUCCESS"), 1),
-                github_ci_response(&fixture.head, &fixture.head, None, 0),
-                github_ci_response(&fixture.head, &fixture.head, Some("SUCCESS"), 0),
+                github_ci_mergeability(
+                    github_ci_response(&fixture.head, &fixture.head, None, 0),
+                    "MERGEABLE",
+                    "UNSTABLE",
+                ),
+                no_suites.clone(),
+                github_ci_mergeability(
+                    github_ci_response(&fixture.head, &fixture.head, Some("SUCCESS"), 0),
+                    "MERGEABLE",
+                    "UNSTABLE",
+                ),
+                no_suites,
                 github_ci_response(&fixture.head, &fixture.head, Some("PENDING"), 1),
                 github_ci_response(&fixture.head, &fixture.head, Some("SUCCESS"), 1),
                 github_ci_details_response(
@@ -1669,7 +1684,7 @@ fn builtin_github_wait_ci_pins_local_head_and_waits_for_registered_checks() {
         );
         let terminal = text(&output);
         assert!(output.status.success(), "{}: {terminal}", workflow.name);
-        assert_eq!(fixture.gh_calls(), 8, "{}", workflow.name);
+        assert_eq!(fixture.gh_calls(), 10, "{}", workflow.name);
     }
 
     let command = builtin_wait_ci_command("tdd");
@@ -2058,25 +2073,69 @@ fn builtin_github_wait_ci_pins_local_head_and_waits_for_registered_checks() {
 
     for (state, check_count) in [(None, 0), (Some("SUCCESS"), 0)] {
         let fixture = GithubWaitCiFixture::new();
+        let summary = github_ci_mergeability(
+            github_ci_response(&fixture.head, &fixture.head, state, check_count),
+            "MERGEABLE",
+            "CLEAN",
+        );
+        let suites = github_ci_suites_response(&fixture.head, &fixture.head, &[], 0, false, None);
         let output = fixture.run(
             &command,
-            &[github_ci_response(
-                &fixture.head,
-                &fixture.head,
-                state,
-                check_count,
-            )],
-            true,
+            &[summary.clone(), suites.clone(), summary, suites],
+            false,
         );
         let terminal = text(&output);
         assert!(output.status.success(), "{terminal}");
         assert!(
-            terminal.contains("no code failure was reported"),
+            terminal.contains("confirmed no CI checks or Actions workflows"),
             "{terminal}"
         );
-        assert_eq!(fixture.gh_calls(), 1);
+        assert_eq!(fixture.gh_calls(), 4);
         assert_eq!(fixture.date_calls(), 2);
     }
+
+    let fixture = GithubWaitCiFixture::new();
+    let pending = github_ci_mergeability(
+        github_ci_response(&fixture.head, &fixture.head, Some("PENDING"), 0),
+        "MERGEABLE",
+        "UNSTABLE",
+    );
+    let suites = github_ci_suites_response(&fixture.head, &fixture.head, &[], 0, false, None);
+    let output = fixture.run(&command, &[pending, suites], true);
+    let terminal = text(&output);
+    assert!(output.status.success(), "{terminal}");
+    assert!(terminal.contains("did not reach readiness"), "{terminal}");
+    assert!(!terminal.contains("premise-ci-passed"), "{terminal}");
+    assert_eq!(fixture.gh_calls(), 2);
+
+    let fixture = GithubWaitCiFixture::new();
+    let failed = github_ci_mergeability(
+        github_ci_response(&fixture.head, &fixture.head, Some("FAILURE"), 0),
+        "MERGEABLE",
+        "UNSTABLE",
+    );
+    let suites = github_ci_suites_response(&fixture.head, &fixture.head, &[], 0, false, None);
+    let details = github_ci_details_response(&fixture.head, &fixture.head, &[], 0, false, None);
+    let output = fixture.run(&command, &[failed, suites, details], false);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert_eq!(wait_ci_reason(&output), "ci_failed");
+    assert_eq!(fixture.gh_calls(), 3);
+
+    let fixture = GithubWaitCiFixture::new();
+    let absent = github_ci_mergeability(
+        github_ci_response(&fixture.head, &fixture.head, None, 0),
+        "MERGEABLE",
+        "CLEAN",
+    );
+    let api_error = serde_json::json!({
+        "errors": [{"message": "Resource not accessible by integration"}]
+    });
+    let output = fixture.run(&command, &[absent, api_error], false);
+    let terminal = text(&output);
+    assert!(!output.status.success(), "{terminal}");
+    assert_eq!(wait_ci_reason(&output), "api_error", "{terminal}");
+    assert!(!terminal.contains("premise-ci-passed"), "{terminal}");
+    assert_eq!(fixture.gh_calls(), 2);
 
     let fixture = GithubWaitCiFixture::new();
     let output = fixture.run(
