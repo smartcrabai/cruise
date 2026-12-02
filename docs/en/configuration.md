@@ -15,8 +15,8 @@ cruise resolves the workflow config as follows:
    |------|-------------|
    | `tdd` | Test-first implementation followed by a parallel analyze → consolidate → apply verification group (with a read-only premise step after two failed fixes for one finding) and the PR workflow |
    | `refactor` | Diff-first code, test, and structure improvements with verification |
-   | `add-tests` | Audit behavior and user-flow coverage, add meaningful tests and CI, then independently verify and repair gaps |
-   | `add-formal-specs` | Add executable Quint, Alloy, and Gherkin specs with CI; fix real spec/source defects |
+   | `add-tests` | Audit behavior and user-flow coverage, add meaningful tests, and use existing verification CI only when policy allows; then independently verify and repair gaps |
+   | `add-formal-specs` | Add executable Quint, Alloy, and Gherkin specs with local verification; integrate through existing CI only when repository policy allows; fix real spec/source defects |
    | `research` | Bounded, read-only investigation with source-backed evidence, independent review, and a cited report |
    | `security` | Scoped security inventory and parallel audits, triage, safe fixes for confirmed defects, and independent verification |
    | `pr-review-fix` | Address eligible review threads on an existing GitHub PR head branch |
@@ -61,7 +61,13 @@ After updating settings, retry the command that initiated the request: use `crui
 - `command` and `sdk` form one pair: if a layer sets either, the lower layers' pair is ignored.
 - Other fields (`model`, `plan_model`, `advisor_model`, `subagent_model`, `max_retries`, `interactive_planning`, `cleanup_after_pr`, `force_exec`, `computer_use`, `permission`, `disallowed_tools`, `retry`, `formal_verify`, `commit_message_template`, `pr_body_template`) are taken from the highest layer that sets them. `languages.plan` and `languages.pr` are resolved independently; see [Prompt Languages](#prompt-languages). Restriction lists replace across layers; explicit workflow `disallowed_tools: []` clears inherited defaults.
 - `base_branch`, `auto_fetch`, and `check_base_ci` are defaults-only keys, with project values overriding user values. For `--repo` sessions, the base-CI check reads user defaults only, not the cloned repository's project defaults. `auto_fetch: true` requires a nonempty `base_branch` after merging; `check_base_ci` defaults to `true`.
+
+
 - If defaults specify a backend (`command` / `sdk`) different from the workflow's, validation fails when they fill an unset backend-specific field (`model`, `retry`, `mcp_servers`, etc.). Set the field in the workflow or remove it from `default.yaml`.
+
+The fresh-run base-CI gate treats a valid `statusCheckRollup: null` as no checks (a warning that continues); pending states also warn and continue. A failing state or an unavailable, malformed, or unauthorized response stops the run rather than being treated as an empty result.
+
+The opt-in native GitHub merge uses stricter current-head proof: a CI-less PR is ready only when its rollup is absent or `SUCCESS` with zero contexts, the complete GitHub Actions-suite query finds no workflow runs, and GitHub reports `MERGEABLE`/`CLEAN`. Required checks and reviews remain enforced. Private GitHub Free may deny branch-rule enumeration with its exact plan-limit 403; only that structured response is recognized, and merge is still a SHA-guarded synchronous GitHub request. Other API/auth errors fail closed. See [native merge behavior](../../skills/cruise-config/references/after-pr.md#opt-in-native-synchronous-squash-merge).
 
 `pre_steps:` defines command-only steps (`command`, `env`, `timeout`, `skip`, `when`) inserted at the start of the workflow's `steps` as `pre/<name>`. They do not run in planning or `after-pr`. User steps come first, then project steps; a project step with the same name replaces the user one in place.
 

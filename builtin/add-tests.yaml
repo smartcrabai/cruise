@@ -1,4 +1,4 @@
-description: Audit repository quality gates, complete meaningful tests and CI, then verify and repair failures
+description: Audit repository quality gates, complete meaningful tests, and use existing CI only when policy allows
 force_exec: true
 steps:
   read-and-plan:
@@ -9,16 +9,16 @@ steps:
 
       ## Repository and CI
 
-      Inspect manifests/lockfiles, pinned toolchains, source/entry points, suites/helpers, scripts, and native CI. Derive languages, runtimes, deployables, and packages from repo evidence, not workflow name/host. For each, record consumer paths, conventions, commands/versions; preserve valid coverage and don't assume a stack or framework.
-      Inspect CI provider/job graph, triggers, permissions, credentials, platform matrix, pins, lockfile behavior, and failure propagation. Separate deploy/release from safe tests; check secret-free PR checks, including external contributions where supported.
+      Inspect root and relevant nested AGENTS.md for mandated local verification and E2E commands and repository CI policy. Derive languages, runtimes, deployables, and packages from repo evidence, not workflow name/host. For each, record consumer paths, conventions, commands/versions; preserve valid coverage and don't assume a stack or framework.
+      Classify automation by trigger and purpose: PR/push verification is distinct from delivery/package/deploy/release, issue-bots, and manual/scheduled operations, which alone do not imply desired PR checks. When policy permits hosted verification, extend only its existing verification workflow; otherwise plan no CI files or delivery/operations changes. Record the actual policy decision and all applicable local checks, plus existing verification jobs, triggers, permissions, credentials, platform matrix, pins, lockfile behavior, and failure propagation.
 
       ## Behavior and coverage
 
       Inventory bounded, evidence-backed in-scope consumer-visible behaviors/journeys supported by repo, request, and relevant approved plan. Trace each real production boundary/entry point to component, source path, and symbol; include only supported/relevant negative, permission, boundary, and recovery variants. No exhaustive claims, quotas, or tests for incidental wording/defaults/implementation details. Record exclusions/unreviewed areas with reasons/limits; distinguish inapplicable layers from missing checks and meaningful gaps from duplicate/incidental coverage.
 
-      Assign stable `COV-###` IDs; record component, path/symbol, boundary, variant, evidence, test path/symbol and proving assertion, `Covered`/`Partial`/`Missing` status and rationale. For partial/missing rows, give priority and smallest actionable test/assertion/infrastructure change. Assign stable `GAP-###` IDs to actionable test, formatter/linter/type-check, reproducibility, or CI gaps; link COVs. Preserve IDs through apply/verify; never renumber or treat disposition as coverage proof.
+      Assign stable `COV-###` IDs; record component, path/symbol, boundary, variant, evidence, test path/symbol and proving assertion, `Covered`/`Partial`/`Missing` status and rationale. For partial/missing rows, give priority and smallest actionable test/assertion/infrastructure change. Assign stable `GAP-###` IDs to actionable test, formatter/linter/type-check, reproducibility, or policy-permitted integration gaps in existing verification CI; link COVs. Preserve IDs through apply/verify; never renumber or treat disposition as coverage proof.
 
-      Per applicable component, matrix formatter, linter/static or type-check, unit, integration, and E2E with current command, version/lockfile source, CI trigger/job, meaningful coverage, and evidence-backed gaps. For applicable UI flows, separate real-app visual evidence from reusable assertion-bearing UI E2E; screenshots alone aren't E2E coverage. Record suitable existing runner or why none fits, and official compatibility evidence for fallbacks. Keep UI E2E separate from default CLI/API/service/contract tests. Identify supported success/error/validation/realistic-boundary behavior, source symbols, and consumer-visible assertions.
+      Per applicable component, matrix formatter, linter/static or type-check, unit, integration, and E2E with current command, version/lockfile source, existing verification CI trigger/job (or none by policy), meaningful coverage, and evidence-backed gaps. For applicable UI flows, separate real-app visual evidence from reusable assertion-bearing UI E2E; screenshots alone aren't E2E coverage. Record suitable existing runner or why none fits, and official compatibility evidence for fallbacks. Keep UI E2E separate from default CLI/API/service/contract tests. Identify supported success/error/validation/realistic-boundary behavior, source symbols, and consumer-visible assertions.
 
       E2E crosses an actual product boundary (built CLI, real HTTP/API entry point, or changed browser journey); use only discovered boundaries. Reuse existing runners; use real browser automation only for changed browser journeys with a justified reproducible path. Don't invent mobile/native apps, fake GUIs, or require a browser to relabel component tests. Never use live credentials or external network services.
 
@@ -33,8 +33,8 @@ steps:
 
       ## CI and reproducibility
 
-      Retain existing CI provider. Plan secret-free PR checks (including external contributions where supported), explicit least-privilege permissions, no privileged triggers or write credentials/secrets for untrusted code, and deploy/release jobs gated from untrusted PRs. Genuine failures fail commands: no ignored exits, weakened assertions, or `continue-on-error`.
-      Respect supported minimum versions and committed lockfiles. Use exact tool/runtime versions and locked/frozen installs where supported; plan smallest compatible pins for floating/unpinned tools and align local guidance/CI. Don't add another framework if existing tools suffice. Pin new CI actions/plugins to verified immutable versions; no secret-dependent test path.
+      Retain the existing verification CI provider only when policy permits and a PR/push verification workflow exists. For checks added there, plan secret-free PR jobs (including external contributions where supported), explicit least-privilege permissions, and no privileged triggers or write credentials/secrets for untrusted code; genuine failures fail commands with no ignored exits, weakened assertions, or `continue-on-error`. Do not alter delivery/operations workflows. If policy is local-only or there is no existing verification workflow to extend, make no CI-file changes; still plan and run repository-prescribed local checks and E2E.
+      Respect supported minimum versions and committed lockfiles. Use exact tool/runtime versions and locked/frozen installs where supported; plan smallest compatible pins for floating/unpinned tools and align local guidance/any allowed existing verification CI. Don't add another framework if existing tools suffice. Pin new CI actions/plugins only when changing an existing policy-permitted verification workflow; no secret-dependent test path.
 
       ## Required artifact
 
@@ -43,10 +43,10 @@ steps:
       - Repo/component inventory and current commands/versions.
       - Coverage matrix, applicability, and evidence for each gap.
       - Exact tests to add/complete, including error/boundary assertions and real E2E entry points.
-      - Exact formatter/linter/typecheck/test commands and CI jobs/triggers/permissions to add/repair.
+      - Exact formatter/linter/typecheck/test and local AGENTS.md/E2E commands; existing verification CI jobs/triggers/permissions to extend only when policy permits, or state no CI changes and why.
       - Reproducibility/version/lockfile changes and genuine prerequisites unavailable without secrets/hardware.
 
-      Read-only: don't change workspace files or run checks. An applicable layer isn't inapplicable merely because its check is absent.
+      Read-only: don't change workspace files or run checks. An applicable behavior layer is not inapplicable merely because its check is absent; absence of hosted verification CI under local-only policy is not a test-coverage gap.
     output_file: test-ci-gap-plan.md
     timeout: 30m
   apply-tests-and-ci:
@@ -74,21 +74,21 @@ steps:
       - Hurl: `hurl --test` against real local app endpoints; assert responses and relevant effects.
       - Pact: actual consumer generation and real-provider verification with provider states on both sides.
       Unavailable required runtime/tooling is blocked, not passed. Never use live credentials/production services or count protocol contract doubles as completed E2E.
-      4. Configure existing CI for every applicable secret-free PR check, including external contributions where supported. Separate/secret-gate deploy/release; set explicit least-privilege permissions; don't run untrusted changes under privileged triggers. Relevant nonzero commands fail jobs. Preserve verified platform matrices and integration-script checks.
+      4. If policy permits hosted checks and an existing PR/push verification workflow exists, integrate applicable secret-free checks there only; do not create CI files/workflows or alter delivery/operations workflows. Checks added to verification CI must use least-privilege permissions, safe untrusted-code triggers without write credentials/secrets, and genuine nonzero failure propagation. Preserve verified platform matrices and integration-script checks. Otherwise make no CI changes. In all cases, run mandated local checks and relevant existing E2E using repository instructions and record exact commands and results.
       5. Pin exact compatible versions; honor minimums; use committed lockfiles and locked/frozen installs where supported. Make installs reproducible; pin format/lint tools and CI actions/plugins. `stable`, `latest`, or semver ranges alone aren't reproducible. Don't silently raise supported minimums or replace tools.
-      6. Implement now, not backlog/scaffold/proposal. If a planned gap is already covered, leave it and cite the exact test and CI job. For an applicable unreachable prerequisite, do reachable work and state the exact blocker; don't substitute mocks or omit it.
+      6. Implement now, not backlog/scaffold/proposal. If a planned gap is already covered, leave it and cite the exact test and local command and, when applicable, existing CI job. For an applicable unreachable prerequisite, do reachable work and state the exact blocker; don't substitute mocks or omit it.
 
       Do not run verification checks; the next phase owns them.
 
       ## Required implementation report
 
-      Save concise evidence in `test-ci-implementation.md`. For every plan `COV`/`GAP` and additional addressed ID, record exactly one: `applied`, `already-covered`, `rejected`, or `blocked`. Cite source/test/CI paths and symbols, proving assertions, relevant commands/jobs. For `applied`, name changed files and assertion/gate; for `already-covered`, adequate evidence; for `rejected`, higher authority; for `blocked`, exact prerequisite and reachable work. Rejection/blockage isn't successful coverage.
+      Save concise evidence in `test-ci-implementation.md`. For every plan `COV`/`GAP` and additional addressed ID, record exactly one: `applied`, `already-covered`, `rejected`, or `blocked`. Cite source/test paths, proving assertions, and exact local commands; cite CI paths/jobs only when applicable. For `applied`, name changed files and assertion/gate; for `already-covered`, adequate evidence; for `rejected`, higher authority; for `blocked`, exact prerequisite and reachable work. Rejection/blockage isn't successful coverage.
 
       ### Implemented coverage
       - Applicable layers and satisfying tests/existing coverage, linked to IDs/evidence.
 
       ### CI and reproducibility
-      - Changed workflows/jobs/triggers/permissions and exact pins/lockfile behavior, linked to IDs/evidence.
+      - Existing verification CI changes and reproducibility, or why policy required no CI changes; local AGENTS.md/E2E commands and results, linked to IDs.
 
       ### Changed files
       - Every file and purpose.

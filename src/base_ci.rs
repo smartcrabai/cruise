@@ -413,6 +413,10 @@ mod tests {
             Ok(output(&github(Some("SURPRISE"), "defaultBranchRef"), 0)),
             Ok(output("not json", 0)),
             Ok(output(r#"{"errors":[{"message":"denied"}]}"#, 0)),
+            Ok(output(
+                r#"{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"abc123456789"}}}}}"#,
+                0,
+            )),
             Ok(output("{}", 1)),
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,

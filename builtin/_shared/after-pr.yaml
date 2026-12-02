@@ -95,6 +95,8 @@ steps:
 
       Repair only an evidence-backed failure within the approved scope. Preserve unrelated work and never weaken tests, scanners, assertions, required checks, or policy. Run applicable local checks; the host commits and publishes the exact staged tree, verifying it first when a trusted verifier is configured. Do not stage, commit, push, call the forge, or retry jobs yourself.
 
+      Do not add or change CI workflows, required checks, branch protections, or merge rules just to produce a green signal. A checkless target is valid only after the host confirms an empty current-head rollup (or no rollup) and no GitHub Actions suites, with GitHub reporting a clean merge state; API/auth errors are not empty results. Keep repository-prescribed local checks and existing E2E coverage; never silently skip them.
+
       A check marked `External` (a commit status or another app's check run, not GitHub Actions) has no log and cannot be retried: treat its description and details URL as its evidence, repair it only when they, or a local reproduction, show an in-scope cause in this repository, and otherwise return `wait`.
 
       Return exactly one JSON object with no Markdown:
@@ -320,15 +322,20 @@ steps:
         actions_failed=false
         actions_pending=false
         actions_seen=0
+        actions_workflow_runs=0
         suites_total=
         seen_cursors=' '
         if ! current_response=$(gh api graphql -f owner="$owner" -f name="$name" -F number={pr.number} -f head="$expected_head" -f query="$suite_query" 2>"$diagnostic_stderr"); then
-          actions_state=pending
+          actions_state=unavailable
           return
         fi
         detail_page_available=true
         while [ "$detail_page_available" = true ]; do
-          if ! printf '%s' "$current_response" | jq -e --arg head "$expected_head" '((.errors // []) | (type == "array" and length == 0)) and .data.repository.pullRequest.headRefOid == $head and .data.repository.object.oid == $head' >/dev/null 2>&1; then
+          if ! printf '%s' "$current_response" | jq -e '((.errors // []) | (type == "array" and length == 0)) and ((.data.repository.pullRequest.headRefOid | type) == "string") and ((.data.repository.object.oid | type) == "string") and ((.data.repository.object.checkSuites | type) == "object")' >/dev/null 2>&1; then
+            actions_state=unavailable
+            return
+          fi
+          if ! printf '%s' "$current_response" | jq -e --arg head "$expected_head" '.data.repository.pullRequest.headRefOid == $head and .data.repository.object.oid == $head' >/dev/null 2>&1; then
             actions_state=pending
             return
           fi
@@ -353,28 +360,36 @@ steps:
                 valid:(($suites | type) == "object" and ($suites.totalCount | type) == "number" and ($info | type) == "object" and ($info.hasNextPage | type) == "boolean" and (if $info.hasNextPage then ($info.endCursor | type) == "string" and $info.endCursor != "" else true end)),
                 total_count:$suites.totalCount,
                 node_count:($nodes | length),
-                pending: (([$runs[] | select(. == "pending" or . == "invalid")] | length) > 0),
+                workflow_run_count: ([$nodes[] | select((.workflowRun | type) == "object")] | length),
+                pending: (([$runs[] | select(. == "pending")] | length) > 0),
+                invalid: (([$runs[] | select(. == "invalid")] | length) > 0),
                 failed: (([$runs[] | select(. == "failed")] | length) > 0),
                 more:($info.hasNextPage == true),
                 cursor:(if ($info.endCursor | type) == "string" then $info.endCursor else "" end)
               }}
           '); then
-            actions_state=pending
+            actions_state=unavailable
             return
           fi
           if [ "$(printf '%s' "$page" | jq -r '.valid')" != true ]; then
-            actions_state=pending
+            actions_state=unavailable
             return
           fi
           page_total_count=$(printf '%s' "$page" | jq -r '.total_count')
           if [ -z "$suites_total" ]; then
             suites_total=$page_total_count
           elif [ "$suites_total" -ne "$page_total_count" ]; then
-            actions_state=pending
+            actions_state=unavailable
             return
           fi
           page_node_count=$(printf '%s' "$page" | jq -r '.node_count')
           actions_seen=$((actions_seen + page_node_count))
+          page_workflow_run_count=$(printf '%s' "$page" | jq -r '.workflow_run_count')
+          actions_workflow_runs=$((actions_workflow_runs + page_workflow_run_count))
+          if [ "$(printf '%s' "$page" | jq -r '.invalid')" = true ]; then
+            actions_state=unavailable
+            return
+          fi
           if [ "$(printf '%s' "$page" | jq -r '.failed')" = true ]; then actions_failed=true; fi
           if [ "$(printf '%s' "$page" | jq -r '.pending')" = true ]; then actions_pending=true; fi
           if [ "$(printf '%s' "$page" | jq -r '.more')" != true ]; then
@@ -382,22 +397,24 @@ steps:
             break
           fi
           if [ "$actions_seen" -ge "$suites_total" ] || [ "$page_node_count" -eq 0 ]; then
-            actions_state=pending
+            actions_state=unavailable
             return
           fi
           page_cursor=$(printf '%s' "$page" | jq -r '.cursor')
           case "$seen_cursors" in
             *" $page_cursor "*)
-              actions_state=pending
+              actions_state=unavailable
               return ;;
           esac
           seen_cursors="$seen_cursors$page_cursor "
           if ! current_response=$(gh api graphql -f owner="$owner" -f name="$name" -F number={pr.number} -f head="$expected_head" -f after="$page_cursor" -f query="$suite_query" 2>"$diagnostic_stderr"); then
-            actions_state=pending
+            actions_state=unavailable
             return
           fi
         done
-        if [ "$actions_pending" = true ] || [ "$actions_seen" -ne "$suites_total" ]; then
+        if [ "$actions_seen" -ne "$suites_total" ]; then
+          actions_state=unavailable
+        elif [ "$actions_pending" = true ]; then
           actions_state=pending
         elif [ "$actions_failed" = true ]; then
           actions_state=failed
@@ -669,13 +686,21 @@ steps:
                   ci_diagnostic invalid_check_count
                   exit 1
                 fi
-                if [ "$check_count" -eq 0 ]; then
+                if [ "$check_count" -eq 0 ] && [ "$state" = SUCCESS ]; then
                   state=no-checks
                 fi
               fi
             fi
+            case "$state" in
+              no-checks|not-registered|PENDING|EXPECTED)
+                if [ "$rollup_head" = "$expected_head" ] && [ "$check_count" -eq 0 ] && [ "$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.mergeable')" = CONFLICTING ]; then
+                  merge_state=$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.mergeStateStatus')
+                  printf 'GitHub PR #%s has a merge conflict (mergeStateStatus=%s); pull_request workflows do not run while the conflict remains unresolved.\n' {pr.number} "$merge_state"
+                  exit 0
+                fi ;;
+            esac
             poll_ready=false
-            if [ "$check_count" -gt 0 ]; then
+            if [ "$check_count" -gt 0 ] || [ "$state" = FAILURE ] || [ "$state" = ERROR ]; then
               case "$state" in
                 SUCCESS)
                   github_actions_status
@@ -687,6 +712,11 @@ steps:
                       collect_github_failures
                       ci_diagnostic ci_failed
                       exit 1 ;;
+                    unavailable)
+                      cat "$diagnostic_stderr" >&2
+                      printf 'GitHub Actions suite status could not be confirmed for HEAD %s.\n' "$expected_head" >&2
+                      ci_diagnostic api_error
+                      exit 1 ;;
                   esac ;;
                 FAILURE|ERROR)
                   github_actions_status
@@ -697,8 +727,45 @@ steps:
                       collect_github_failures
                       ci_diagnostic ci_failed
                       exit 1 ;;
+                    unavailable)
+                      cat "$diagnostic_stderr" >&2
+                      printf 'GitHub Actions suite status could not be confirmed for HEAD %s.\n' "$expected_head" >&2
+                      ci_diagnostic api_error
+                      exit 1 ;;
                   esac ;;
                 PENDING|EXPECTED) ;;
+                *)
+                  printf 'GitHub returned unknown CI state for PR #%s: expected HEAD %s, PR HEAD %s, rollup HEAD %s, state %s, checks %s.\n' {pr.number} "$expected_head" "$pr_head" "$rollup_head" "$state" "$check_count" >&2
+                  ci_diagnostic unknown_state
+                  exit 1 ;;
+              esac
+            else
+              case "$state" in
+                no-checks|not-registered|PENDING|EXPECTED)
+                  github_actions_status
+                  case "$actions_state" in
+                    ready)
+                      if [ "$actions_workflow_runs" -eq 0 ] \
+                        && [ "$state" != PENDING ] \
+                        && [ "$state" != EXPECTED ] \
+                        && [ "$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.mergeable')" = MERGEABLE ] \
+                        && [ "$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.mergeStateStatus')" = CLEAN ]; then
+                        poll_ready=true
+                      fi ;;
+                    pending) ;;
+                    failed)
+                      printf 'GitHub Actions workflow run failed for PR #%s at HEAD %s.\n' {pr.number} "$expected_head" >&2
+                      state=FAILURE
+                      collect_github_failures
+                      ci_diagnostic ci_failed
+                      exit 1 ;;
+                    unavailable)
+                      cat "$diagnostic_stderr" >&2
+                      printf 'GitHub Actions suite status could not be confirmed for HEAD %s.\n' "$expected_head" >&2
+                      ci_diagnostic api_error
+                      exit 1 ;;
+                  esac ;;
+                stale-rollup) ;;
                 *)
                   printf 'GitHub returned unknown CI state for PR #%s: expected HEAD %s, PR HEAD %s, rollup HEAD %s, state %s, checks %s.\n' {pr.number} "$expected_head" "$pr_head" "$rollup_head" "$state" "$check_count" >&2
                   ci_diagnostic unknown_state
@@ -713,7 +780,11 @@ steps:
             if [ "$poll_ready" = true ]; then
               ready_streak=$((ready_streak + 1))
               if [ "$ready_streak" -ge 2 ]; then
-                printf 'GitHub CI passed for HEAD %s (%s checks).\n' "$expected_head" "$check_count"
+                if [ "$check_count" -eq 0 ]; then
+                  printf 'GitHub confirmed no CI checks or Actions workflows for HEAD %s; mergeability is clean.\n' "$expected_head"
+                else
+                  printf 'GitHub CI passed for HEAD %s (%s checks).\n' "$expected_head" "$check_count"
+                fi
                 {cruise.bin} internal premise-ci-passed || exit 1
                 exit 0
               fi
