@@ -1850,6 +1850,55 @@ async fn github_resync_reason(
     Ok(None)
 }
 
+struct GitHubCheckReadiness {
+    status: GitHubCheckStatus,
+    confirmed: bool,
+    no_ci: bool,
+}
+
+async fn github_check_readiness(
+    reference: &ProviderRef,
+    request: &AutoSquashRequest<'_>,
+    expected_head: &str,
+    snapshot: &GitHubSnapshot,
+    snapshot_status: GitHubCheckStatus,
+) -> Result<GitHubCheckReadiness, AutoSquashError> {
+    let current_head_rollup =
+        snapshot.contexts_registered && snapshot.check_commit_oid.as_deref() == Some(expected_head);
+    let no_rollup = !snapshot.contexts_registered
+        && snapshot.check_state.is_none()
+        && snapshot.check_commit_oid.is_none();
+    let mut status = if current_head_rollup {
+        snapshot_status
+    } else {
+        GitHubCheckStatus::Green
+    };
+    let check_suite_count =
+        if status != GitHubCheckStatus::Failed && (current_head_rollup || no_rollup) {
+            let (count, suite_status) =
+                inspect_github_check_suites(reference, request, expected_head).await?;
+            status = status.combine(suite_status);
+            Some(count)
+        } else {
+            None
+        };
+    if status == GitHubCheckStatus::Failed {
+        return Err(AutoSquashError::Rejected(
+            "GitHub CI failed for the current pull request head".to_string(),
+        ));
+    }
+    let no_ci = check_suite_count == Some(0)
+        && (no_rollup
+            || (current_head_rollup
+                && snapshot.context_total == 0
+                && snapshot.check_state.as_deref() == Some("SUCCESS")));
+    Ok(GitHubCheckReadiness {
+        status,
+        confirmed: (current_head_rollup && snapshot.context_total > 0) || no_ci,
+        no_ci,
+    })
+}
+
 async fn github_merge_readiness(
     reference: &ProviderRef,
     request: &AutoSquashRequest<'_>,
@@ -1886,43 +1935,20 @@ async fn github_merge_readiness(
             "GitHub pull request is not open".to_string(),
         ));
     }
-    let current_head_rollup =
-        snapshot.contexts_registered && snapshot.check_commit_oid.as_deref() == Some(expected_head);
-    let no_rollup = !snapshot.contexts_registered
-        && snapshot.check_state.is_none()
-        && snapshot.check_commit_oid.is_none();
-    let mut check_status = if current_head_rollup {
-        snapshot_check_status
-    } else {
-        GitHubCheckStatus::Green
-    };
-    let check_suite_count =
-        if check_status != GitHubCheckStatus::Failed && (current_head_rollup || no_rollup) {
-            let (count, suite_status) =
-                inspect_github_check_suites(reference, request, expected_head).await?;
-            check_status = check_status.combine(suite_status);
-            Some(count)
-        } else {
-            None
-        };
-    if check_status == GitHubCheckStatus::Failed {
-        return Err(AutoSquashError::Rejected(
-            "GitHub CI failed for the current pull request head".to_string(),
-        ));
-    }
-    let no_ci = check_suite_count == Some(0)
-        && (no_rollup
-            || (current_head_rollup
-                && snapshot.context_total == 0
-                && snapshot.check_state.as_deref() == Some("SUCCESS")));
-    let current_head_checks_confirmed =
-        (current_head_rollup && snapshot.context_total > 0) || no_ci;
+    let check_readiness = github_check_readiness(
+        reference,
+        request,
+        expected_head,
+        &snapshot,
+        snapshot_check_status,
+    )
+    .await?;
     validate_github_review_policy(
         reference,
         request,
         &snapshot.metadata,
         &check_names,
-        current_head_checks_confirmed,
+        check_readiness.confirmed,
     )
     .await?;
     if let Some(reason) = github_resync_reason(
@@ -1944,9 +1970,9 @@ async fn github_merge_readiness(
     ) {
         ("MERGEABLE", "CLEAN") => false,
         ("MERGEABLE", "UNSTABLE")
-            if !current_head_checks_confirmed
-                || check_status == GitHubCheckStatus::Pending
-                || no_ci =>
+            if !check_readiness.confirmed
+                || check_readiness.status == GitHubCheckStatus::Pending
+                || check_readiness.no_ci =>
         {
             true
         }
@@ -1959,7 +1985,7 @@ async fn github_merge_readiness(
         }
     };
 
-    let (readiness, reason) = if !current_head_checks_confirmed {
+    let (readiness, reason) = if !check_readiness.confirmed {
         (
             GitHubReadiness::Pending,
             Some(if snapshot.context_total > 0 {
@@ -1968,7 +1994,7 @@ async fn github_merge_readiness(
                 "CI registration"
             }),
         )
-    } else if check_status == GitHubCheckStatus::Pending {
+    } else if check_readiness.status == GitHubCheckStatus::Pending {
         (GitHubReadiness::CiPending, Some("current-head CI checks"))
     } else if mergeability_pending {
         (GitHubReadiness::Pending, Some("GitHub mergeability"))

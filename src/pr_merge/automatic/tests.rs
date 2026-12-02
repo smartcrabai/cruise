@@ -728,12 +728,10 @@ async fn github_merges_confirmed_checkless_head_with_private_free_rules_limit() 
     ] {
         let mut fixture = Fixture::new();
         let mut status = github_status(&fixture.head);
-        if !rollup.is_null() {
-            status["data"]["repository"]["pullRequest"]["statusCheckRollup"] = rollup;
+        status["data"]["repository"]["pullRequest"]["statusCheckRollup"] = rollup;
+        if status["data"]["repository"]["pullRequest"]["statusCheckRollup"].is_object() {
             status["data"]["repository"]["pullRequest"]["statusCheckRollup"]["commit"]["oid"] =
                 json!(fixture.head);
-        } else {
-            status["data"]["repository"]["pullRequest"]["statusCheckRollup"] = rollup;
         }
         fixture.configure_github(&github_open_identity(&fixture.head), &status, &json!([]));
         if status["data"]["repository"]["pullRequest"]["statusCheckRollup"].is_null() {
@@ -782,7 +780,11 @@ async fn github_rejects_empty_rollup_with_pending_failure_or_required_checks() {
         matches!(&result, Err(AutoSquashError::Rejected(reason)) if reason.contains("readiness timed out")),
         "pending no-context rollup must remain blocked: {result:?}"
     );
-    assert!(fixture.effect_lines().is_empty());
+    assert_eq!(
+        fixture.effect_lines(),
+        Vec::<String>::new(),
+        "pending no-context rollup must not merge"
+    );
 
     let fixture = Fixture::new();
     let mut failed = github_status(&fixture.head);
@@ -833,7 +835,11 @@ async fn github_rejects_api_and_auth_errors_instead_of_treating_them_as_no_ci() 
         squash_merge(fixture.request("https://github.com/acme/service/pull/7", None)).await;
 
     assert!(matches!(result, Err(AutoSquashError::CommandFailed(_))));
-    assert!(fixture.effect_lines().is_empty());
+    assert_eq!(
+        fixture.effect_lines(),
+        Vec::<String>::new(),
+        "GraphQL API error must not merge"
+    );
 
     let mut fixture = Fixture::new();
     let mut no_checks = github_status(&fixture.head);
@@ -854,7 +860,11 @@ async fn github_rejects_api_and_auth_errors_instead_of_treating_them_as_no_ci() 
         squash_merge(fixture.request("https://github.com/acme/service/pull/7", None)).await;
 
     assert!(matches!(result, Err(AutoSquashError::CommandFailed(_))));
-    assert!(fixture.effect_lines().is_empty());
+    assert_eq!(
+        fixture.effect_lines(),
+        Vec::<String>::new(),
+        "unrecognized authorization error must not merge"
+    );
 }
 
 #[tokio::test]

@@ -3,6 +3,9 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT" || exit 1
+# Browser and Action fixtures launch this checkout's target/debug/cruise-runtime.
+export CARGO_TARGET_DIR="$ROOT/target" CARGO_BUILD_BUILD_DIR="$ROOT/target"
+unset WEBUI_BDD_BIN
 
 usage() {
   cat <<'EOF'
@@ -50,7 +53,7 @@ if ((run_check_self_test == 0)); then
   for command in "${required[@]}"; do
     command -v "$command" >/dev/null 2>&1 || missing+=("$command")
   done
-  if ! cargo nextest --version 2>/dev/null | grep -q '^cargo-nextest 0\.9\.152 '; then
+  if ! cargo-nextest --version 2>/dev/null | grep -q '^cargo-nextest 0\.9\.152 '; then
     missing+=(cargo-nextest-0.9.152)
   fi
   if ! python3 -c 'import yaml' 2>/dev/null; then
@@ -300,7 +303,7 @@ run_check list-actions-cli-regressions cargo +1.99.1 test --locked --all-feature
 run_check list-actions-format cargo +1.99.1 fmt --check
 
 # The responsive WebUI job builds the production daemon and runs every direct Chromium contract.
-run_check webui-runtime-build cargo +1.99.1 build --locked --all-features --bin cruise-runtime
+run_check webui-runtime-build cargo +1.99.1 build --locked --all-features --bin cruise-runtime || exit 1
 run_check webui-quint-formal-first bash scripts/check_quint_formal_first.sh
 browser_tests=(
   graph-flags.mjs
@@ -359,13 +362,25 @@ else
   echo 'NOT RUN: Docker image build (CI builds Linux binaries; this host cannot produce the matching Linux executables).' | tee -a "$RUN/results.log"
 fi
 
+build_and_check_release() (
+  set -euo pipefail
+  local manifest="$RUN/native-dist-manifest.json"
+  dist build --artifacts=local --target "$1" --output-format=json > "$manifest"
+  python3 scripts/check_update_artifacts.py --target "$1" --manifest "$manifest" --artifact-dir target/distrib
+)
+
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) release_target=x86_64-unknown-linux-gnu ;;
   Darwin-arm64) release_target=aarch64-apple-darwin ;;
 esac
 run_check release-plan dist plan --output-format=json
-run_check release-native-artifacts dist build --artifacts=local --target "$release_target" --output-format=json
-echo 'NOT RUN: full native-updater artifact manifest verification (requires all five release targets from Linux, macOS, and Windows builders).' | tee -a "$RUN/results.log"
+if [[ -n ${CRUISE_DIST_ARTIFACT_DIR:-} ]]; then
+  run_check release-artifact-matrix python3 scripts/check_update_artifacts.py \
+    --manifest "$CRUISE_DIST_ARTIFACT_DIR/global-dist-manifest.json" --artifact-dir "$CRUISE_DIST_ARTIFACT_DIR"
+else
+  echo 'NOT RUN: all-target updater contract (set CRUISE_DIST_ARTIFACT_DIR to the assembled native artifacts and global-dist-manifest.json).' | tee -a "$RUN/results.log"
+fi
+run_check release-native-artifacts build_and_check_release "$release_target"
 echo 'NOT RUN: token-exchange deployment, Docker push, and release upload/create steps; they publish or deploy and are intentionally excluded.' | tee -a "$RUN/results.log"
 
 if ((run_jcode)); then
