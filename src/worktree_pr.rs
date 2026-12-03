@@ -913,11 +913,10 @@ pub(crate) async fn run_after_pr_steps_with_checkpoint(
         }
         Err(
             e @ (CruiseError::MissingJcodeModel(_)
-            | CruiseError::PromptReplayBlocked(_)
             | CruiseError::GitHubReviewFailed { .. }
             | CruiseError::RequiredCommandFailed { .. }),
         ) => Err(e),
-        Err(e) if critical_merge_enabled => Err(e),
+        Err(e) if critical_merge_enabled || e.prompt_replay_blocked() => Err(e),
         Ok(_) | Err(CruiseError::StepPaused) => Ok(()),
         Err(e) => {
             crate::status_eprintln!("warning: after-pr steps failed: {e}");
@@ -3344,7 +3343,7 @@ mod tests {
     #[tokio::test]
     async fn after_pr_does_not_hide_a_mixed_attempt_with_unknown_effects() -> Result<()> {
         let tmp = TempDir::new()?;
-        let compiled = crate::workflow::compile(crate::config::WorkflowConfig::from_yaml(
+        let config = crate::config::WorkflowConfig::from_yaml(
             r#"
 model:
   - {model: primary, command: [/bin/sh, -c, 'printf x >> attempted; echo HTTP 429 >&2; exit 1']}
@@ -3357,7 +3356,9 @@ after-pr:
     prompt: finish
     allow_commit: true
 "#,
-        )?)?;
+        )
+        .unwrap_or_else(|error| panic!("parse after-PR fixture: {error}"));
+        let compiled = crate::workflow::compile(config)?;
         let mut vars = VariableStore::new("test".to_string());
         let mut tracker = FileTracker::with_root(tmp.path().to_path_buf());
         let result = run_after_pr_steps_for_test(
