@@ -217,19 +217,17 @@ pub struct WorkflowConfig {
     pub sdk: Option<String>,
 
     /// Default model for prompt steps (e.g. "sonnet"). Per-step model overrides this.
-    /// In jcode mode, a list uses its first entry as the primary model and the
-    /// remaining entries as an implicit fallback chain; command mode uses only
-    /// the first entry.
+    /// remaining entries are fallback candidates. Under a command default, strings retain
+    /// the legacy first-only behavior; object entries enable mixed-backend selection.
+    /// `plan_model` follows the same rules.
     pub model: Option<ModelSpec>,
 
     /// Subagent model; plain model strings resolve in the jcode backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_model: Option<ModelEntry>,
 
-    /// Model to use for the built-in plan step (falls back to `model`). In jcode
-    /// mode, a list uses its first entry as the primary model and the remaining
-    /// entries as an implicit fallback chain; command mode uses only the first
-    /// entry.
+    /// Model or candidate list for the built-in plan step (falls back to `model`).
+    /// Candidate objects may override the effective backend for this candidate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_model: Option<ModelSpec>,
 
@@ -378,8 +376,7 @@ pub enum ModelEntry {
     SdkModel(SdkModel),
 }
 
-/// Scheduled model entry. The optional `sdk` field remains only so validation
-/// can clearly reject SDK-qualified objects from older configs.
+/// Scheduled model entry, optionally selecting a candidate-specific backend.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SdkModel {
@@ -389,6 +386,12 @@ pub struct SdkModel {
         skip_serializing_if = "Option::is_none"
     )]
     pub sdk: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_command",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command: Option<Vec<String>>,
     pub model: String,
     #[serde(
         default,
@@ -402,6 +405,12 @@ fn deserialize_present_string<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_command<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_disabled_during<'de, D: serde::Deserializer<'de>>(
@@ -482,38 +491,67 @@ impl ModelSpec {
         }
     }
 
-    /// Validate scheduled model objects; SDK-qualified objects are unsupported.
+    /// Validate model-list objects for the field that owns this specification.
+    ///
+    /// Backend overrides are available only for `model` and `plan_model`;
+    /// advisor objects retain their SDK-only scheduling shape.
     ///
     /// # Errors
     ///
-    /// Returns an error for SDK-qualified objects, blank models, or invalid
-    /// `disabled_during` windows.
+    /// Returns an error for unsupported backends, invalid command argv, blank
+    /// models, or invalid `disabled_during` windows.
     pub fn validate(&self, field: &str) -> crate::error::Result<()> {
+        use crate::error::CruiseError;
+
+        let allows_backend_override = matches!(field, "model" | "plan_model");
         if let Self::Multiple(entries) = self {
             for (index, entry) in entries.iter().enumerate() {
-                if let ModelEntry::SdkModel(entry) = entry {
-                    if entry.sdk.is_some() {
-                        return Err(crate::error::CruiseError::InvalidStepConfig(format!(
-                            "`{field}[{index}]`: SDK-qualified model objects are unsupported; use a plain model string"
-                        )));
+                let ModelEntry::SdkModel(entry) = entry else {
+                    continue;
+                };
+                let invalid = |reason: &str| {
+                    CruiseError::InvalidStepConfig(format!("`{field}[{index}]`: {reason}"))
+                };
+                if !allows_backend_override && entry.sdk.is_some() {
+                    return Err(invalid(
+                        "SDK-qualified model objects are unsupported; use a plain model string",
+                    ));
+                }
+                if !allows_backend_override && entry.command.is_some() {
+                    return Err(invalid(
+                        "backend overrides are supported only for `model` and `plan_model` candidates",
+                    ));
+                }
+                if entry.sdk.is_some() && entry.command.is_some() {
+                    return Err(invalid("`sdk` and `command` are mutually exclusive"));
+                }
+                if let Some(sdk) = &entry.sdk {
+                    validate_sdk_name(sdk, &format!("{field}[{index}].sdk"))?;
+                }
+                if let Some(command) = &entry.command {
+                    if command.is_empty() || command[0].trim().is_empty() {
+                        return Err(invalid("`command` must contain a nonblank executable"));
                     }
-                    if entry.disabled_during.is_empty() {
-                        return Err(crate::error::CruiseError::InvalidStepConfig(format!(
-                            "`{field}[{index}]` object must set `disabled_during`; use a plain string otherwise"
-                        )));
+                    if command.iter().any(|argument| argument.contains('\0')) {
+                        return Err(invalid("`command` arguments must not contain NUL"));
                     }
-                    if entry.model.trim().is_empty() {
-                        return Err(crate::error::CruiseError::InvalidStepConfig(format!(
-                            "`{field}[{index}].model` must not be blank"
-                        )));
-                    }
-                    for (window_index, window) in entry.disabled_during.iter().enumerate() {
-                        crate::model_schedule::parse_time_window(window).map_err(|error| {
-                            crate::error::CruiseError::InvalidStepConfig(format!(
-                                "`{field}[{index}].disabled_during[{window_index}]`: {error}"
-                            ))
-                        })?;
-                    }
+                }
+                if entry.model.trim().is_empty() {
+                    return Err(CruiseError::InvalidStepConfig(format!(
+                        "`{field}[{index}].model` must not be blank"
+                    )));
+                }
+                if !allows_backend_override && entry.disabled_during.is_empty() {
+                    return Err(invalid(
+                        "object must set `disabled_during`; use a plain string otherwise",
+                    ));
+                }
+                for (window_index, window) in entry.disabled_during.iter().enumerate() {
+                    crate::model_schedule::parse_time_window(window).map_err(|error| {
+                        CruiseError::InvalidStepConfig(format!(
+                            "`{field}[{index}].disabled_during[{window_index}]`: {error}"
+                        ))
+                    })?;
                 }
             }
         }
@@ -523,6 +561,32 @@ impl ModelSpec {
     #[must_use]
     pub fn has_time_windows(&self) -> bool {
         matches!(self, Self::Multiple(entries) if entries.iter().any(|entry| matches!(entry, ModelEntry::SdkModel(entry) if !entry.disabled_during.is_empty())))
+    }
+
+    /// Whether this spec opts into ordered candidate selection rather than
+    /// legacy command-mode first-only routing.
+    #[must_use]
+    pub fn uses_candidate_backends(&self, default_is_command: bool) -> bool {
+        matches!(self, Self::Multiple(entries) if entries.iter().any(|entry| match entry {
+            ModelEntry::String(_) => false,
+            ModelEntry::SdkModel(entry) => {
+                entry.sdk.is_some() || entry.command.is_some() || default_is_command
+            }
+        }))
+    }
+
+    /// Whether any effective candidate resolves to the command backend.
+    #[must_use]
+    pub fn includes_command(&self, default_is_command: bool) -> bool {
+        match self {
+            Self::Single(_) => default_is_command,
+            Self::Multiple(entries) if entries.is_empty() => default_is_command,
+            Self::Multiple(entries) => entries.iter().any(|entry| match entry {
+                ModelEntry::SdkModel(entry) if entry.command.is_some() => true,
+                ModelEntry::SdkModel(entry) if entry.sdk.is_some() => false,
+                ModelEntry::String(_) | ModelEntry::SdkModel(_) => default_is_command,
+            }),
+        }
     }
 }
 
@@ -1658,6 +1722,7 @@ const CONFIG_CHECKS: &[fn(&WorkflowConfig) -> crate::error::Result<()>] = &[
     validate_timeouts,
     validate_when,
     validate_retry,
+    validate_candidate_tools,
 ];
 
 /// Run independent configuration checks in runtime order and collect their errors.
@@ -1770,7 +1835,14 @@ fn validate_mcp_servers(config: &WorkflowConfig) -> crate::error::Result<()> {
     if config.mcp_servers.is_empty() {
         return Ok(());
     }
-    if config.sdk.is_none() && !config.command.is_empty() {
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
+    if executor.includes_command(config.model.as_ref())
+        || executor.includes_command(crate::model_selection::planning_spec(
+            config.plan_model.as_ref(),
+            config.model.as_ref(),
+        ))
+        || prompt_steps(config).any(|step| step_includes_command(config, &executor, step))
+    {
         return Err(CruiseError::InvalidStepConfig(
             "`mcp_servers` requires the jcode SDK backend; the command backend cannot receive MCP servers"
                 .to_string(),
@@ -2266,6 +2338,17 @@ pub(crate) fn validate_retry(config: &WorkflowConfig) -> crate::error::Result<()
             }
         }
     }
+    let backend = crate::model_selection::PromptBackend::from_config(&config.command);
+    for spec in [config.model.as_ref(), config.plan_model.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if spec.uses_candidate_backends(backend.is_command()) {
+            let candidates =
+                crate::model_selection::resolve_candidates(Some(spec), backend.clone());
+            crate::retry::validate_candidate_chain(Some(retry), &candidates)?;
+        }
+    }
     Ok(())
 }
 
@@ -2302,7 +2385,7 @@ pub fn validate_sdk(config: &WorkflowConfig) -> crate::error::Result<()> {
     ] {
         if let Some(spec) = spec {
             spec.validate(field)?;
-            if !config.command.is_empty() && spec.has_time_windows() {
+            if field == "advisor_model" && !config.command.is_empty() && spec.has_time_windows() {
                 return Err(CruiseError::InvalidStepConfig(format!(
                     "`command` cannot be combined with `disabled_during` on `{field}` candidates; time windows require the jcode SDK backend"
                 )));
@@ -2339,9 +2422,84 @@ pub fn validate_sdk_name(sdk: &str, _field: &str) -> crate::error::Result<()> {
 ///
 /// Returns an error when computer use is requested for an unsupported backend
 /// or is configured on a non-prompt step.
+fn prompt_steps(config: &WorkflowConfig) -> impl Iterator<Item = &StepConfig> {
+    config
+        .steps
+        .values()
+        .chain(config.after_pr.values())
+        .chain(
+            config
+                .groups
+                .values()
+                .flat_map(|group| group.steps.values()),
+        )
+        .flat_map(|step| {
+            std::iter::once(step).chain(step.parallel.iter().flat_map(IndexMap::values))
+        })
+        .filter(|step| {
+            step.prompt.is_some() || step.prompt_file.is_some() || step.github_review.is_some()
+        })
+}
+
+fn step_includes_command(
+    config: &WorkflowConfig,
+    executor: &crate::executor::Executor,
+    step: &StepConfig,
+) -> bool {
+    let model = if step.advisor {
+        crate::model_selection::advisor_spec(
+            config.advisor_model.as_ref(),
+            config.plan_model.as_ref(),
+            config.model.as_ref(),
+        )
+    } else {
+        config.model.as_ref()
+    };
+    executor.step_includes_command(step.model.as_deref(), model)
+}
+
+fn validate_candidate_tools(config: &WorkflowConfig) -> crate::error::Result<()> {
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
+    if !executor.uses_candidate_backends(config.model.as_ref()) {
+        return Ok(());
+    }
+    for step in prompt_steps(config) {
+        if !step.advisor && step_includes_command(config, &executor, step) {
+            let feature = if step.require_bubblewrap {
+                Some("require_bubblewrap")
+            } else if step
+                .if_condition
+                .as_ref()
+                .is_some_and(|condition| condition.no_file_changes.is_some())
+            {
+                Some("the SDK skip_step tool for if.no-file-changes")
+            } else {
+                None
+            };
+            if let Some(feature) = feature {
+                return Err(crate::error::CruiseError::InvalidStepConfig(format!(
+                    "command model candidates cannot be combined with {feature}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that computer-use settings target prompt turns on the jcode backend.
+///
+/// # Errors
+///
+/// Returns an error when a computer-use request or step override cannot run on
+/// the jcode backend or is configured on a non-prompt step.
 pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()> {
-    let command_backend = !config.command.is_empty();
-    if config.computer_use() && command_backend {
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
+    if config.computer_use()
+        && executor.includes_command(crate::model_selection::planning_spec(
+            config.plan_model.as_ref(),
+            config.model.as_ref(),
+        ))
+    {
         return Err(computer_use_backend_error(None));
     }
 
@@ -2351,14 +2509,18 @@ pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()
         .chain(&config.after_pr)
         .chain(config.groups.values().flat_map(|group| &group.steps))
     {
-        if step.computer_use.unwrap_or(config.computer_use()) && command_backend {
+        if step.computer_use.unwrap_or(config.computer_use())
+            && step_includes_command(config, &executor, step)
+        {
             return Err(computer_use_backend_error(Some(name)));
         }
         validate_computer_use_step(name, step)?;
         if let Some(children) = &step.parallel {
             for (child_name, child) in children {
                 let path = format!("{name}/{child_name}");
-                if child.computer_use.unwrap_or(config.computer_use()) && command_backend {
+                if child.computer_use.unwrap_or(config.computer_use())
+                    && step_includes_command(config, &executor, child)
+                {
                     return Err(computer_use_backend_error(Some(&path)));
                 }
                 validate_computer_use_step(&path, child)?;
@@ -2373,15 +2535,28 @@ pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()
 pub(crate) fn planning_model_candidates(
     config: &WorkflowConfig,
 ) -> crate::model_selection::ModelCandidates {
-    use crate::model_selection::{Sdk, planning_spec, resolve_candidates};
-    let sdk = Sdk::from_name(config.sdk.as_deref().unwrap_or("jcode")).unwrap_or(Sdk::Jcode);
+    effective_auth_candidates(
+        config,
+        crate::model_selection::planning_spec(config.plan_model.as_ref(), config.model.as_ref()),
+        &crate::model_selection::PromptBackend::from_config(&config.command),
+    )
+}
+
+fn effective_auth_candidates(
+    config: &WorkflowConfig,
+    spec: Option<&ModelSpec>,
+    backend: &crate::model_selection::PromptBackend,
+) -> crate::model_selection::ModelCandidates {
+    let candidates = crate::model_selection::resolve_candidates(spec, backend.clone());
+    let use_startup_candidates =
+        spec.is_some_and(|spec| spec.uses_candidate_backends(backend.is_command()));
     crate::retry::effective_candidates(
-        config.retry.as_ref(),
-        &resolve_candidates(
-            planning_spec(config.plan_model.as_ref(), config.model.as_ref()),
-            sdk,
-        ),
-        sdk,
+        config
+            .retry
+            .as_ref()
+            .filter(|retry| retry.model_fallback || !use_startup_candidates),
+        &candidates,
+        backend.clone(),
     )
 }
 
@@ -2391,13 +2566,11 @@ pub(crate) fn execution_model_candidates(
     flags: &crate::flags::FlagValues,
     skipped_steps: &[String],
 ) -> crate::model_selection::ModelCandidates {
-    use crate::model_selection::{
-        ModelCandidates, Sdk, advisor_spec, resolve_candidates, select_step_model,
-    };
+    use crate::model_selection::{ModelCandidates, PromptBackend, advisor_spec, step_model_spec};
     fn collect_step(
         config: &WorkflowConfig,
         step: &StepConfig,
-        sdk: Sdk,
+        backend: &PromptBackend,
         candidates: &mut ModelCandidates,
     ) {
         let spec = if step.advisor {
@@ -2409,25 +2582,17 @@ pub(crate) fn execution_model_candidates(
         } else {
             config.model.as_ref()
         };
-        let models = select_step_model(spec, step.model.as_deref(), sdk);
-        candidates.extend(crate::retry::effective_candidates(
-            config.retry.as_ref(),
-            &models,
-            sdk,
-        ));
+        let model = step_model_spec(spec, step.model.as_deref(), backend.clone());
+        candidates.extend(effective_auth_candidates(config, model.as_ref(), backend));
         if let Some(children) = &step.parallel {
             for child in children.values() {
-                collect_step(config, child, sdk, candidates);
+                collect_step(config, child, backend, candidates);
             }
         }
     }
 
-    let sdk = Sdk::from_name(config.sdk.as_deref().unwrap_or("jcode")).unwrap_or(Sdk::Jcode);
-    let mut candidates = crate::retry::effective_candidates(
-        config.retry.as_ref(),
-        &resolve_candidates(config.model.as_ref(), sdk),
-        sdk,
-    );
+    let backend = PromptBackend::from_config(&config.command);
+    let mut candidates = effective_auth_candidates(config, config.model.as_ref(), &backend);
     for step in config
         .steps
         .iter()
@@ -2445,7 +2610,7 @@ pub(crate) fn execution_model_candidates(
                 .flat_map(|group| group.steps.values()),
         )
     {
-        collect_step(config, step, sdk, &mut candidates);
+        collect_step(config, step, &backend, &mut candidates);
     }
     candidates
 }
@@ -2455,10 +2620,7 @@ fn validate_tool_restrictions(config: &WorkflowConfig) -> crate::error::Result<(
     use crate::error::CruiseError;
     use crate::tool_policy::ToolRestriction;
 
-    let command_backend = matches!(
-        crate::executor::Executor::new(config.sdk.as_deref(), &config.command),
-        crate::executor::Executor::Command { .. }
-    );
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
     let check_names = |name: &str, restrictions: &[ToolRestriction]| {
         for restriction in restrictions {
             if let ToolRestriction::McpServer(server) = restriction
@@ -2481,7 +2643,7 @@ fn validate_tool_restrictions(config: &WorkflowConfig) -> crate::error::Result<(
         }
         check_names(name, &step.disallowed_tools)?;
         if is_prompt
-            && command_backend
+            && step_includes_command(config, &executor, step)
             && (!config.disallowed_tools().is_empty() || !step.disallowed_tools.is_empty())
         {
             return Err(CruiseError::InvalidStepConfig(format!(
@@ -2510,10 +2672,7 @@ fn validate_tool_restrictions(config: &WorkflowConfig) -> crate::error::Result<(
 fn validate_permission(config: &WorkflowConfig) -> crate::error::Result<()> {
     use crate::error::CruiseError;
 
-    let is_command_backend = matches!(
-        crate::executor::Executor::new(config.sdk.as_deref(), &config.command),
-        crate::executor::Executor::Command { .. }
-    );
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
     let effective = |step: &StepConfig| step.permission.unwrap_or_else(|| config.permission());
     let is_prompt = |step: &StepConfig| step.prompt.is_some() || step.prompt_file.is_some();
     let check_prompt = |name: &str, step: &StepConfig| -> crate::error::Result<()> {
@@ -2525,7 +2684,7 @@ fn validate_permission(config: &WorkflowConfig) -> crate::error::Result<()> {
         if mode == PermissionMode::Full {
             return Ok(());
         }
-        if is_command_backend {
+        if step_includes_command(config, &executor, step) {
             return Err(CruiseError::InvalidStepConfig(format!(
                 "step '{name}' uses permission {mode:?} on the command backend, which cannot restrict a CLI's tools; use permission: full"
             )));
@@ -2623,24 +2782,28 @@ pub(crate) fn validate_subagent_model_entry(
     if model.is_none() {
         return Err(invalid("jcode requires a model"));
     }
-    Ok(candidate.sdk)
+    Ok(base)
 }
 
 fn validate_subagent_model(config: &WorkflowConfig) -> crate::error::Result<()> {
     use crate::error::CruiseError;
     use crate::model_selection::Sdk;
     let sdk = Sdk::Jcode;
-    let command_backend = !config.command.is_empty();
-    let validate_entry = |entry: &ModelEntry, field: &str| {
-        if command_backend {
+    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
+    let validate_entry = |entry: &ModelEntry, field: &str, command: bool| {
+        if command {
             return Err(CruiseError::InvalidStepConfig(format!(
                 "{field} is not supported on the command backend"
             )));
         }
         validate_subagent_model_entry(entry, sdk, field)
     };
+    let workflow_command = executor.includes_command(crate::model_selection::planning_spec(
+        config.plan_model.as_ref(),
+        config.model.as_ref(),
+    ));
     if let Some(entry) = &config.subagent_model {
-        validate_entry(entry, "subagent_model")?;
+        validate_entry(entry, "subagent_model", workflow_command)?;
     }
     for (name, step) in config
         .steps
@@ -2648,7 +2811,14 @@ fn validate_subagent_model(config: &WorkflowConfig) -> crate::error::Result<()> 
         .chain(&config.after_pr)
         .chain(config.groups.values().flat_map(|group| &group.steps))
     {
-        check_subagent_model_step(name, step, &validate_entry)?;
+        check_subagent_model_step(
+            name,
+            step,
+            config.subagent_model.as_ref(),
+            &|entry, field, step| {
+                validate_entry(entry, field, step_includes_command(config, &executor, step))
+            },
+        )?;
     }
     Ok(())
 }
@@ -2656,15 +2826,29 @@ fn validate_subagent_model(config: &WorkflowConfig) -> crate::error::Result<()> 
 fn check_subagent_model_step(
     name: &str,
     step: &StepConfig,
-    validate_entry: &impl Fn(&ModelEntry, &str) -> crate::error::Result<crate::model_selection::Sdk>,
+    inherited: Option<&ModelEntry>,
+    validate_entry: &impl Fn(
+        &ModelEntry,
+        &str,
+        &StepConfig,
+    ) -> crate::error::Result<crate::model_selection::Sdk>,
 ) -> crate::error::Result<()> {
-    if let Some(entry) = &step.subagent_model {
+    if step.subagent_model.is_some() {
         validate_subagent_model_step(name, step)?;
-        validate_entry(entry, &format!("step '{name}' subagent_model"))?;
+    }
+    if (step.prompt.is_some() || step.prompt_file.is_some())
+        && let Some(entry) = step.subagent_model.as_ref().or(inherited)
+    {
+        validate_entry(entry, &format!("step '{name}' subagent_model"), step)?;
     }
     if let Some(children) = &step.parallel {
         for (child_name, child) in children {
-            check_subagent_model_step(&format!("{name}/{child_name}"), child, validate_entry)?;
+            check_subagent_model_step(
+                &format!("{name}/{child_name}"),
+                child,
+                inherited,
+                validate_entry,
+            )?;
         }
     }
     Ok(())
@@ -6021,18 +6205,23 @@ steps:
                 "{field} array items must share the mixed-entry definition"
             );
             assert_oneof_types(&schema["$defs"]["ModelEntry"], &["string", "object"], field);
-            let schedule = schema["$defs"]["ModelEntry"]["oneOf"]
+            let candidate = schema["$defs"]["ModelEntry"]["oneOf"]
                 .as_array()
                 .and_then(|variants| variants.iter().find(|variant| variant["type"] == "object"))
-                .unwrap_or_else(|| panic!("scheduled model object schema is missing"));
-            assert!(schedule["properties"].get("sdk").is_none());
-            assert_eq!(
-                schedule["required"],
-                serde_json::json!(["model", "disabled_during"])
-            );
+                .unwrap_or_else(|| panic!("candidate model object schema is missing"));
+            assert_eq!(candidate["required"], serde_json::json!(["model"]));
+            for key in ["sdk", "command", "disabled_during"] {
+                assert!(
+                    candidate["properties"].get(key).is_some(),
+                    "{field} candidate schema is missing {key}"
+                );
+            }
         }
+        assert_eq!(
+            schema["properties"]["advisor_model"]["$ref"],
+            "#/$defs/AdvisorModelSpec"
+        );
     }
-
     #[test]
     fn test_schema_step_skip_is_boolean_or_string() {
         let schema = load_schema();
@@ -7575,11 +7764,11 @@ steps:
     ) {
         let actual: std::collections::HashSet<_> = candidates
             .into_iter()
-            .map(|candidate| (candidate.sdk, candidate.model))
+            .map(|candidate| (candidate.backend, candidate.model))
             .collect();
         let expected: std::collections::HashSet<_> = expected
             .iter()
-            .map(|(sdk, model)| (*sdk, model.map(str::to_owned)))
+            .map(|(sdk, model)| ((*sdk).into(), model.map(str::to_owned)))
             .collect();
         assert_eq!(actual, expected);
     }

@@ -479,7 +479,7 @@ cruise config --set-language auto
 
 WebUI 的语言选择保存在浏览器 cookie 中，而非应用设置中。有关区域设置优先级以及 UI 语言与 prompt 语言的区别，请参阅[应用程序配置](configuration.md#ui-language)。
 
-`model` 和 `plan_model` 可在任一格式中提供可选的全局模型默认值。每项接受字符串或有序数组：第一项是主模型，其余项是 SDK fallback。两种格式使用相同的字段名和别名。`config.yaml` 示例：
+`model` 和 `plan_model` 可在任一格式中提供可选的全局模型默认值。每项接受字符串或有序候选数组。仅含 Jcode 的数组保留主模型加回退模型的行为；候选对象可为每项选择后端。两种格式使用相同的字段名和别名。`config.yaml` 示例：
 
 ```yaml
 runAllParallelism: 3
@@ -491,7 +491,7 @@ plan_model:
   - openai/gpt-6-luna:max
 ```
 
-Workflow 和 `default.yaml` 中的模型设置会覆盖这些默认值；环境变量覆盖的优先级仍然最高。如果没有任何层设置 `plan_model`，规划会使用生效的 `model`。SDK 数组使用现有的 [fallback 行为](sdk.md#sdk-mode)；command 模式只使用主模型。`planModel` 是 `plan_model` 的别名。parallelism 未设置时默认为 `1`，因此只配置模型也是有效的。通过 CLI 或 WebUI 更新 parallelism 时，会保留这两个模型设置。
+Workflow 和 `default.yaml` 中的模型设置会覆盖这些默认值；环境变量覆盖的优先级仍然最高。如果没有任何层设置 `plan_model`，规划会使用生效的 `model` 候选项。Jcode 数组保留现有回退行为；传统的纯字符串 command 数组仅使用第一项，并保留原有的同模型限流重试。包含候选对象的数组会按顺序为每个候选项选择后端。`planModel` 是 `plan_model` 的别名。parallelism 未设置时默认为 `1`，因此只配置模型也是有效的。通过 CLI 或 WebUI 更新 parallelism 时，会保留这两个模型设置。
 
 同一应用设置文件还可用于组织交互式 workflow 选择器：
 
@@ -509,17 +509,21 @@ others_category_name: Others
 
 `workflow_categories` 是有序的类别映射树。每个类别都可以包含 `workflows` 列表和嵌套类别。条目可以是名称，也可以是单键映射，其值会覆盖选择器中的说明。`show_others_category` 默认值为 `true`，`others_category_name` 默认值为 `Others`。这些设置应放在应用级 `config.yaml` 或 `config.json` 中，而不是 workflow 文件或 `default.yaml` 中。有关匹配和回退行为，请参阅[配置文件解析](configuration.md#config-file-resolution)。
 
-workflow 和应用设置都支持 `model` / `plan_model` 中的字符串，以及 `{model, disabled_during?}` object：
+workflow 和应用设置都支持在 `model` / `plan_model` 数组中混合字符串与候选对象：
 
 ```yaml
 model:
   - openai/gpt-6.1-sol:medium
   - model: claude/claude-opus-4-6:high
+    sdk: jcode
     disabled_during: ["mon-fri 01:00-04:00"]
-  - openrouter/z-ai/glm-5.3-flash:high
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
 ```
 
-JSON 使用相同的字符串数组和 `{"model":"...","disabled_during":[...]}` object。字符串继承 workflow 的有效 SDK；省略时默认为 `jcode`。`openai/` 和 `openrouter/` 等 provider 前缀是模型引用，不是 SDK 名称。Object 可以声明不可用时间，但不能选择 SDK；包含 `sdk` 的 object 会报错：`SDK-qualified model objects are unsupported; use a plain model string`。Object 必须包含非空白 `model`，并拒绝未知键。Object 不能与 `command` 组合使用。仅含字符串的 command 数组仍只使用第一个模型。环境模型覆盖会替换整个列表。Computer use 要求 jcode；`mcp_servers` 只支持 stdio，HTTP/SSE 条目会导致验证错误。
+JSON 使用相同的列表结构。候选对象只能出现在数组内，必须有非空白的 `model`，可选字段为 `sdk: jcode`、`command` 和 `disabled_during`；`sdk` 与 `command` 互斥，`null` 和未知键无效。未指定后端的对象会继承生效的顶层后端，不会继承前一候选项的后端。字符串也继承顶层后端；顶层没有 `sdk` / `command` 时默认为 jcode。`openai/`、`openrouter/` 等是模型提供商引用，不是 SDK 名称。
+
+传统标量模型和纯字符串 command 数组保留原有行为：command 数组只使用第一项，并保留原有同模型限流重试。包含候选对象的数组会按顺序选择候选项，包括 command 候选项。`CRUISE_MODEL` 和 `CRUISE_PLAN_MODEL` 会替换整个列表；`CRUISE_SDK` 和 `CRUISE_COMMAND` 只更改候选项继承的后端，不会覆盖候选对象显式指定的后端。适用的 `retry.fallback_chains` 仍然是字符串 DSL；若它适用于含 command 候选项的列表，则会报错。有关能力限制、重放安全规则、identity 和 resume 行为，请参阅 [SDK 模式](sdk.md#sdk-mode)。Computer use 需要 jcode；`mcp_servers` 仅支持 stdio，HTTP/SSE 条目会导致验证错误。
 
 <a id="candidate-unavailable-windows-disabled_during"></a>
 ## 候选模型不可用时间窗口（`disabled_during`）
@@ -548,7 +552,7 @@ model:
 
 Cruise 会在每次 prompt 开始时以及重试期间切换候选项时检查窗口。它不会中断已经开始输出的 turn。只要与窗口匹配，无论重试策略或重试预算如何，该候选项都会被排除。如果所有候选项都处于禁用窗口或冷却状态，prompt 会失败，且不会启动后端。
 
-能力验证仍会检查禁用候选项。覆盖值只有在基础模型与主候选项匹配时才会继承 workflow 列表及其窗口。其他覆盖值不会继承 workflow 列表。环境模型覆盖会替换整个列表，包括其中的窗口。
+能力验证仍会检查禁用候选项。步骤覆盖值只有在模型／后端 identity 与主候选项匹配时才会继承 workflow 列表及其窗口。其他覆盖值不会继承 workflow 列表。环境模型覆盖会替换整个列表，包括其中的窗口。
 
 <a id="cruise-clean"></a>
 ## `cruise clean`

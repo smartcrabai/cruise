@@ -22,9 +22,14 @@ use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::config::ModelSpec;
 use crate::error::{CruiseError, Result};
-use crate::model_selection::{Sdk, SdkSessionId, resolve_candidates, resolve_entry};
+use crate::model_selection::{
+    ModelCandidate, ModelCandidates, PromptBackend, Sdk, SdkSessionId, resolve_candidates,
+    resolve_entry,
+};
 use crate::retry::{self, Failure, FallbackEngine, RetryAction, RetryPolicy, Unavailable};
-use crate::step::prompt::{PromptResult, StreamCallbacks, run_prompt_with_attempt_model};
+use crate::step::prompt::{
+    PromptResult, StreamCallbacks, run_prompt_once, run_prompt_with_attempt_model,
+};
 use crate::usage::{UsageAccumulator, UsageField, UsageScope, record_attempt};
 
 /// Callback invoked when the jcode SDK reports its session identifier.
@@ -100,12 +105,27 @@ fn resume_for(req: &PromptRun<'_>, sdk: Sdk) -> Option<String> {
         .map(|session| session.id.clone())
 }
 
-fn transition_notice(from_sdk: Sdk, from: Option<&str>, to_sdk: Sdk, to: &str) -> String {
+fn transition_notice(
+    from_backend: &PromptBackend,
+    from: Option<&str>,
+    to_backend: &PromptBackend,
+    to: &str,
+) -> String {
     let from = from.unwrap_or("default model");
-    if from_sdk == to_sdk {
+    if from_backend == to_backend {
         format!("{from} -> {to}")
+    } else if from_backend.label() == to_backend.label() {
+        format!(
+            "{}:{from} -> {}:{to} (different command)",
+            from_backend.label(),
+            to_backend.label()
+        )
     } else {
-        format!("{from_sdk}:{from} -> {to_sdk}:{to}")
+        format!(
+            "{}:{from} -> {}:{to}",
+            from_backend.label(),
+            to_backend.label()
+        )
     }
 }
 
@@ -118,6 +138,65 @@ fn validate_candidate(req: &PromptRun<'_>) -> Result<()> {
         return Err(CruiseError::InvalidStepConfig(
             "jcode MCP servers support only stdio transport".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+pub(crate) enum PromptAttemptError {
+    Safe(CruiseError),
+    Stop(CruiseError),
+}
+
+fn validate_new_candidates(
+    candidates: &[ModelCandidate],
+    req: &PromptRun<'_>,
+    require_bubblewrap: bool,
+    command_prompt: Option<&str>,
+) -> Result<()> {
+    let invalid = |index: usize, feature| {
+        CruiseError::InvalidStepConfig(format!(
+            "model candidate #{} uses command, which cannot honor {feature}",
+            index + 1
+        ))
+    };
+    for (index, candidate) in candidates.iter().enumerate() {
+        match &candidate.backend {
+            PromptBackend::Command(argv) => {
+                let unsupported = if req.permission != crate::config::PermissionMode::Full {
+                    Some("read-only/edit permission")
+                } else if req.tool_policy.has_explicit() {
+                    Some("disallowed_tools")
+                } else if !req.mcp_servers.is_empty() {
+                    Some("mcp_servers")
+                } else if req.computer_use {
+                    Some("computer_use")
+                } else if req.subagent_model.is_some() {
+                    Some("subagent_model")
+                } else if require_bubblewrap {
+                    Some("require_bubblewrap")
+                } else if req.resume.is_some() || req.on_session_id.is_some() {
+                    Some("an SDK conversation")
+                } else if command_prompt.is_none() && !req.tools.is_empty() {
+                    Some("required SDK tools")
+                } else {
+                    None
+                };
+                if let Some(feature) = unsupported {
+                    return Err(invalid(index, feature));
+                }
+                crate::engine::resolve_command_with_model(argv, candidate.model.as_deref())
+                    .map_err(|_| CruiseError::InvalidStepConfig(format!(
+                        "model candidate #{} has an invalid command template; check `{{model}}` escaping",
+                        index + 1,
+                    )))?;
+            }
+            PromptBackend::Sdk(_) => {
+                let (_, model, _) = jcode::parse_model_ref(candidate.model.as_deref())?;
+                if model.is_none_or(|model| model.trim().is_empty()) {
+                    return Err(crate::workflow_defaults::missing_jcode_model_error());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -141,7 +220,7 @@ impl Executor {
     /// Select an ordinary step model.
     #[must_use]
     pub fn step_model(&self, step: Option<&str>, global: Option<&ModelSpec>) -> Option<ModelSpec> {
-        crate::model_selection::step_model_spec(global, step, Sdk::Jcode)
+        crate::model_selection::step_model_spec(global, step, self.default_backend())
     }
 
     /// Prefer planning candidates, falling back to the ordinary model list.
@@ -178,6 +257,37 @@ impl Executor {
         matches!(self, Executor::Jcode)
     }
 
+    fn default_backend(&self) -> PromptBackend {
+        match self {
+            Self::Command { command } => PromptBackend::Command(Arc::from(command.as_slice())),
+            _ => Sdk::Jcode.into(),
+        }
+    }
+
+    pub(crate) fn uses_candidate_backends(&self, model: Option<&ModelSpec>) -> bool {
+        model.is_some_and(|model| {
+            model.uses_candidate_backends(matches!(self, Self::Command { .. }))
+        })
+    }
+
+    pub(crate) fn includes_command(&self, model: Option<&ModelSpec>) -> bool {
+        let command = matches!(self, Self::Command { .. });
+        model.map_or(command, |model| model.includes_command(command))
+    }
+
+    pub(crate) fn step_includes_command(
+        &self,
+        step: Option<&str>,
+        model: Option<&ModelSpec>,
+    ) -> bool {
+        if let Some(step) = step
+            && !crate::model_selection::step_keeps_chain(model, step, &self.default_backend())
+        {
+            return matches!(self, Self::Command { .. });
+        }
+        self.includes_command(model)
+    }
+
     /// Execute one prompt on the selected backend.
     ///
     /// # Errors
@@ -197,17 +307,38 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
     ) -> impl Future<Output = Result<PromptOutcome>> + Send {
+        self.run_with_options(req, sandbox_access, None)
+            .map(|result| result.map(|(output, _)| output))
+    }
+
+    // PR metadata has distinct valid protocols, unlike a request that requires SDK tools.
+    pub(crate) async fn run_with_command_prompt(
+        &self,
+        req: PromptRun<'_>,
+        sandbox_access: jcode::SandboxAccess,
+        command_prompt: &str,
+    ) -> Result<(PromptOutcome, bool)> {
+        self.run_with_options(req, sandbox_access, Some(command_prompt))
+            .await
+    }
+
+    fn run_with_options(
+        &self,
+        req: PromptRun<'_>,
+        sandbox_access: jcode::SandboxAccess,
+        command_prompt: Option<&str>,
+    ) -> impl Future<Output = Result<(PromptOutcome, bool)>> + Send {
         let operation = match self {
-            Executor::Command { .. } => {
+            Executor::Command { .. } if !self.uses_candidate_backends(req.model) => {
                 crate::telemetry::Operation::start("agent", &[("cruise.agent.backend", "command")])
             }
             Executor::Unsupported { .. } => crate::telemetry::Operation::start(
                 "agent",
                 &[("cruise.agent.backend", "unsupported")],
             ),
-            Executor::Jcode => crate::telemetry::Operation::start("agent", &[]),
+            _ => crate::telemetry::Operation::start("agent", &[]),
         };
-        self.run_inner(req, sandbox_access)
+        self.run_inner(req, sandbox_access, command_prompt)
             .with_context(operation.context())
             .map(move |result| {
                 operation.finish_result(&result);
@@ -219,12 +350,13 @@ impl Executor {
         &self,
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
-    ) -> Result<PromptOutcome> {
+        command_prompt: Option<&str>,
+    ) -> Result<(PromptOutcome, bool)> {
         const GUARD: &str = "read-only";
 
         let isolation_requested =
             sandbox_access.require_bubblewrap || crate::backend::jcode::bubblewrap_requested();
-        if isolation_requested
+        if (isolation_requested || self.is_sdk() || self.uses_candidate_backends(req.model))
             && req
                 .cancel_token
                 .is_some_and(CancellationToken::is_cancelled)
@@ -234,16 +366,26 @@ impl Executor {
 
         if let Some(model) = req.model {
             model.validate("model")?;
-            if matches!(self, Self::Command { .. }) && model.has_time_windows() {
-                return Err(CruiseError::InvalidStepConfig(
-                    "`command` cannot be combined with `disabled_during` on `model` candidates; time windows require the jcode SDK backend"
-                        .to_owned(),
-                ));
-            }
+        }
+        let has_candidate_backends =
+            self.uses_candidate_backends(req.model) && !matches!(self, Self::Unsupported { .. });
+        let candidates =
+            has_candidate_backends.then(|| resolve_candidates(req.model, self.default_backend()));
+        if let Some(candidates) = &candidates {
+            validate_new_candidates(
+                candidates,
+                &req,
+                sandbox_access.require_bubblewrap,
+                command_prompt,
+            )?;
+        } else if matches!(self, Self::Command { .. }) && req.resume.is_some() {
+            return Err(CruiseError::InvalidStepConfig(
+                "command cannot resume an SDK conversation".into(),
+            ));
         }
 
         if let Some(entry) = req.subagent_model {
-            if matches!(self, Self::Command { .. }) {
+            if !has_candidate_backends && matches!(self, Self::Command { .. }) {
                 return Err(CruiseError::InvalidStepConfig(
                     "`command` cannot be combined with `subagent_model`".to_owned(),
                 ));
@@ -251,16 +393,15 @@ impl Executor {
             crate::config::validate_subagent_model_entry(entry, Sdk::Jcode, "subagent_model")?;
         }
 
-        if self.is_sdk() {
-            if req
-                .cancel_token
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(CruiseError::Interrupted);
-            }
-            let candidates = resolve_candidates(req.model, Sdk::Jcode);
-            let primary = &candidates[0];
-            if let Ok((_, model, _)) = jcode::parse_model_ref(primary.model.as_deref())
+        let has_sdk = candidates.as_ref().map_or(self.is_sdk(), |candidates| {
+            candidates
+                .iter()
+                .any(|candidate| !candidate.backend.is_command())
+        });
+        if has_sdk {
+            if !has_candidate_backends
+                && let Ok((_, model, _)) =
+                    jcode::parse_model_ref(req.model.and_then(ModelSpec::primary))
                 && model.is_none()
             {
                 return Err(crate::workflow_defaults::missing_jcode_model_error());
@@ -268,29 +409,43 @@ impl Executor {
             validate_candidate(&req)?;
         }
         let bubblewrap_available =
-            isolation_requested && self.is_sdk() && crate::backend::jcode::bubblewrap_available();
+            isolation_requested && has_sdk && crate::backend::jcode::bubblewrap_available();
         let isolated_jcode = resolve_bubblewrap_isolation(
             isolation_requested,
             bubblewrap_available,
-            matches!(self, Self::Command { .. }),
+            self.includes_command(req.model),
             req.on_notice,
         );
         let mut sandbox_access = sandbox_access;
         sandbox_access.isolate = isolated_jcode;
 
-        if req.permission != crate::config::PermissionMode::ReadOnly {
-            return self.dispatch(req, sandbox_access).await;
-        }
-        // Detection only (not a sandbox or rollback): any change inside the
-        // FileTracker scope fails the step, whatever the backend returned.
-        let root = req
-            .working_dir
-            .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf);
+        let guard_root = (req.permission == crate::config::PermissionMode::ReadOnly).then(|| {
+            req.working_dir
+                .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf)
+        });
+        let dispatch = async {
+            if let Some(candidates) = candidates {
+                return run_sdk(
+                    req,
+                    sandbox_access,
+                    self.default_backend(),
+                    Some(candidates),
+                    command_prompt,
+                )
+                .await;
+            }
+            self.dispatch(req, sandbox_access, command_prompt).await
+        };
+
+        let Some(root) = guard_root else {
+            return dispatch.await;
+        };
+        // Detection only (not a sandbox or rollback).
         let mut tracker = crate::file_tracker::FileTracker::with_root(root);
         tracker.take_snapshot(GUARD).map_err(|error| {
             CruiseError::ReadOnlyVerificationFailed(format!("before execution: {error}"))
         })?;
-        let result = self.dispatch(req, sandbox_access).await;
+        let result = dispatch.await;
         if tracker.has_files_changed(GUARD).map_err(|error| {
             CruiseError::ReadOnlyVerificationFailed(format!("after execution: {error}"))
         })? {
@@ -303,7 +458,8 @@ impl Executor {
         &self,
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
-    ) -> Result<PromptOutcome> {
+        command_prompt: Option<&str>,
+    ) -> Result<(PromptOutcome, bool)> {
         match self {
             Executor::Command { .. } if req.computer_use => {
                 Err(CruiseError::InvalidStepConfig(
@@ -317,8 +473,11 @@ impl Executor {
                         .to_string(),
                 ))
             }
-            Executor::Command { command } => run_command(command, req).await,
-            Executor::Jcode => run_sdk(req, sandbox_access).await,
+            Executor::Command { command } => run_command(command, PromptRun {
+                prompt: command_prompt.unwrap_or(req.prompt),
+                ..req
+            }).await.map(|output| (output, true)),
+            Executor::Jcode => run_sdk(req, sandbox_access, Sdk::Jcode.into(), None, None).await,
             Executor::Unsupported { sdk } => Err(CruiseError::InvalidStepConfig(format!(
                 "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
             ))),
@@ -387,11 +546,7 @@ fn resolve_bubblewrap_isolation(
 async fn run_command(command: &[String], req: PromptRun<'_>) -> Result<PromptOutcome> {
     let model = req.model.and_then(ModelSpec::primary);
     let resolved = crate::engine::resolve_command_with_model(command, model)?;
-    let model_arg = if resolved.consumed_model_placeholder {
-        None
-    } else {
-        model.map(str::to_string)
-    };
+    let model_arg = model.filter(|_| !resolved.consumed_model_placeholder);
     let resolved_command = resolved.command;
 
     notify_model_notice(req.on_notice, model, "command");
@@ -403,7 +558,7 @@ async fn run_command(command: &[String], req: PromptRun<'_>) -> Result<PromptOut
     };
     let result = run_prompt_with_attempt_model(
         &resolved_command,
-        model_arg.as_deref(),
+        model_arg,
         model,
         req.prompt,
         req.max_retries,
@@ -552,7 +707,7 @@ fn resolve_for_request(
     crate::provider_install::resolve::resolve_with_path(provider, path.as_deref(), req.working_dir)
 }
 
-/// How one attempt of [`run_sdk_with_fallback`] failed. Keeps the failure text
+/// How one attempt of [`run_with_candidates`] failed. Keeps the failure text
 /// owned, so the borrowed [`Failure`] handed to the engine can be taken after
 /// the attempt's outcome is destructured, and keeps the original error of a
 /// model reference the backend refused, to surface unchanged if no fallback
@@ -561,6 +716,7 @@ enum AttemptFailure {
     Limited { message: String, streamed: bool },
     Failed { message: String, streamed: bool },
     Unusable { error: CruiseError, message: String },
+    Unstarted { error: CruiseError, message: String },
 }
 
 impl AttemptFailure {
@@ -572,6 +728,7 @@ impl AttemptFailure {
             AttemptFailure::Failed { message, streamed } => (Failure::Failed(message), *streamed),
             // Nothing was sent, so nothing was streamed.
             AttemptFailure::Unusable { message, .. } => (Failure::Unusable(message), false),
+            AttemptFailure::Unstarted { message, .. } => (Failure::Unstarted(message), false),
         }
     }
 
@@ -580,7 +737,8 @@ impl AttemptFailure {
         match self {
             AttemptFailure::Limited { message, .. }
             | AttemptFailure::Failed { message, .. }
-            | AttemptFailure::Unusable { message, .. } => message,
+            | AttemptFailure::Unusable { message, .. }
+            | AttemptFailure::Unstarted { message, .. } => message,
         }
     }
 
@@ -590,14 +748,18 @@ impl AttemptFailure {
             AttemptFailure::Limited { message, .. } | AttemptFailure::Failed { message, .. } => {
                 CruiseError::CommandError(message)
             }
-            AttemptFailure::Unusable { error, .. } => error,
+            AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
+                error
+            }
         }
     }
 
     /// Safe fixed category when no retry class is available.
     fn error_type(&self) -> &'static str {
         match self {
-            AttemptFailure::Unusable { error, .. } => error.telemetry_type(),
+            AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
+                error.telemetry_type()
+            }
             AttemptFailure::Limited { .. } | AttemptFailure::Failed { .. } => "command_error",
         }
     }
@@ -608,24 +770,8 @@ enum AttemptCompletion {
     Retry(AttemptFailure),
     Barrier(AttemptFailure),
 }
-/// Run one prompt on the jcode SDK, retrying through
-/// [`crate::retry::FallbackEngine`].
-///
-/// `start` opens a stream for the model reference the engine picked; it is
-/// called once per attempt, always against a *fresh* backend session (`start`
-/// builds from `req.resume`, never from the aborted attempt's session id), so a
-/// retry never re-sends the prompt into a partially-answered session. A `start`
-/// that rejects the reference itself (an unparseable `provider/model[:effort]`)
-/// is a notice and a move to the next chain entry, not a failed run.
-///
-/// Without an explicit workflow `retry:` policy or a model-array policy, this
-/// is exactly the historical loop: only a backend-reported rate limit retries,
-/// on the same model, on
-/// [`crate::step::command::calculate_backoff`]'s 2s-doubling schedule, up to
-/// `req.max_retries` times.
-///
-/// Under a policy, a 4xx other than 429 never re-sends the same request to the
-/// same model: it switches to the next fallback entry, or surfaces unchanged.
+// SDK-only configurations keep the historical classified retry path.
+// New backend candidates additionally require positive replay-safety evidence.
 #[cfg(test)]
 async fn run_with_fallback(
     req: &PromptRun<'_>,
@@ -633,38 +779,51 @@ async fn run_with_fallback(
     policy: Option<Arc<RetryPolicy>>,
     mut start: impl FnMut(Option<&str>) -> Result<std::sync::mpsc::Receiver<StreamChunk>>,
 ) -> Result<PromptOutcome> {
-    run_sdk_with_fallback(
+    run_with_candidates(
         req,
-        Sdk::from_name(label).unwrap_or(Sdk::Jcode),
+        Sdk::from_name(label).unwrap_or(Sdk::Jcode).into(),
         policy,
-        |_, model| start(model),
+        None,
+        None,
+        |_, model| start(model).map_err(PromptAttemptError::Stop),
     )
     .await
+    .map(|(output, _)| output)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Keep attempt completion and retry decisions in one lifecycle loop"
 )]
-async fn run_sdk_with_fallback(
+async fn run_with_candidates(
     req: &PromptRun<'_>,
-    base_sdk: Sdk,
+    base: PromptBackend,
     policy: Option<Arc<RetryPolicy>>,
-    mut start: impl FnMut(Sdk, Option<&str>) -> Result<std::sync::mpsc::Receiver<StreamChunk>>,
-) -> Result<PromptOutcome> {
-    let availability = crate::model_selection::availability(req.model, base_sdk)?;
+    candidates: Option<ModelCandidates>,
+    command_prompt: Option<&str>,
+    mut start: impl FnMut(
+        Sdk,
+        Option<&str>,
+    ) -> std::result::Result<
+        std::sync::mpsc::Receiver<StreamChunk>,
+        PromptAttemptError,
+    >,
+) -> Result<(PromptOutcome, bool)> {
+    let explicit_backends = candidates.is_some();
+    let availability = crate::model_selection::availability(req.model, base.clone())?;
     let on_delta = req.stream.and_then(|s| s.on_stdout);
-    let candidates = resolve_candidates(req.model, base_sdk);
+    let candidates = candidates.unwrap_or_else(|| resolve_candidates(req.model, base.clone()));
     let primary = &candidates[0];
-    validate_candidate(req)?;
-    let mut engine = FallbackEngine::new_candidates(
+    if explicit_backends && let Some(policy) = &policy {
+        policy.validate_candidates(&candidates)?;
+    }
+    let mut engine = FallbackEngine::from_candidates(
         availability,
         policy,
-        primary.sdk,
-        base_sdk,
-        primary.model.as_deref(),
-        &candidates[1..],
+        base,
+        &candidates,
         req.max_retries,
+        explicit_backends,
     );
     let mut model_reported = false;
     let startup_reason = engine.startup_reason().cloned();
@@ -683,7 +842,7 @@ async fn run_sdk_with_fallback(
     if let Some((from, to)) = &startup_switch
         && let Some(cb) = req.on_notice
     {
-        let transition = transition_notice(primary.sdk, Some(from), engine.sdk(), to);
+        let transition = transition_notice(&primary.backend, Some(from), engine.backend(), to);
         let reason = match &startup_reason {
             Some(Unavailable::TimeWindow(window)) => format!("disabled during `{window}`"),
             _ => "still cooling down from an earlier failure".to_owned(),
@@ -693,9 +852,15 @@ async fn run_sdk_with_fallback(
 
     let mut attempt_number = 0;
     loop {
+        if req
+            .cancel_token
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(CruiseError::Interrupted);
+        }
         attempt_number += 1;
-        let sdk = engine.sdk();
-        let label = sdk.as_str();
+        let backend = engine.backend().clone();
+        let label = backend.label();
         let model = engine.model().map(str::to_string);
         let attempt = crate::telemetry::Operation::attempt(attempt_number, label, model.as_deref());
         if let Some((from, to)) = startup_switch.take() {
@@ -708,14 +873,42 @@ async fn run_sdk_with_fallback(
         }
         let mut usage = UsageAccumulator::default();
         let completion = async {
+            let sdk = match &backend {
+                PromptBackend::Command(command) => {
+                    if !model_reported {
+                        notify_model_notice(req.on_notice, model.as_deref(), label);
+                        model_reported = true;
+                    }
+                    let resolved = crate::engine::resolve_command_with_model(command, model.as_deref())
+                        .map_err(|_| CruiseError::InvalidStepConfig(
+                            "model candidate command has an invalid template; check `{model}` escaping".to_owned(),
+                        ))?;
+                    let model_arg = model.as_deref().filter(|_| !resolved.consumed_model_placeholder);
+                    return match run_prompt_once(
+                        &resolved.command, model_arg, command_prompt.unwrap_or(req.prompt),
+                        req.env, req.cancel_token, req.working_dir, req.stream,
+                    ).await {
+                        Ok(result) => Ok(AttemptCompletion::Done(PromptOutcome { result, session_id: None })),
+                        Err(PromptAttemptError::Safe(error)) => Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted {
+                            message: error.to_string(), error,
+                        })),
+                        Err(PromptAttemptError::Stop(error)) => Err(error),
+                    };
+                }
+                PromptBackend::Sdk(sdk) => *sdk,
+            };
             let rx_std = match start(sdk, model.as_deref()) {
                 Ok(rx_std) => rx_std,
-                Err(error) => {
+                Err(PromptAttemptError::Safe(error)) if req.resume.is_none() => {
+                    return Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted { message: error.to_string(), error }));
+                }
+                Err(PromptAttemptError::Stop(error)) if !explicit_backends && req.resume.is_none() => {
                     return Ok(AttemptCompletion::Retry(AttemptFailure::Unusable {
                         message: error.to_string(),
                         error,
                     }));
                 }
+                Err(PromptAttemptError::Safe(error) | PromptAttemptError::Stop(error)) => return Err(error),
             };
             if !model_reported {
                 notify_model_notice(req.on_notice, model.as_deref(), label);
@@ -738,7 +931,8 @@ async fn run_sdk_with_fallback(
             )
             .await?;
             let streamed = folded.streamed;
-            let retry_barrier = folded.retry_barrier;
+            // SDK v0.99.1 does not establish absence of effects once its worker started.
+            let retry_barrier = folded.retry_barrier || req.resume.is_some() || explicit_backends;
             match folded.outcome {
                 ChunkOutcome::Done { output, session } => {
                     Ok(AttemptCompletion::Done(PromptOutcome {
@@ -790,19 +984,25 @@ async fn run_sdk_with_fallback(
                 model.as_deref(),
                 u64::try_from(attempt_number).unwrap_or(u64::MAX),
                 outcome,
-                &usage.into_field("not_reported"),
+                &if backend.is_command() {
+                    UsageField::Unavailable {
+                        reason: "command_backend",
+                    }
+                } else {
+                    usage.into_field("not_reported")
+                },
             );
         }
 
         let failed = match completion {
             Err(error) => {
-                let failed: Result<PromptOutcome> = Err(error);
+                let failed: Result<(PromptOutcome, bool)> = Err(error);
                 attempt.finish_result(&failed);
                 return failed;
             }
             Ok(AttemptCompletion::Done(outcome)) => {
                 attempt.finish("success");
-                return Ok(outcome);
+                return Ok((outcome, backend.is_command()));
             }
             Ok(AttemptCompletion::Barrier(failed)) => {
                 let (failure, _) = failed.failure();
@@ -865,7 +1065,8 @@ async fn run_sdk_with_fallback(
                 of,
             } => {
                 if let Some(cb) = req.on_notice {
-                    let transition = transition_notice(sdk, from.as_deref(), engine.sdk(), &to);
+                    let transition =
+                        transition_notice(&backend, from.as_deref(), engine.backend(), &to);
                     cb(&format!(
                         "Warning: Fallback: {transition} ({detail}, attempt {attempt}/{of})\n  Error: {}",
                         failed.message(),
@@ -913,7 +1114,10 @@ impl Drop for SdkAttemptGuard {
 async fn run_sdk(
     req: PromptRun<'_>,
     sandbox_access: crate::backend::jcode::SandboxAccess,
-) -> Result<PromptOutcome> {
+    base: PromptBackend,
+    candidates: Option<ModelCandidates>,
+    command_prompt: Option<&str>,
+) -> Result<(PromptOutcome, bool)> {
     let cancel = req
         .cancel_token
         .map_or_else(CancellationToken::new, CancellationToken::child_token);
@@ -928,28 +1132,36 @@ async fn run_sdk(
     let subagent = req
         .subagent_model
         .map(|entry| resolve_entry(entry, Sdk::Jcode));
-    run_sdk_with_fallback(&req, Sdk::Jcode, retry::active_policy(), |_, model_ref| {
-        if sandbox_access.require_bubblewrap
-            && req
-                .cancel_token
-                .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(CruiseError::Interrupted);
-        }
-        let subagent_model = subagent
-            .as_ref()
-            .and_then(|candidate| candidate.model.as_deref());
-        Ok(stream_jcode_agent(
-            build_jcode_config_with_access(
-                &req,
-                model_ref,
-                subagent_model,
-                &sandbox_access,
-                resolve_for_request,
-            )?,
-            req.prompt.to_string(),
-        ))
-    })
+    run_with_candidates(
+        &req,
+        base,
+        retry::active_policy(),
+        candidates,
+        command_prompt,
+        |_, model_ref| {
+            if sandbox_access.require_bubblewrap
+                && req
+                    .cancel_token
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(PromptAttemptError::Stop(CruiseError::Interrupted));
+            }
+            let subagent_model = subagent
+                .as_ref()
+                .and_then(|candidate| candidate.model.as_deref());
+            stream_jcode_agent(
+                build_jcode_config_with_access(
+                    &req,
+                    model_ref,
+                    subagent_model,
+                    &sandbox_access,
+                    resolve_for_request,
+                )
+                .map_err(PromptAttemptError::Stop)?,
+                req.prompt.to_string(),
+            )
+        },
+    )
     .await
 }
 
@@ -1034,6 +1246,8 @@ fn build_jcode_config_with_access(
 
 #[cfg(test)]
 mod tests {
+    mod mixed_tests;
+
     use super::*;
 
     fn fixture_resolver(
@@ -1142,7 +1356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jcode_fallback_attempts_preserve_order_resume_and_checkpoint_owner() {
+    async fn resumed_jcode_failure_keeps_its_checkpoint_without_replaying() {
         let model: ModelSpec = serde_yaml::from_str(
             "[runtime/order-first:high, runtime/order-middle:medium, runtime/order-last:low]",
         )
@@ -1165,60 +1379,58 @@ mod tests {
         });
         req.on_session_id = Some(&callback);
         let mut attempts = Vec::new();
-        let outcome =
-            run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |sdk, model| {
+        let outcome = run_with_candidates(
+            &req,
+            Sdk::Jcode.into(),
+            Some(fast_policy(&[])),
+            None,
+            None,
+            |sdk, model| {
                 attempts.push((sdk, model.map(str::to_owned), resume_for(&req, sdk)));
-                let id = format!("attempt-{}", attempts.len());
                 let (ready, _rx) = std::sync::mpsc::channel();
-                let terminal = if attempts.len() < 3 {
-                    StreamChunk::Error("API Error: 404 model not found".to_owned())
-                } else {
-                    StreamChunk::Done(String::new())
-                };
                 Ok(canned(vec![
-                    StreamChunk::SessionReady { id, ready },
-                    terminal,
+                    StreamChunk::SessionReady {
+                        id: "caller-session".into(),
+                        ready,
+                    },
+                    StreamChunk::Error("API Error: 404 model not found".into()),
                 ]))
-            })
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(CruiseError::CommandError(message)) if message.contains("model not found"))
+        );
         assert_eq!(
             attempts,
-            vec![
-                (
-                    Sdk::Jcode,
-                    Some("runtime/order-first:high".to_owned()),
-                    Some("caller-session".to_owned())
-                ),
-                (
-                    Sdk::Jcode,
-                    Some("runtime/order-middle:medium".to_owned()),
-                    Some("caller-session".to_owned())
-                ),
-                (
-                    Sdk::Jcode,
-                    Some("runtime/order-last:low".to_owned()),
-                    Some("caller-session".to_owned())
-                ),
-            ]
+            [(
+                Sdk::Jcode,
+                Some("runtime/order-first:high".into()),
+                Some("caller-session".into())
+            )]
         );
-        assert!(
-            checkpoints
+        assert_eq!(
+            *checkpoints
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .all(|id| id.sdk == Sdk::Jcode)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [SdkSessionId {
+                sdk: Sdk::Jcode,
+                id: "caller-session".into()
+            }],
         );
-        assert_eq!(outcome.session_id.map(|id| id.sdk), Some(Sdk::Jcode));
     }
 
     #[tokio::test]
-    async fn direct_command_request_rejects_sdk_qualified_model_before_spawning() {
+    async fn command_candidate_rejects_an_sdk_resume_before_spawning() {
         let env = HashMap::new();
         let model: ModelSpec = serde_yaml::from_str("[legacy, {sdk: jcode, model: fallback}]")
             .unwrap_or_else(|error| panic!("{error}"));
         let mut req = base_req(&env);
         req.model = Some(&model);
+        req.resume = Some(SdkSessionId {
+            sdk: Sdk::Jcode,
+            id: "must-not-forward".into(),
+        });
         let result = Executor::Command {
             command: vec!["must-not-start".to_owned()],
         }
@@ -3077,13 +3289,13 @@ mod tests {
         req.model = Some(&spec);
         req.on_notice = Some(&on_notice);
         let mut attempts = Vec::new();
-        run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |sdk, model| {
-            attempts.push((sdk, model.map(str::to_owned)));
+        run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |model| {
+            attempts.push(model.map(str::to_owned));
             Ok(canned(vec![StreamChunk::Done("ok".to_owned())]))
         })
         .await
         .unwrap_or_else(|error| panic!("startup skip failed: {error}"));
-        assert_eq!(attempts, [(Sdk::Jcode, Some(spare.to_owned()))]);
+        assert_eq!(attempts, [Some(spare.to_owned())]);
         let notices = recorded(&notices);
         assert!(
             notices
@@ -3104,13 +3316,13 @@ mod tests {
         let unrestricted = ModelSpec::Single(primary.to_owned());
         req.model = Some(&unrestricted);
         attempts.clear();
-        run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |sdk, model| {
-            attempts.push((sdk, model.map(str::to_owned)));
+        run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |model| {
+            attempts.push(model.map(str::to_owned));
             Ok(canned(vec![StreamChunk::Done("restored".to_owned())]))
         })
         .await
         .unwrap_or_else(|error| panic!("window must not register cooldown: {error}"));
-        assert_eq!(attempts, [(Sdk::Jcode, Some(primary.to_owned()))]);
+        assert_eq!(attempts, [Some(primary.to_owned())]);
     }
 
     #[tokio::test]
@@ -3134,7 +3346,7 @@ mod tests {
         let mut req = base_req(&env);
         req.model = Some(&spec);
         req.on_notice = Some(&on_notice);
-        let result = run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |_, _| {
+        let result = run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |_| {
             panic!("mixed unavailable candidates must never launch a backend")
         })
         .await;
@@ -3179,7 +3391,7 @@ mod tests {
             let mut req = base_req(&env);
             req.model = Some(&spec);
             req.on_notice = Some(&on_notice);
-            let result = run_sdk_with_fallback(&req, Sdk::Jcode, policy, |_, _| {
+            let result = run_with_fallback(&req, "jcode", policy, |_| {
                 panic!("disabled candidates must never launch a backend")
             })
             .await;
@@ -3213,9 +3425,9 @@ mod tests {
         req.model = Some(&spec);
         req.max_retries = 1;
         let mut attempts = Vec::new();
-        let outcome = run_sdk_with_fallback(
+        let outcome = run_with_fallback(
             &req,
-            Sdk::Jcode,
+            "jcode",
             Some(fast_policy(&[(
                 primary,
                 &[
@@ -3224,7 +3436,7 @@ mod tests {
                     spare,
                 ],
             )])),
-            |_, model| {
+            |model| {
                 let model = model.unwrap_or_default().to_owned();
                 attempts.push(model.clone());
                 if model == spare && attempts.iter().filter(|entry| *entry == spare).count() == 2 {
@@ -3242,7 +3454,7 @@ mod tests {
         assert_eq!(attempts, [primary, spare, spare]);
         let unrestricted = ModelSpec::Single(blocked.to_owned());
         req.model = Some(&unrestricted);
-        run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |_, model| {
+        run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |model| {
             assert_eq!(model, Some(blocked));
             Ok(canned(vec![StreamChunk::Done("available".to_owned())]))
         })
@@ -3269,7 +3481,7 @@ mod tests {
         let mut req = base_req(&env);
         req.model = Some(&selected);
         let mut attempts = Vec::new();
-        run_sdk_with_fallback(&req, Sdk::Jcode, Some(fast_policy(&[])), |_, model| {
+        run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |model| {
             attempts.push(model.unwrap_or_default().to_owned());
             Ok(canned(vec![StreamChunk::Done("ok".to_owned())]))
         })

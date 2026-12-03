@@ -28,7 +28,39 @@ sdk: jcode        # Explicitly select jcode. If omitted, it is the fallback only
 
 在 jcode 模式下，`model`、`plan_model` 和每步的 `model` 都是模型引用，其覆盖优先级与命令模式相同（步骤 `model` > 顶层 `model` / `plan_model`）。可使用 `provider/model[:effort]`（例如 `claude/claude-opus-4-6`）或裸模型。可选的 `:effort` 后缀用于选择推理强度级别：`low` / `medium` / `high` / `xhigh` / `max`，以及别名 `minimal` / `min` / `med` 和数字写法 `1`..`4`。`off` / `none` / `0` / `5` 会被解析但不设置推理强度；其他后缀（例如 OpenRouter 的 `:free`）仍是模型 ID 的一部分。提供商或模型不支持某个推理强度时，该设置会被忽略。
 
-工作流级别的 `model` 和 `plan_model` 可以是字符串，也可以是由字符串和 `{model, disabled_during}` 对象组成的数组。第一个条目是主模型，后续条目构成回退链。包含回退条目的数组会自动启用模型回退；显式的字符串型 `retry.fallback_chains` 条目会优先决定回退顺序。带有 `sdk` 的对象不受支持，并会导致配置验证错误：`SDK-qualified model objects are unsupported; use a plain model string`。
+工作流级别的 `model` 和 `plan_model` 可以是字符串，也可以是混合字符串与候选对象的有序数组。Jcode 数组回退及显式字符串型 `retry.fallback_chains` 优先级保持不变。对象选择后端的语法与安全要求请参阅下文[混合后端候选项](#mixed-backend-candidates)。
+
+<a id="mixed-backend-candidates"></a>
+### 混合后端候选项
+
+`model` / `plan_model` 数组可为每个候选项选择 jcode 或外部 command。对象只能出现在数组中，必须包含非空白 `model`。还可设置 `sdk: jcode`、`command` 和 `disabled_during`；`sdk` 与 `command` 不能同时出现。未知键、`null` 和无效值均会被拒绝。`command` 必须是非空 argv，执行文件名不能只有空白或包含 NUL（参数允许空字符串）。若设置 `disabled_during`，必须是符合现有语法的非空窗口列表。未设置后端字段的对象和字符串会继承生效的顶层后端，不会从前一候选项继承。
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+    disabled_during: ['mon-fri 01:00-04:00 UTC']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加 `--model` 的行为不变，prompt 仍通过 stdin 传递。它不会作为 shell 命令执行，普通 workflow `steps.*.command` 的行为也不变。
+
+保留传统兼容性：标量、单个字符串和纯字符串的顶层 `command` 数组继续使用原有行为。字符串数组只使用第一项，并执行既有的同模型限流重试。包含候选对象的数组会按顺序选择候选项。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` 会替换整个字段；`CRUISE_SDK` / `CRUISE_COMMAND` 仅选择候选项继承的后端。workflow > project `default.yaml` > user `default.yaml` > app config 的优先级仍作用于整个字段。File-backed session 会重新读取配置；snapshot 保存已解析配置，且仅在内存中应用允许的请求环境覆盖，不会改写 snapshot。
+
+未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。诊断和 telemetry 不会暴露 command argv。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
+
+启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`、必需的 Bubblewrap、command 候选项与必需 SDK tools 的组合，以及需要 SDK `skip_step` action 的 `if.no-file-changes` 流程。若没有可用候选项，则不启动后端并停止。
+
+启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
+
+混合模式下，只有在重试策略和预算允许、已确认前一次尝试结束，且没有观察到输出或效果时才能切换。Jcode 候选项仅能在类型化的 transient `WouldBlock` 证明故障发生于 SDK worker thread 启动前时切换。worker 启动后的 provider 或 transport 错误（包括 `429`）不能证明拒绝安全，因此会停止且不重放。Command 候选项仅能在类型化 spawn `WouldBlock` 证明子进程尚未启动时切换；配置和权限错误不会切换。任意非零退出码、空 stdout 或 stderr 中的 `429` 都不是证据。身份验证／权限错误、取消、输出、已观察到的效果，以及发送、清理或恢复状态不确定时，都会返回原始错误并停止。保留现有 runner 的 stdout/stderr/stdin 路径。
+传统 SDK-only 和纯 command 路径保留原有重试行为；但恢复中的 SDK 尝试不会重放或切换。
+
+恢复仅对 SDK-only 候选链使用现有 SDK session ID 和 attach 路径；恢复中的尝试不会切换候选项。Ask、planning tools 和 SDK ID 不会传给 command。新的普通混合后端 `plan` / fix planning 仅支持 `interactive_planning: false`。交互式规划、Ask、`--grill`、resume、保持 SDK conversation 的 Verify 和 Manager conversation 仍仅支持 SDK。既有 command-only planning 保持不变。`advisor_model` 和 `subagent_model` 不增加候选对象语法。`retry.fallback_chains` 仍为字符串 DSL；若适用于含 command 候选项的列表，会报错而不是默默丢弃其中一条链。
+
+非交互规划使用计划内容生成 approval title，不会额外发送模型请求。PR metadata 和 `workflow generate` / `workflow make` 会按候选项选择对应后端和输出解析器，并保留原有输出格式与 workspace 边界。
 
 - `"provider/model[:effort]"`（例如 `provider/model:xhigh`）— jcode 会分别解析提供商和模型；任意一侧为空（`"/model"`、`"provider/"`）都会在运行提示时报错。
 - `"model"`（不含 `/`）— 不显式提供提供商。

@@ -225,6 +225,21 @@ steps:
     prompt: "Create a plan for: {input}"
 ```
 
+### Ordered mixed-backend candidates
+
+`model` and `plan_model` arrays may mix strings with candidate objects that select `sdk: jcode` or a `command` argv. Objects are array-only, require a nonblank `model`, accept optional `disabled_during`, and cannot set both backend fields. Without either selector, the candidate inherits the effective top-level backend. Strings inherit that backend as well.
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+Legacy scalar and all-string `command` settings keep their previous behavior: only the first string-array entry is used, with the existing same-model rate-limit retry. An array containing candidate objects instead uses ordered candidate selection. Model resolution and environment overrides still replace or inherit the whole field as before; `plan_model` unset or empty inherits `model`. Mixed execution preflights the whole candidate chain and switches only when typed backend evidence proves retrying is safe. See [SDK mode](sdk.md#sdk-mode) for the strict capability and replay-safety contract.
+
 <a id="prompt-languages"></a>
 ### Prompt Languages
 

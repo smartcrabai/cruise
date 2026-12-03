@@ -182,9 +182,7 @@ async fn generate_approval_title(
     logger: &crate::session::SessionLogger,
     cancel_token: &crate::cancellation::CancellationToken,
 ) -> Result<()> {
-    if state.pr_target.is_some()
-        || !crate::executor::Executor::new(config.sdk.as_deref(), &config.command).is_sdk()
-    {
+    if state.pr_target.is_some() || !crate::planning::planning_chain_is_sdk_only(config) {
         crate::metadata::refresh_session_title_from_plan(state, plan);
         return Ok(());
     }

@@ -1895,14 +1895,13 @@ pub(crate) async fn run_prompt_step(
 
     let executor = crate::executor::Executor::new(compiled.sdk.as_deref(), &compiled.command);
     let model_or_mode = if advisor {
-        crate::model_selection::step_model_spec(
+        executor.step_model(
+            step.model.as_deref(),
             crate::model_selection::advisor_spec(
                 compiled.advisor_model.as_ref(),
                 compiled.plan_model.as_ref(),
                 compiled.model.as_ref(),
             ),
-            step.model.as_deref(),
-            crate::model_selection::Sdk::Jcode,
         )
     } else {
         executor.step_model(step.model.as_deref(), compiled.model.as_ref())
@@ -2268,6 +2267,9 @@ fn print_dry_run_config(config: &WorkflowConfig) {
                         crate::config::ModelEntry::SdkModel(entry) => {
                             if let Some(sdk) = &entry.sdk {
                                 println!("  - sdk: {sdk}");
+                                println!("    model: {}", entry.model);
+                            } else if entry.command.is_some() {
+                                println!("  - backend: command");
                                 println!("    model: {}", entry.model);
                             } else {
                                 println!("  - model: {}", entry.model);

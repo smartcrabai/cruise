@@ -23,25 +23,34 @@ steps:
 
 ## Model fields are plain model references
 
-Workflow and app-config `model` and `plan_model` arrays may mix strings with `{model, disabled_during?}` objects:
+Workflow and app-config `model` and `plan_model` arrays may mix strings with candidate objects:
 
 ```yaml
+sdk: jcode
 model:
-  - openai/gpt-6.1-sol:medium
-  - model: anthropic/claude-sonnet-4-6
-    disabled_during: ["mon-fri 01:00-04:00"]
-  - openrouter/z-ai/glm-5.3-flash:high
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+    disabled_during: ['mon-fri 01:00-04:00 UTC']
+  - {model: provider-b/spare, sdk: jcode}
 ```
 
-Strings use the workflow's effective SDK; without `sdk` or `command`, that is `jcode`. An object may declare an unavailable-time schedule, but an `sdk` property is unsupported and fails with `SDK-qualified model objects are unsupported; use a plain model string`. Model objects accept only `model` and `disabled_during`. This also applies to application `config.json` / `config.yaml` and layered `default.yaml`; `planModel` is an application-config alias.
+Candidate objects are array-only and require a nonblank `model`. They accept optional `sdk: jcode`, `command`, and `disabled_during`; `sdk` and `command` are mutually exclusive, unknown keys and `null` are rejected. Without either backend key, a candidate inherits the effective top-level backend (`command`, `sdk`, or the default Jcode backend); candidates never inherit a backend from the preceding entry. The same shape applies to workflow YAML, application `config.json` / `config.yaml`, and layered `default.yaml`; `planModel` is an application-config alias.
 
-Model objects cannot be used with `command`, including fallback and `plan_model` entries. String-only command arrays still use only the primary entry. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace whole lists; `CRUISE_SDK` can only select `jcode`. Explicit string-only `retry.fallback_chains` entries take precedence over array tails. Cooldown and candidate identity use the jcode model reference. Only jcode receives the caller's saved resume ID; failed attempts do not forward newly emitted IDs. A step model override does not inherit an unrelated global fallback list.
+Legacy compatibility is intentional: a scalar, one model string, and an all-string `command` array retain their prior behavior (the array uses only its first entry and the existing same-model rate-limit retry). A model list containing candidate objects uses ordered candidate selection, including for command candidates. Plain strings in that list inherit the top-level backend. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace whole lists; `CRUISE_SDK` and `CRUISE_COMMAND` select only the backend inherited by candidates without an explicit backend. `retry.fallback_chains` remains the string DSL; an applicable explicit chain alongside command candidates is an error, not an implicit discard. Candidate identity and cooldown are backend-specific: Jcode uses its normalized model reference (excluding effort), command uses the complete configured argv and exact model string. Command argv is never included in diagnostics or telemetry. Cooldown remains process-local and 30 minutes.
+
+Before launching, Cruise validates every candidate in the selected chain even if a window or cooldown would skip it. Mixed chains reject unsupported restrictions or capabilities, including `read-only`/`edit`, explicit tool denials, advisor/MCP/computer use, subagent models, required Bubblewrap, required SDK tools with command candidates, and an `if.no-file-changes` path that needs the SDK `skip_step` action. An unavailable chain stops without launching a backend.
+
+Fallback is not an at-least-once guarantee. In mixed mode, switching requires the configured retry policy and budget, a confirmed-ended attempt, and no output or observed effects. A Jcode candidate may switch only on a typed transient `WouldBlock` proving failure occurred before the SDK worker thread started. Provider or transport errors after worker start—including `429`—stop without replay because they do not prove a safe refusal. A command candidate may switch only on typed spawn `WouldBlock`, proving the child never started; configuration and permission errors never switch. Arbitrary nonzero exits, empty stdout, stderr `429`, auth/permission failures, cancellation, output, observed effects, or uncertain send/cleanup/resume state stop with the original error. The existing runner I/O paths remain in use.
+Legacy SDK-only and pure-command paths retain their prior retry behavior; a resumed SDK attempt is never replayed or switched.
+
+Resume uses the existing SDK-owned session ID only for an SDK-only chain; a resumed attempt never switches candidates. Ask, planning tools, and SDK IDs are not passed to command candidates. `steps.*.model` remains a string; it inherits the candidate list only when its first model/backend identity matches the effective top-level backend, otherwise it becomes one candidate on that top-level backend. `plan_model` unset or empty inherits the `model` list. `advisor_model` and `subagent_model` do not gain candidate-object syntax.
 
 ### User-declared unavailable windows
 
-`disabled_during` may be used on a model-array object to declare unavailable
-windows. SDK-qualified objects are rejected with
-`SDK-qualified model objects are unsupported; use a plain model string`.
+`disabled_during` may be used on any model-array candidate object to declare
+unavailable windows. Candidate objects may also select `sdk: jcode` or a
+`command` argv; see the mixed-backend contract above.
 
 ```yaml
 model:
@@ -57,10 +66,14 @@ This is a user-chosen schedule, not a provider pricing preset. Equivalent fixed-
 - Starts are `00:00`..`23:59`; ends are `00:01`..`24:00`. Endpoints are half-open, equal endpoints are invalid, and `00:00-24:00` covers all day. An earlier end crosses midnight. Days identify the start day, so `fri 22:00-02:00` includes Saturday 01:00 only as Friday's tail.
 - Any matching window disables the candidate. Checks run at each prompt start, including planning/title/workflow generation and step reruns, and at retry candidate switches. A streaming turn is never interrupted. A disabled single candidate or an entirely disabled/cooling-down list fails without launching a backend.
 - Window exclusions apply independently of retry policy, retry budget, and cooldowns. Skipping them consumes no retry budget and registers no cooldown. Capability validation still includes all candidates regardless of time.
-- Candidate identity uses the jcode model reference and base model. String-only retry chains remain ordering rules and do not carry unavailable windows.
+- Candidate identity is backend-qualified: Jcode uses its normalized model reference and base model; command uses configured argv and the exact model string. String-only retry chains remain ordering rules and do not carry unavailable windows.
 - `subagent_model` is a single string and cannot use `disabled_during`. Standalone model objects, per-step window fields, and window objects in `retry.fallback_chains` are unsupported. Environment model overrides replace the list and its windows.
 
-In jcode mode, workflow and step `model` / `plan_model` have the same precedence as command mode (step `model` > top-level `model` / `plan_model`). A workflow-level model array uses its first entry as primary and remaining entries as an implicit fallback chain. Arrays with fallback entries enable fallback automatically; explicit string-only `retry.fallback_chains` entries take precedence. See [Rate limits and fallback](#rate-limits-and-fallback) for retry behavior.
+Jcode-only chains retain the usual primary-plus-fallback behavior: the first
+candidate is primary, and later candidates are fallbacks; explicit string-only
+`retry.fallback_chains` entries take precedence. Arrays with command candidate
+objects use ordered mixed-backend selection instead. See
+[Rate limits and fallback](#rate-limits-and-fallback) for retry behavior.
 
 | Form | Example | Behavior |
 |------|---------|----------|

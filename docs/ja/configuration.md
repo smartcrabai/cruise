@@ -203,6 +203,21 @@ steps:
     prompt: "Create a plan for: {input}"
 ```
 
+### 順序付き混在 backend 候補
+
+`model` / `plan_model` の配列では文字列に加えて、backend を選ぶ candidate object (`sdk: jcode` または `command` argv) を指定できます。object は配列内のみで、空でない `model` が必須です。任意の `disabled_during` を指定できますが、両 backend field の同時指定はできません。backend を省略した候補と文字列は実効 top-level backend を継承します。
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+従来の scalar と文字列のみの `command` 設定は従来どおりです。後者は先頭の文字列のみ使用し、同一 model の rate-limit retry を行います。candidate object を含む配列は順序付き候補選択になります。model 解決と環境 override は従来どおり field 全体を置換または継承し、`plan_model` が未設定または空の場合は `model` を継承します。混在実行は候補列全体を事前検証し、backend の型付き証拠により再試行安全性が確定した場合のみ切り替えます。厳格な能力・再送安全条件は [SDK mode](sdk.md#sdk-mode) を参照してください。
+
 <a id="prompt-languages"></a>
 ### prompt の言語
 

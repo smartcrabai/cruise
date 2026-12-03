@@ -19,8 +19,11 @@ pub struct PromptResult {
 enum PromptExecutionError {
     Cruise(CruiseError),
     CommandExit(CruiseError),
+    Spawn {
+        error: CruiseError,
+        kind: std::io::ErrorKind,
+    },
 }
-
 impl From<CruiseError> for PromptExecutionError {
     fn from(error: CruiseError) -> Self {
         Self::Cruise(error)
@@ -75,7 +78,8 @@ pub(crate) async fn run_prompt_with_attempt_model<S: std::hash::BuildHasher, F: 
             }
             Err(error) => {
                 let (error, command_exit) = match error {
-                    PromptExecutionError::Cruise(error) => (error, false),
+                    PromptExecutionError::Cruise(error)
+                    | PromptExecutionError::Spawn { error, .. } => (error, false),
                     PromptExecutionError::CommandExit(error) => (error, true),
                 };
                 let err_msg = error.to_string();
@@ -130,6 +134,73 @@ pub(crate) async fn run_prompt_with_attempt_model<S: std::hash::BuildHasher, F: 
     }
 }
 
+/// Execute one command attempt without retrying a started child.
+pub(crate) async fn run_prompt_once(
+    command: &[String],
+    model: Option<&str>,
+    prompt: &str,
+    env: &HashMap<String, String>,
+    cancel_token: Option<&CancellationToken>,
+    cwd: Option<&std::path::Path>,
+    stream_callbacks: Option<&StreamCallbacks<'_>>,
+) -> std::result::Result<PromptResult, crate::executor::PromptAttemptError> {
+    match execute_prompt(
+        command,
+        model,
+        prompt,
+        env,
+        cancel_token,
+        cwd,
+        stream_callbacks,
+    )
+    .await
+    {
+        Ok((output, stderr)) => Ok(PromptResult { output, stderr }),
+        Err(PromptExecutionError::Spawn {
+            error,
+            kind: std::io::ErrorKind::WouldBlock,
+        }) => Err(crate::executor::PromptAttemptError::Safe(error)),
+        Err(
+            PromptExecutionError::Cruise(error)
+            | PromptExecutionError::Spawn { error, .. }
+            | PromptExecutionError::CommandExit(error),
+        ) => Err(crate::executor::PromptAttemptError::Stop(error)),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod once_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_retry_after_a_child_starts() {
+        let _guard = crate::test_support::lock_process();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let counter = directory.path().join("runs");
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf x >> \"$1\"; exit 9".to_string(),
+            "sh".to_string(),
+            counter.to_string_lossy().into_owned(),
+        ];
+
+        let result =
+            run_prompt_once(&command, None, "prompt", &HashMap::new(), None, None, None).await;
+
+        assert!(matches!(
+            result,
+            Err(crate::executor::PromptAttemptError::Stop(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(counter).expect("child invocation marker"),
+            "x"
+        );
+    }
+}
+
 /// Resolves when the token is cancelled, or waits forever if no token is provided.
 async fn maybe_cancelled(token: Option<&CancellationToken>) {
     match token {
@@ -144,11 +215,9 @@ fn spawn_prompt_command<S: std::hash::BuildHasher>(
     model: Option<&str>,
     env: &HashMap<String, String, S>,
     cwd: Option<&std::path::Path>,
-) -> Result<AsyncGroupChild> {
+) -> std::result::Result<AsyncGroupChild, PromptExecutionError> {
     if command.is_empty() {
-        return Err(CruiseError::InvalidStepConfig(
-            "command list is empty".to_string(),
-        ));
+        return Err(CruiseError::InvalidStepConfig("command list is empty".to_string()).into());
     }
     let mut cmd_args = command[1..].to_vec();
     if let Some(m) = model {
@@ -164,8 +233,15 @@ fn spawn_prompt_command<S: std::hash::BuildHasher>(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.group_spawn().map_err(|e| {
-        CruiseError::ProcessSpawnError(format!("failed to spawn '{}': {e}", command[0]))
+    cmd.group_spawn().map_err(|error| {
+        let kind = error.kind();
+        PromptExecutionError::Spawn {
+            error: CruiseError::ProcessSpawnError(format!(
+                "failed to spawn '{}': {error}",
+                command[0]
+            )),
+            kind,
+        }
     })
 }
 

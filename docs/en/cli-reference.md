@@ -479,7 +479,7 @@ Delivery is best effort. Non-default notification settings also appear in `cruis
 
 All workflow-event notifications (**Action required**, **Plan ready**, **Completed**, and **Failed**) are sent by the daemon, regardless of whether the CLI or WebUI started the work. Sound and webhook delivery always come from the daemon. When a WebUI browser tab is connected, it shows the desktop banner as a browser notification; otherwise, the daemon shows a native desktop banner (macOS/Linux desktop session). The `desktop` master and event switches control both the daemon banner and browser notifications, but not in-page toasts. Set `CRUISE_DISABLE_NOTIFICATIONS=1` in the daemon's environment and restart it with `cruise daemon restart` to disable daemon desktop, sound, and webhook delivery; WebUI browser notifications are not disabled. Other values do not activate this global switch.
 
-`model` and `plan_model` in either format provide optional global model defaults. Each accepts a string or an ordered array: the first entry is primary, the rest are SDK fallbacks. Both formats use the same field names and aliases. For example, `config.yaml`:
+`model` and `plan_model` in either format provide optional global model defaults. Each accepts a string or ordered candidate array. Jcode-only arrays use primary-plus-fallback behavior; candidate objects can select a backend per entry. Both formats use the same field names and aliases. For example, `config.yaml`:
 
 ```yaml
 runAllParallelism: 3
@@ -491,7 +491,7 @@ plan_model:
   - openai/gpt-6-luna:max
 ```
 
-Workflow and `default.yaml` model settings override these defaults; environment overrides still win. If no layer sets `plan_model`, planning uses the effective `model`. SDK arrays use the existing [fallback behavior](sdk.md#sdk-mode); command mode uses only the primary. `planModel` is accepted as an alias for `plan_model`. Missing parallelism defaults to `1`, so model-only settings are valid. Updating parallelism through the CLI or WebUI preserves both model settings.
+Workflow and `default.yaml` model settings override these defaults; environment overrides still win. If no layer sets `plan_model`, planning uses the effective `model` candidates. Jcode arrays retain fallback behavior; legacy all-string command arrays use only the primary and retain historical same-model rate-limit retries. Arrays containing candidate objects use ordered per-candidate backend selection. `planModel` is accepted as an alias for `plan_model`. Missing parallelism defaults to `1`, so model-only settings are valid. Updating parallelism through the CLI or WebUI preserves both model settings.
 
 The same application settings file can organize interactive workflow selectors:
 
@@ -509,17 +509,21 @@ others_category_name: Others
 
 `workflow_categories` is an ordered tree of category maps. Each category may contain a `workflows` list and nested categories. Entries are names or single-key maps whose value overrides the selector description. `show_others_category` defaults to `true`, and `others_category_name` defaults to `Others`. These settings belong in application `config.yaml` or `config.json`, not workflow files or `default.yaml`. See [config file resolution](configuration.md#config-file-resolution) for matching and fallback behavior.
 
-Workflow and application settings support `model` and `plan_model` arrays of strings and `{model, disabled_during?}` objects:
+Workflow and application settings support `model` and `plan_model` arrays mixing strings and candidate objects:
 
 ```yaml
 model:
   - openai/gpt-6.1-sol:medium
   - model: claude/claude-opus-4-6:high
+    sdk: jcode
     disabled_during: ["mon-fri 01:00-04:00"]
-  - openrouter/z-ai/glm-5.3-flash:high
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
 ```
 
-The equivalent JSON uses the same array of strings and `{"model":"...","disabled_during":[...]}` objects. String entries use the workflow SDK, defaulting to `jcode`; provider prefixes such as `openai/` and `openrouter/` identify model providers, not SDKs. An object may declare unavailable windows but cannot select an SDK. Any object containing `sdk` fails with `SDK-qualified model objects are unsupported; use a plain model string`. Objects require a nonblank `model` and reject unknown keys. Model objects cannot be combined with `command`; string-only command arrays use their first model. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace the entire list. Computer use requires jcode; `mcp_servers` supports only stdio, and HTTP/SSE entries fail validation.
+The equivalent JSON uses the same list shape. Candidate objects are array-only, require a nonblank `model`, and accept optional `sdk: jcode`, `command`, and `disabled_during`; `sdk` and `command` are mutually exclusive, and `null` or unknown keys are invalid. An object without a backend selector inherits the effective top-level backend; a candidate never inherits the preceding candidate's backend. Strings also inherit the effective top-level backend, defaulting to jcode when neither top-level `sdk` nor `command` is configured. `openai/` and `openrouter/` are model-provider references, not SDK names.
+
+Legacy scalar models and all-string command arrays retain their existing behavior: a command array uses only its first entry with the historical same-model rate-limit retry. An array with candidate objects enables ordered candidate selection, including command entries. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace the whole list. `CRUISE_SDK` and `CRUISE_COMMAND` change the backend inherited by candidates, not explicit candidate backends. Applicable `retry.fallback_chains` entries remain strings; an explicit chain that applies to a list containing command candidates is an error. See [SDK mode](sdk.md#sdk-mode) for capability restrictions, replay-safety rules, identity and resume behavior. Computer use requires jcode; `mcp_servers` supports only stdio, and HTTP/SSE entries fail validation.
 
 <a id="candidate-unavailable-windows-disabled_during"></a>
 ## Candidate unavailable windows (`disabled_during`)
@@ -548,7 +552,7 @@ Offsets default to UTC and accept `UTC`, `Z`, or fixed `+HH:MM` / `-HH:MM` value
 
 Cruise checks windows at each prompt start and when switching candidates during retries. It never interrupts an already-streaming turn. A matching window excludes the candidate independently of retry policy or retry budget. If every candidate is disabled or cooling down, the prompt fails without starting a backend.
 
-Capability validation also covers disabled candidates. An override inherits the workflow list and its windows only when its base model matches the primary candidate. Other overrides do not inherit the workflow list. Environment model overrides replace the entire list, including its windows.
+Capability validation also covers disabled candidates. A step override inherits the workflow list and its windows only when its model/backend identity matches the primary candidate. Other overrides do not inherit the workflow list. Environment model overrides replace the entire list, including its windows.
 
 <a id="cruise-clean"></a>
 ## `cruise clean`

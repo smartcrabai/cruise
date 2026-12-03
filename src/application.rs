@@ -2166,6 +2166,7 @@ fn start_plan_context(
     manager: &SessionManager,
     id: &str,
     operation: OperationKind,
+    request: &PlanRequest,
     claim: OperationClaim,
     sink: &dyn ApplicationEventSink,
     execution: Option<&crate::telemetry::Operation>,
@@ -2178,6 +2179,7 @@ fn start_plan_context(
                 "session {id} is not in a phase for this planning action"
             )));
         }
+        preflight_plan_request(manager, &state, request, operation)?;
         let plan_path = state.plan_path(&manager.sessions_dir());
         let staged_plan_path = manager
             .sessions_dir()
@@ -2293,9 +2295,9 @@ fn fail_plan(
     Err(error)
 }
 
-async fn prepare_plan(
+fn plan_request_config(
     manager: &SessionManager,
-    context: &mut PlanContext,
+    state: &SessionState,
     request: &PlanRequest,
 ) -> Result<crate::config::WorkflowConfig> {
     let config_env = request
@@ -2304,11 +2306,23 @@ async fn prepare_plan(
         .map_or(crate::config::ConfigEnv::Process, |context| {
             crate::config::ConfigEnv::Snapshot(&context.config_env)
         });
-    let mut config = manager.load_config_with_env(&context.state, config_env)?;
+    let mut config = manager.load_config_with_env(state, config_env)?;
     crate::config::validate_config(&config)?;
     if request.no_interactive_planning {
         config.interactive_planning = false;
     }
+    Ok(config)
+}
+
+/// Reject planning requests the resolved backend chain cannot honor. Runs before
+/// any request effect (events, staged files, workspace, auth, Manager claims).
+fn preflight_plan_request(
+    manager: &SessionManager,
+    state: &SessionState,
+    request: &PlanRequest,
+    operation: OperationKind,
+) -> Result<()> {
+    let config = plan_request_config(manager, state, request)?;
     let planning_interactive =
         request.interactive.is_enabled() && crate::planning::sdk_plan_tools_enabled(&config);
     if request.grill && !planning_interactive {
@@ -2317,6 +2331,22 @@ async fn prepare_plan(
                 .to_string(),
         ));
     }
+    if request.skip_planning {
+        return Ok(());
+    }
+    crate::planning::ensure_planning_chain_supported(
+        &config,
+        matches!(operation, OperationKind::Ask | OperationKind::Verify),
+        state.plan_conversation_id.is_some(),
+    )
+}
+
+async fn prepare_plan(
+    manager: &SessionManager,
+    context: &mut PlanContext,
+    request: &PlanRequest,
+) -> Result<crate::config::WorkflowConfig> {
+    let config = plan_request_config(manager, &context.state, request)?;
     let token = context.claim.token();
     let workspace = crate::telemetry::Operation::phase("workspace");
     let workspace_result = async {
@@ -3923,6 +3953,7 @@ impl CruiseApplication {
                     &self.manager,
                     id,
                     operation,
+                    &request,
                     claim,
                     &*sink,
                     Some(&execution),
@@ -8300,6 +8331,7 @@ after-pr:
             &manager,
             &id,
             OperationKind::Replan,
+            &PlanRequest::default(),
             plan_claim,
             &|_| Ok(()),
             None,
@@ -8724,6 +8756,11 @@ steps:
             let tmp = tempfile::tempdir()
                 .unwrap_or_else(|error| panic!("create checkpoint test directory: {error}"));
             let manager = SessionManager::new(tmp.path().join("data"));
+            std::fs::write(
+                tmp.path().join("cruise.yaml"),
+                "sdk: jcode\ninteractive_planning: true\nsteps:\n  plan:\n    prompt: plan\n",
+            )
+            .unwrap_or_else(|error| panic!("write checkpoint test config: {error}"));
             let source = tmp.path().join("jcode");
             let home = source.join(".cruise-sdk-sessions/original");
             std::fs::create_dir_all(&home)
@@ -8753,6 +8790,7 @@ steps:
                 &manager,
                 &state.id,
                 OperationKind::Generate,
+                &PlanRequest::default(),
                 claim,
                 &sink,
                 None,

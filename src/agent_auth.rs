@@ -142,10 +142,10 @@ pub(crate) fn ensure_agents_authenticated(
     cwd: Option<&Path>,
 ) -> Result<()> {
     if std::env::var("CRUISE_SKIP_AGENT_AUTH_CHECK").is_ok_and(|value| value == "1")
-        || match config.sdk.as_deref() {
-            None => !config.command.is_empty(),
-            Some(sdk) => Sdk::from_name(sdk).is_none(),
-        }
+        || config
+            .sdk
+            .as_deref()
+            .is_some_and(|sdk| Sdk::from_name(sdk).is_none())
     {
         return Ok(());
     }
@@ -158,6 +158,9 @@ pub(crate) fn ensure_agents_authenticated(
     };
     let mut targets = Vec::new();
     for candidate in candidates {
+        if candidate.backend.is_command() {
+            continue;
+        }
         let target = crate::backend::jcode::parse_model_ref(candidate.model.as_deref())
             .ok()
             .and_then(|(provider, _, _)| provider)
@@ -265,22 +268,6 @@ mod tests {
                 assert_eq!(
                     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}")),
                     json,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn backend_eligibility_preserves_executor_selection() {
-        for sdk in [None, Some("jcode"), Some("unsupported"), Some("")] {
-            for command in [vec![], vec!["cat".to_string()]] {
-                let bypass = match sdk {
-                    None => !command.is_empty(),
-                    Some(sdk) => Sdk::from_name(sdk).is_none(),
-                };
-                assert_eq!(
-                    bypass,
-                    !crate::executor::Executor::new(sdk, &command).is_sdk(),
                 );
             }
         }

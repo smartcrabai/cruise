@@ -28,17 +28,113 @@ fn removed_sdk_values_report_the_supported_sdk() {
 }
 
 #[test]
-fn sdk_qualified_model_and_subagent_objects_are_rejected() {
+fn unsupported_candidate_sdk_and_subagent_objects_are_rejected() {
+    let candidate_error = config_error(
+        "model: [primary, {sdk: claude, model: fallback}]\nsteps:\n  main:\n    prompt: inspect\n",
+    );
+    assert!(
+        candidate_error.contains("unsupported SDK \"claude\""),
+        "{candidate_error}"
+    );
+
+    let subagent_error = config_error(
+        "subagent_model: {sdk: jcode, model: worker, disabled_during: ['00:00-24:00']}\nsteps:\n  main:\n    prompt: inspect\n",
+    );
+    assert!(
+        subagent_error
+            .contains("SDK-qualified model objects are unsupported; use a plain model string"),
+        "{subagent_error}"
+    );
+}
+
+#[test]
+fn model_and_plan_model_accept_mixed_backend_candidates_and_schedules() {
     for yaml in [
-        "sdk: jcode\nmodel: [claude/claude-opus-4-5, {sdk: claude, model: openai/fallback}]\nsteps:\n  main:\n    prompt: inspect\n",
-        "sdk: jcode\nmodel: claude/claude-opus-4-5\nsubagent_model: {sdk: claude, model: haiku}\nsteps:\n  main:\n    prompt: inspect\n",
+        "model: [primary, {model: external/model, command: [llm-cli, --model, '{model}'], disabled_during: ['00:00-24:00']}, {model: sdk/model, sdk: jcode}]\nsteps:\n  main:\n    prompt: inspect\n",
+        "command: [llm-cli, -p]\nmodel: [primary, {model: inherited-command, disabled_during: ['00:00-24:00']}]\nsteps:\n  main:\n    prompt: inspect\n",
+        "plan_model: [{model: external/planner, command: [llm-cli, --plan]}]\nsteps:\n  main:\n    prompt: inspect\n",
+    ] {
+        let config =
+            WorkflowConfig::from_yaml(yaml).unwrap_or_else(|error| panic!("parse: {error}"));
+        validate_config(&config).unwrap_or_else(|error| panic!("validate: {error}"));
+    }
+}
+
+#[test]
+fn candidate_backend_shapes_reject_invalid_argv_and_role_overrides() {
+    for (yaml, expected) in [
+        (
+            "model: [{model: external, command: []}]\nsteps:\n  main:\n    prompt: inspect\n",
+            "nonblank executable",
+        ),
+        (
+            "model: [{model: external, sdk: jcode, command: [runner]}]\nsteps:\n  main:\n    prompt: inspect\n",
+            "mutually exclusive",
+        ),
+        (
+            "model: [{model: external, sdk: claude}]\nsteps:\n  main:\n    prompt: inspect\n",
+            "unsupported SDK \"claude\"",
+        ),
+        (
+            "advisor_model: [{model: reviewer, disabled_during: ['00:00-24:00'], command: [runner]}]\nsteps:\n  main:\n    prompt: inspect\n",
+            "backend overrides",
+        ),
     ] {
         let error = config_error(yaml);
-        assert!(
-            error.contains("SDK-qualified model objects are unsupported; use a plain model string"),
-            "{error}"
-        );
+        assert!(error.contains(expected), "{expected}: {error}");
     }
+    for yaml in [
+        "model: [{model: external, command: null}]\nsteps:\n  main:\n    prompt: inspect\n",
+        "model: [{model: external, sdk: null}]\nsteps:\n  main:\n    prompt: inspect\n",
+    ] {
+        assert!(!config_error(yaml).is_empty(), "accepted {yaml}");
+    }
+
+    let command_with_nul =
+        cruise::config::ModelSpec::Multiple(vec![cruise::config::ModelEntry::SdkModel(
+            cruise::config::SdkModel {
+                sdk: None,
+                command: Some(vec!["runner".into(), "\0".into()]),
+                model: "external".into(),
+                disabled_during: vec![],
+            },
+        )]);
+    let Err(error) = command_with_nul.validate("model") else {
+        panic!("NUL argv must be rejected");
+    };
+    assert!(error.to_string().contains("NUL"), "{error}");
+}
+
+#[test]
+fn model_spec_candidate_routing_preserves_legacy_command_strings() {
+    let strings: cruise::config::ModelSpec = serde_yaml::from_str("[first, second]")
+        .unwrap_or_else(|error| panic!("parse strings: {error}"));
+    assert!(!strings.uses_candidate_backends(true));
+    assert!(strings.includes_command(true));
+    assert!(!strings.includes_command(false));
+
+    let inherited_object: cruise::config::ModelSpec =
+        serde_yaml::from_str("[first, {model: second}]")
+            .unwrap_or_else(|error| panic!("parse inherited object: {error}"));
+    assert!(inherited_object.uses_candidate_backends(true));
+    assert!(!inherited_object.uses_candidate_backends(false));
+    assert!(inherited_object.includes_command(true));
+    assert!(!inherited_object.includes_command(false));
+
+    let sdk_candidate: cruise::config::ModelSpec =
+        serde_yaml::from_str("[{model: second, sdk: jcode}]")
+            .unwrap_or_else(|error| panic!("parse SDK candidate: {error}"));
+    assert!(sdk_candidate.uses_candidate_backends(false));
+    assert!(!sdk_candidate.includes_command(false));
+
+    let command_candidate: cruise::config::ModelSpec =
+        serde_yaml::from_str("[{model: second, command: [runner]}]")
+            .unwrap_or_else(|error| panic!("parse command candidate: {error}"));
+    assert!(command_candidate.uses_candidate_backends(false));
+    assert!(command_candidate.includes_command(false));
+
+    assert!(cruise::config::ModelSpec::Multiple(vec![]).includes_command(true));
+    assert!(!cruise::config::ModelSpec::Multiple(vec![]).includes_command(false));
 }
 
 #[test]

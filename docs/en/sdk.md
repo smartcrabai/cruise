@@ -30,7 +30,38 @@ sdk: jcode        # Explicitly select jcode. If omitted, it is the fallback only
 
 In jcode mode, `model`, `plan_model`, and per-step `model` are model references with the same override precedence as command mode (step `model` > top-level `model` / `plan_model`). Use `provider/model[:effort]` (for example `claude/claude-opus-4-6`) or a bare model. The optional `:effort` suffix selects a reasoning-effort tier (`low` / `medium` / `high` / `xhigh` / `max`, plus `minimal` / `min` / `med` and numeric spellings `1`..`4`); `off` / `none` / `0` / `5` leave effort unset, and other suffixes such as an OpenRouter `:free` variant remain part of the model ID. An effort unsupported by a provider or model is ignored.
 
-At workflow level, `model` and `plan_model` may be strings or arrays of strings and `{model, disabled_during}` objects. The first entry is the primary model and later entries form an implicit fallback chain. Arrays with fallback entries enable model fallback automatically; explicit string-only `retry.fallback_chains` entries take precedence over the array tail. Objects with `sdk` fail validation with `SDK-qualified model objects are unsupported; use a plain model string`.
+At workflow level, `model` and `plan_model` may be strings or ordered arrays of strings and candidate objects. Jcode array fallback and explicit string-only `retry.fallback_chains` precedence remain supported. Candidate objects may select `sdk: jcode` or `command`; see [Ordered mixed-backend candidates](#ordered-mixed-backend-candidates) for syntax and safety rules.
+
+### Ordered mixed-backend candidates
+
+A `model` or `plan_model` array may choose Jcode or an external command for each candidate. A candidate object is allowed only inside an array and requires a nonblank `model`. It may also set `sdk: jcode`, `command: [executable, arg, ...]`, and `disabled_during`; `sdk` and `command` cannot both appear. `command` must be a nonempty argv with a nonblank executable name and no NUL bytes; empty arguments are allowed. When supplied, `disabled_during` must be a valid nonempty schedule list. Unknown keys and `null` are invalid. A candidate without either backend selector inherits the effective top-level backend; it does not inherit from the preceding candidate. Strings inherit that same top-level backend.
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+    disabled_during: ['mon-fri 01:00-04:00 UTC']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+The command candidate uses the existing argv resolver: `{model}` substitution or automatic `--model` insertion is unchanged, and the prompt is written to stdin. It is not a shell command; ordinary workflow `steps.*.command` behavior is unchanged.
+
+Legacy compatibility is retained. A scalar, a single string, and an all-string top-level `command` array keep their prior behavior; the string array uses only its first entry and the historical same-model rate-limit retry. An array containing candidate objects enables ordered candidate selection. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace the entire field; `CRUISE_SDK` and `CRUISE_COMMAND` only select the inherited backend. Workflow > project `default.yaml` > user `default.yaml` > app config precedence remains field-wide. `CRUISE_MODEL` / `CRUISE_PLAN_MODEL` replace the field with the existing scalar-or-JSON rules. File-backed sessions reload config; snapshots retain resolved config, with only supported request environment overrides applied in memory.
+
+`plan_model` unset or empty inherits the `model` list. A `steps.*.model` remains a string: it inherits a candidate list only when its backend and model identity match that list's first candidate; otherwise it becomes a single candidate on the effective top-level backend. Jcode identity normalizes effort out of the model reference; command identity includes the configured argv and exact model string. Duplicate, window, and cooldown checks use that backend-qualified identity. Cooldown is process-local, lasts 30 minutes, and does not apply to auth, configuration, permission, ordinary request rejection, or uncertain external execution. Command argv is never exposed in diagnostics or telemetry.
+
+Before starting, Cruise checks the entire selected candidate chain, including candidates skipped by a time window or cooldown. Mixed chains reject `read-only`/`edit`, explicit `disallowed_tools`, enabled advisor, MCP or computer-use requirements, `subagent_model`, required Bubblewrap, required SDK tools combined with command candidates, and `if.no-file-changes` flows that need the SDK `skip_step` action. If no candidate is usable, the prompt stops without launching a backend.
+
+Startup OAuth expiration checks inspect only applicable Jcode candidates; command candidates are not parsed or probed as SDK model references. Initial selection by `disabled_during` or cooldown is separate from failure fallback and consumes no retry budget. Once an attempt has begun, `retry.model_fallback` and the existing retry budget govern failure-triggered switches.
+
+In mixed mode, switching requires the retry policy and budget, a confirmed-ended attempt, and no output or observed effects. A Jcode candidate may switch only on a typed transient `WouldBlock` proving failure occurred before the SDK worker thread started. Provider or transport errors after the worker starts—including `429`—do not prove a safe refusal and stop without replay. A command candidate may switch only on typed spawn `WouldBlock`, proving its child never started; configuration and permission errors never switch. Arbitrary nonzero exits, empty stdout, or `429` in stderr are not proof. Authentication/permission failures, cancellation, output, observed effects, or uncertain send, cleanup, or resume state stop with the original error. The existing runner I/O paths remain in use.
+Legacy SDK-only and pure-command paths retain their prior retry behavior; a resumed SDK attempt is never replayed or switched.
+
+Resuming uses the existing SDK-owned ID and attach path only for an SDK-only candidate chain; a resumed attempt never switches. Ask, plan tools, and SDK IDs are not sent to a command. Ordinary new mixed-backend `plan`/fix planning is supported only with `interactive_planning: false`; interactive planning, Ask, `--grill`, resume, SDK conversation-preserving Verify, and Manager conversation remain SDK-only. Existing command-only planning behavior is retained. `advisor_model` and `subagent_model` do not gain candidate-object syntax. `retry.fallback_chains` remains a string DSL; an applicable explicit chain alongside command candidates is an error, rather than silently discarding either chain.
+
+For non-interactive planning, the plan-derived approval title needs no extra model send. PR metadata and `workflow generate` / `workflow make` select the candidate-specific backend and matching output parser while preserving their existing output and workspace boundaries.
 
 - `"provider/model[:effort]"` (e.g. `provider/model:xhigh`) — jcode parses the provider and model separately; an empty side (`"/model"`, `"provider/"`) fails when the prompt runs.
 - `"model"` (no `/`) — no explicit provider is supplied.

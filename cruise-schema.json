@@ -58,7 +58,7 @@
           }
         }
       ],
-      "description": "Default model for prompt steps. Every jcode prompt must resolve to an effective model. References use `provider/model[:effort]` or a bare model; recognized effort suffixes are reserved, while embedded slashes and unknown colon suffixes remain part of the model ID. In jcode mode, arrays use the first entry as primary and remaining entries as fallbacks; command mode uses only the first entry."
+      "description": "Default model for prompt steps. Every jcode prompt must resolve to an effective model. References use `provider/model[:effort]` or a bare model; recognized effort suffixes are reserved, while embedded slashes and unknown colon suffixes remain part of the model ID. Candidate objects may select `sdk: jcode` or a non-empty argv `command`; omitted backends inherit the effective workflow backend. Legacy command-only lists of strings use only their first entry, while candidate objects enable ordered candidate selection."
     },
     "plan_model": {
       "oneOf": [
@@ -72,15 +72,15 @@
           }
         }
       ],
-      "description": "Model for plan-generation prompts; falls back to `model`. Jcode planning requires an effective model. Jcode arrays use the first entry as primary and remaining entries as fallbacks; command mode uses only the first entry."
+      "description": "Model or candidate list for plan-generation prompts; falls back to `model`. Candidate objects may select `sdk: jcode` or a non-empty argv `command`; omitted backends inherit the effective workflow backend."
     },
     "subagent_model": {
       "$ref": "#/$defs/SubagentModelEntry",
       "description": "Default subagent model for jcode workflow prompt steps and planning. Plain model strings only; step values override it. One nonblank model with no arrays, fallback chain, or recognized `:effort` suffix."
     },
     "advisor_model": {
-      "allOf": [{ "$ref": "#/properties/plan_model" }],
-      "description": "Model or candidate list for advisor prompts. An empty list or missing value falls back to plan_model, then model. A step model overrides this role."
+      "$ref": "#/$defs/AdvisorModelSpec",
+      "description": "SDK-only model or scheduled candidate list for advisor prompts, falling back to plan_model and model. Candidate backend overrides are not supported."
     },
     "interactive_planning": {
       "type": "boolean",
@@ -191,6 +191,46 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["model"],
+          "properties": {
+            "model": { "type": "string", "minLength": 1, "pattern": "\\S" },
+            "sdk": {
+              "type": "string",
+              "enum": ["jcode"],
+              "description": "Candidate backend; omitted values inherit the effective workflow backend."
+            },
+            "command": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string" },
+              "description": "Candidate command argv. An empty argument is allowed; the executable must be nonblank."
+            },
+            "disabled_during": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "description": "Jcode scheduling-only availability windows. Runtime parsing is authoritative."
+            }
+          },
+          "not": { "required": ["sdk", "command"] }
+        }
+      ]
+    },
+    "AdvisorModelSpec": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AdvisorModelEntry" }
+        }
+      ]
+    },
+    "AdvisorModelEntry": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["model", "disabled_during"],
           "properties": {
             "model": { "type": "string", "minLength": 1, "pattern": "\\S" },
@@ -204,6 +244,7 @@
         }
       ]
     },
+
     "SubagentModelEntry": {
       "type": "string",
       "minLength": 1,

@@ -14,9 +14,9 @@ return labels matching `[A-Za-z_][A-Za-z0-9_-]*`. Nonempty declarations are
 invalid in directly loaded roots, and `returns` is forbidden in user/project
 `default.yaml`. See [return labels](steps.md#workflow-call-return-labels).
 
-`model` and `plan_model` accept a single string or an ordered array mixing strings and `{model, disabled_during?}` objects. String entries use the effective workflow SDK, defaulting to jcode. Objects may declare an unavailable-time schedule, but an `sdk` field is rejected with `SDK-qualified model objects are unsupported; use a plain model string`. This also works in application `config.json` / `config.yaml` and layered `default.yaml`; `planModel` is an application-config alias. Model objects are array-only, require a nonblank `model`, reject unknown keys, and cannot coexist with `command` anywhere in either list. String-only command arrays retain first-entry behavior. Environment model overrides replace the whole list. See `sdk.md` for fallback precedence and window semantics.
+`model` and `plan_model` accept a single string or an ordered array mixing strings and candidate objects. Objects may set `model` plus optional `sdk: jcode`, `command`, or `disabled_during`; `sdk` and `command` are mutually exclusive. Objects are array-only, require a nonblank model, and reject nulls and unknown keys. Without an explicit backend, a candidate inherits the effective top-level backend. This applies to workflow YAML, application `config.json` / `config.yaml`, and layered `default.yaml`; `planModel` is an application-config alias. Legacy scalar and all-string command arrays retain their behavior (primary entry only and historical same-model rate-limit retry); an array containing candidate objects enables ordered candidate execution. See [sdk.md](sdk.md) for fallback and safety details.
 
-`disabled_during` is a nonempty list of user-declared unavailable windows on `model` / `plan_model` array objects, for example `{model: provider/main, disabled_during: ["mon-fri 01:00-04:00"]}`. Grammar is `[days ]HH:MM-HH:MM[ offset]`: case-insensitive `mon`..`sun`, comma lists and inclusive wrapping ranges, daily when omitted. UTC is the default; `UTC`, `Z`, and fixed offsets up to `+14:00` / `-14:00` are supported, not IANA zones, local time, or DST. Windows are start-inclusive/end-exclusive; `24:00` is end-only, equal times are invalid, and `00:00-24:00` means all day. Overnight windows use their start weekday. These declarations exclude candidates independently of cooldown and retry budget, not by inspecting prices. They are checked at prompt startup and fallback switches, never by interrupting a stream; no usable candidates means an error. Retry chains remain string-only, and unavailable windows are shared by matching jcode base-model references. A step model override inherits the workflow list and its windows only when its base model matches the primary candidate; other overrides do not. `subagent_model`, step window fields, and windows on string-only retry-chain entries are unsupported; capability checks still include disabled candidates.
+`disabled_during` is a nonempty list of user-declared unavailable windows on `model` / `plan_model` array candidates, for example `{model: provider/main, disabled_during: ["mon-fri 01:00-04:00"]}`. Grammar is `[days ]HH:MM-HH:MM[ offset]`: case-insensitive `mon`..`sun`, comma lists and inclusive wrapping ranges, daily when omitted. UTC is the default; `UTC`, `Z`, and fixed offsets up to `+14:00` / `-14:00` are supported, not IANA zones, local time, or DST. Windows are start-inclusive/end-exclusive; `24:00` is end-only, equal times are invalid, and `00:00-24:00` means all day. Overnight windows use their start weekday. These declarations exclude candidates independently of cooldown and retry budget, not by inspecting prices. They are checked at prompt startup and fallback switches, never by interrupting a stream; no usable candidates means an error. Retry chains remain string-only. A step model override inherits the workflow list and its windows only when its model/backend identity matches the primary candidate; other overrides do not. `subagent_model`, step window fields, and windows on string-only retry-chain entries are unsupported; capability checks still include disabled candidates.
 
 ```yaml
 command:                  # LLM invocation command (array). Mutually exclusive with `sdk`.
@@ -125,10 +125,12 @@ and preserve their step lists under the caller's default.
 
 Application settings in `$XDG_CONFIG_HOME/cruise/config.json` or `config.yaml`
 may also set `model` and `plan_model` (alias `planModel`) as a string or an
-ordered primary-plus-fallback array. JSON takes precedence when both files
-exist; otherwise an existing YAML file is used. Settings updates preserve the
-selected format; when neither file exists, they create JSON. Invalid selected
-files fail rather than falling back to the other format.
+ordered candidate array. Jcode-only arrays retain primary-plus-fallback
+behavior; candidate objects may select an SDK or command backend per entry.
+JSON takes precedence when both files exist; otherwise an existing YAML file is
+used. Settings updates preserve the selected format; when neither file exists,
+they create JSON. Invalid selected files fail rather than falling back to the
+other format.
 
 The same application files also accept global `languages: {plan: ..., pr:}`,
 `commit_message_template`, and `pr_body_template` preferences. The application
@@ -162,14 +164,15 @@ Categories are ordered maps with optional `workflows` lists and nested category 
 
 These model defaults have lower precedence than either `default.yaml` layer
 or the workflow; environment overrides still win, and step models override
-the effective ordinary model. SDK mode derives fallback chains from these
-arrays just as for workflow arrays; command mode uses only the first entry.
-If no layer sets `plan_model`, planning uses the effective `model`.
-File-backed sessions reload these settings. Edits to `default.yaml` or
-application settings do not change a saved snapshot; supported workflow-override
-environment variables explicitly sent with a CLI request still override its
-values in memory for that request without rewriting the snapshot. Create a new
-snapshot to capture other model-default or fallback-policy changes.
+the effective ordinary model. Jcode arrays retain their fallback behavior.
+Legacy all-string command arrays use only the first entry; candidate-object
+lists can use ordered mixed-backend selection. If no layer sets `plan_model`,
+planning uses the effective `model` list. File-backed sessions reload these
+settings. Edits to `default.yaml` or application settings do not change a saved
+snapshot; supported workflow-override environment variables explicitly sent
+with a CLI request still override its values in memory for that request without
+rewriting the snapshot. Create a new snapshot to capture other model-default or
+fallback-policy changes.
 
 For an actual jcode prompt, the resolved `model` must identify a model. If it
 does not, Cruise stops before starting jcode and creates the user-level
@@ -210,12 +213,14 @@ tool; a prompt step can override the workflow setting (see [steps.md](steps.md))
 
 The prompt body is passed to the spawned process via **stdin** (avoids ARG_MAX limits), not as an argument.
 
-A step-level `model:` overrides the top-level `model:` for that step only. In
-SDK mode, workflow-level model arrays use the first entry as the primary and
-the remaining entries as fallbacks. Arrays with fallback entries automatically
-enable model fallback; an explicit `retry.fallback_chains` entry for a primary
-model wins over its array tail. Rate limits switch immediately to the next usable fallback
-and retry the current model only when none exists. 5xx, HTTP 4xx other than 429, 401, 403, 407, and 408, and
+A step-level `model:` overrides the top-level `model:` for that step only.
+Jcode-only model arrays use the first entry as primary and later entries as
+fallbacks. Arrays with fallback entries enable model fallback automatically;
+an explicit string-only `retry.fallback_chains` entry for a primary Jcode
+model wins over its array tail. Command candidates use ordered mixed-backend
+selection and the typed replay-safety rules in [sdk.md](sdk.md). Rate limits
+switch immediately to the next usable fallback and retry the current model only
+when none exists. 5xx, HTTP 4xx other than 429, 401, 403, 407, and 408, and
 network failures switch immediately to a usable fallback when
 `--rate-limit-retries` is above zero and no visible text was streamed; such a
 4xx is never resent to the same model, so it switches or fails as-is. 401,
@@ -229,8 +234,11 @@ the provider's text named the model itself as absent (`model_not_supported`,
 `model_not_found`, `unknown model`): there the model is the defect, so later
 turns and later steps stop selecting it. Only a refused request -- a plain
 client error -- keeps its model immediately selectable, since such a status says
-nothing about the model's health. In command mode, only the first array entry
-is used and the historical same-model retry behavior remains unchanged.
+nothing about the model's health. Legacy all-string command arrays use only the
+first entry and retain historical same-model retries. A candidate-object list
+uses ordered mixed-backend selection; command candidates switch only when a
+typed result proves the child never started, never on arbitrary exit status or
+text such as `429`.
 
 ```yaml
 command:
