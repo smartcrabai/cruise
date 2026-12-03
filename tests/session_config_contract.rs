@@ -1157,9 +1157,29 @@ fn jcode_config_value() -> Value {
 
 #[test]
 fn jcode_session_snapshots_round_trip_plain_candidate_shapes_and_order() {
+    assert_candidate_snapshots_round_trip(&jcode_config_value());
+}
+
+#[test]
+fn mixed_backend_candidate_snapshots_round_trip_command_argv_sdk_and_windows() {
+    assert_candidate_snapshots_round_trip(&json!({
+        "model": [
+            {"command": ["llm-cli", "--model", "{model}", ""], "model": "external/model:high", "disabled_during": ["mon-fri 01:00-04:00 UTC"]},
+            {"sdk": "jcode", "model": "openai/gpt-6.1-sol:medium", "disabled_during": ["sat,sun 00:00-24:00"]},
+            "claude/claude-sonnet-5-5:medium"
+        ],
+        "plan_model": [
+            {"command": ["planner-cli"], "model": "planner-model"},
+            "planner-plain"
+        ],
+        "interactive_planning": false,
+        "steps": {"shared": {"prompt": "preserve mixed candidates"}}
+    }));
+}
+
+fn assert_candidate_snapshots_round_trip(expected: &Value) {
     let temp = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
     let manager = SessionManager::new(temp.path().join("data"));
-    let expected = jcode_config_value();
     let config = WorkflowConfig::from_yaml(&expected.to_string())
         .unwrap_or_else(|error| panic!("parse Jcode snapshot config: {error}"));
     let yaml = cruise::session_config::serialize_resolved_config(&config)

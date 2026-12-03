@@ -37,6 +37,9 @@ pub enum CruiseError {
     #[error("command error: {0}")]
     CommandError(String),
 
+    #[error("{0}")]
+    PromptReplayBlocked(#[source] Box<Self>),
+
     #[error("process spawn error: {0}")]
     ProcessSpawnError(String),
 
@@ -140,6 +143,17 @@ pub enum CruiseError {
 pub type Result<T> = std::result::Result<T, CruiseError>;
 
 impl CruiseError {
+    pub(crate) fn forbid_prompt_replay(self) -> Self {
+        match self {
+            Self::Interrupted | Self::PromptReplayBlocked(_) => self,
+            error => Self::PromptReplayBlocked(Box::new(error)),
+        }
+    }
+
+    pub(crate) fn prompt_replay_blocked(&self) -> bool {
+        matches!(self, Self::PromptReplayBlocked(_))
+    }
+
     /// Returns a stable, payload-free category for telemetry.
     #[must_use]
     pub const fn telemetry_type(&self) -> &'static str {
@@ -155,6 +169,7 @@ impl CruiseError {
             Self::EmptyVariableReference => "empty_variable_reference",
             Self::InvalidTemplateSyntax(_) => "invalid_template_syntax",
             Self::CommandError(_) => "command_error",
+            Self::PromptReplayBlocked(error) => error.telemetry_type(),
             Self::ProcessSpawnError(_) => "process_spawn_error",
             Self::LoopProtection { .. } => "loop_protection",
             Self::IoError(_) => "io_error",

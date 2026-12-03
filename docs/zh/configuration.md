@@ -201,6 +201,21 @@ steps:
     prompt: "Create a plan for: {input}"
 ```
 
+### 有序混合后端候选项
+
+`model` / `plan_model` 数组除了字符串外，还可包含选择后端的候选对象（`sdk: jcode` 或 `command` argv）。对象只能出现在数组中，必须包含非空白的 `model`，可选 `disabled_during`，且不能同时设置两个后端字段。未指定后端的候选项和字符串会继承生效的顶层后端。
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+传统标量以及顶层 `command` 下仅含字符串的模型列表保持原有行为：后者仅使用第一项，并保留同模型限流重试。包含候选对象的数组则按顺序选择候选项。模型解析和环境覆盖继续按原有方式替换或继承整个字段；未设置或为空的 `plan_model` 会继承 `model`。混合执行会预先检查整个候选链，并且只有后端类型化证据确认重试安全时才会切换。严格能力限制和重放安全条件请参阅 [SDK 模式](sdk.md#sdk-mode)。
+
 <a id="prompt-languages"></a>
 ### 提示词语言
 

@@ -37,6 +37,7 @@
 
 ### Added
 
+- Allow `model` and `plan_model` candidate objects to select `sdk: jcode` or a command argv, with ordered backend identity, availability windows, and evidence-gated fallback; legacy string lists keep their behavior.
 - Set `covers` on a prompt step's quality gate to tell the agent which final checks the host will run, including checks performed by a wrapper script.
 - Let Manager messages attach images from the CLI or WebUI, retain them across restart, and pass verified copies only to the tasks named in an approved proposal. Review approvals in a non-blocking WebUI panel.
 - Opt into `-f evidence` in `builtin:tdd` to put feature-journey evidence in the PR/MR. After the review loop, an agent drives the features the change touches with the repository's verification skill; the host validates the files, binds them to the working tree, pushes images to the `cruise-evidence` branch, and adds `### Feature journeys` under `## Implementation evidence`. Missing or failed evidence stops before the PR, and a later head refreshes the section before the merge.

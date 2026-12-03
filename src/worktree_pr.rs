@@ -536,91 +536,43 @@ async fn generate_pr_description(
     let model = compiled.model.as_ref();
     let spinner = crate::spinner::Spinner::start("Generating PR description...");
     let env = std::collections::HashMap::new();
-
-    if executor.is_sdk() {
-        let mut access = crate::backend::jcode::SandboxAccess {
-            read_only: true,
-            ..Default::default()
-        };
-        if cfg!(all(target_os = "linux", feature = "jcode-bubblewrap")) {
-            access.inputs.extend(
-                vars.named_file(crate::session::PLAN_VAR)
-                    .filter(|path| path.is_file())
-                    .map(Path::to_path_buf),
-            );
-        }
-        let result = generate_pr_via_sdk_tool(
-            &executor,
-            usage_session_id,
-            worktree_path,
-            &pr_prompt,
-            model,
-            rate_limit_retries,
-            &env,
-            &compiled.mcp_servers,
-            &spinner,
-            cancel_token,
-            on_step_log,
-            access,
-        )
-        .await;
-        drop(spinner);
-        return result;
-    }
-
-    let output = {
-        let on_notice = |msg: &str| {
-            spinner.suspend(|| crate::status_eprintln!("{msg}"));
-            if let Some(cb) = on_step_log {
-                cb("info", msg);
-            }
-        };
-        executor
-            .run(crate::executor::PromptRun {
-                usage: Some(crate::usage::UsageScope {
-                    session_id: usage_session_id,
-                    step: None,
-                    purpose: crate::usage::UsagePurpose::PrMetadata,
-                }),
-                prompt: &pr_prompt,
-                model,
-                subagent_model: None,
-                max_retries: rate_limit_retries,
-                env: &env,
-                mcp_servers: &compiled.mcp_servers,
-                on_notice: Some(&on_notice),
-                cancel_token,
-                working_dir: Some(worktree_path),
-                stream: None,
-                tools: Vec::new(),
-                on_session_id: None,
-                resume: None,
-                computer_use: false,
-                permission: crate::config::PermissionMode::Full,
-                tool_policy: crate::tool_policy::ToolPolicy::default(),
-            })
-            .await?
-            .result
-            .output
+    let mut access = crate::backend::jcode::SandboxAccess {
+        read_only: true,
+        ..Default::default()
     };
-    drop(spinner);
-    let (pr_title, pr_body) = parse_pr_metadata(&output);
-    if pr_title.is_empty() && !output.trim().is_empty() {
-        let truncated: String = output.chars().take(500).collect();
-        crate::status_eprintln!(
-            "{} Failed to parse PR metadata from LLM output (first 500 chars):\n{}",
-            style("!").yellow(),
-            truncated
+    if cfg!(all(target_os = "linux", feature = "jcode-bubblewrap")) {
+        access.inputs.extend(
+            vars.named_file(crate::session::PLAN_VAR)
+                .filter(|path| path.is_file())
+                .map(Path::to_path_buf),
         );
     }
-    Ok((pr_title, pr_body))
+    let result = generate_pr_metadata_via_executor(
+        &executor,
+        usage_session_id,
+        worktree_path,
+        &pr_prompt,
+        model,
+        rate_limit_retries,
+        &env,
+        &compiled.mcp_servers,
+        &spinner,
+        cancel_token,
+        on_step_log,
+        access,
+    )
+    .await;
+    drop(spinner);
+    result
 }
 
+/// Run one PR-metadata prompt. Each SDK attempt receives the `submit_pr_metadata`
+/// tool; each command attempt receives the plain prompt and its stdout is parsed.
 #[expect(
     clippy::too_many_arguments,
     reason = "PR metadata execution needs the executor, worktree, prompt, retry, environment, MCP servers, spinner, and cancellation state"
 )]
-async fn generate_pr_via_sdk_tool(
+async fn generate_pr_metadata_via_executor(
     executor: &crate::executor::Executor,
     usage_session_id: Option<&str>,
     worktree_path: &Path,
@@ -638,56 +590,67 @@ async fn generate_pr_via_sdk_tool(
 
     let store = Arc::new(Mutex::new(None::<crate::sdk_tools::PrMetadata>));
     let tool = crate::sdk_tools::submit_pr_metadata_tool(Arc::clone(&store));
-    let prompt = format!(
+    let sdk_prompt = format!(
         "{pr_prompt}\n\n\
          Call the submit_pr_metadata tool with the title and body."
     );
-    let on_notice = |msg: &str| {
-        spinner.suspend(|| crate::status_eprintln!("{msg}"));
-        if let Some(cb) = on_step_log {
-            cb("info", msg);
-        }
-    };
-    match executor
-        .run_with_jcode_access(
-            crate::executor::PromptRun {
-                usage: Some(crate::usage::UsageScope {
-                    session_id: usage_session_id,
-                    step: None,
-                    purpose: crate::usage::UsagePurpose::PrMetadata,
-                }),
-                prompt: &prompt,
-                model,
-                subagent_model: None,
-                max_retries: rate_limit_retries,
-                env,
-                mcp_servers,
-                on_notice: Some(&on_notice),
-                cancel_token,
-                working_dir: Some(worktree_path),
-                stream: None,
-                tools: vec![tool],
-                on_session_id: None,
-                resume: None,
-                computer_use: false,
-                permission: crate::config::PermissionMode::Full,
-                tool_policy: crate::tool_policy::ToolPolicy::default(),
-            },
-            access,
-        )
-        .await
-    {
-        Ok(_) => {
-            if let Ok(mut guard) = store.lock()
-                && let Some(meta) = guard.take()
-            {
-                Ok((meta.title, meta.body))
-            } else {
-                crate::status_eprintln!("warning: SDK agent did not call submit_pr_metadata tool");
-                Ok((String::new(), String::new()))
+    let (outcome, command_final) = {
+        let on_notice = |msg: &str| {
+            spinner.suspend(|| crate::status_eprintln!("{msg}"));
+            if let Some(cb) = on_step_log {
+                cb("info", msg);
             }
+        };
+        executor
+            .run_with_command_prompt(
+                crate::executor::PromptRun {
+                    usage: Some(crate::usage::UsageScope {
+                        session_id: usage_session_id,
+                        step: None,
+                        purpose: crate::usage::UsagePurpose::PrMetadata,
+                    }),
+                    prompt: &sdk_prompt,
+                    model,
+                    subagent_model: None,
+                    max_retries: rate_limit_retries,
+                    env,
+                    mcp_servers,
+                    on_notice: Some(&on_notice),
+                    cancel_token,
+                    working_dir: Some(worktree_path),
+                    stream: None,
+                    tools: vec![tool],
+                    on_session_id: None,
+                    resume: None,
+                    computer_use: false,
+                    permission: crate::config::PermissionMode::Full,
+                    tool_policy: crate::tool_policy::ToolPolicy::default(),
+                },
+                access,
+                pr_prompt,
+            )
+            .await?
+    };
+    if command_final {
+        let output = outcome.result.output;
+        let (pr_title, pr_body) = parse_pr_metadata(&output);
+        if pr_title.is_empty() && !output.trim().is_empty() {
+            let truncated: String = output.chars().take(500).collect();
+            crate::status_eprintln!(
+                "{} Failed to parse PR metadata from LLM output (first 500 chars):\n{}",
+                style("!").yellow(),
+                truncated
+            );
         }
-        Err(e) => Err(e),
+        return Ok((pr_title, pr_body));
+    }
+    if let Ok(mut guard) = store.lock()
+        && let Some(meta) = guard.take()
+    {
+        Ok((meta.title, meta.body))
+    } else {
+        crate::status_eprintln!("warning: SDK agent did not call submit_pr_metadata tool");
+        Ok((String::new(), String::new()))
     }
 }
 
@@ -953,7 +916,7 @@ pub(crate) async fn run_after_pr_steps_with_checkpoint(
             | CruiseError::GitHubReviewFailed { .. }
             | CruiseError::RequiredCommandFailed { .. }),
         ) => Err(e),
-        Err(e) if critical_merge_enabled => Err(e),
+        Err(e) if critical_merge_enabled || e.prompt_replay_blocked() => Err(e),
         Ok(_) | Err(CruiseError::StepPaused) => Ok(()),
         Err(e) => {
             crate::status_eprintln!("warning: after-pr steps failed: {e}");
@@ -3169,7 +3132,7 @@ mod tests {
     /// Then: its `PromptRun` uses that worktree as the command/agent directory
     #[cfg(unix)]
     #[tokio::test]
-    async fn generate_pr_via_sdk_tool_runs_in_worktree_directory() {
+    async fn generate_pr_metadata_via_executor_runs_in_worktree_directory() {
         let _guard = crate::test_support::lock_process();
         let tmp = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
         let cwd_path = tmp.path().join("sdk-cwd.txt");
@@ -3185,7 +3148,7 @@ mod tests {
         let mcp_servers = crate::config::McpServers::new();
         let spinner = crate::spinner::Spinner::start("test");
 
-        let _ = generate_pr_via_sdk_tool(
+        let _ = generate_pr_metadata_via_executor(
             &executor,
             None,
             tmp.path(),
@@ -3374,6 +3337,45 @@ mod tests {
             matches!(fatal, Err(CruiseError::InvalidStepConfig(_))),
             "native merge opt-in must propagate preceding after-pr errors: {fatal:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_pr_does_not_hide_a_mixed_attempt_with_unknown_effects() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let config = crate::config::WorkflowConfig::from_yaml(
+            r#"
+model:
+  - {model: primary, command: [/bin/sh, -c, 'printf x >> attempted; echo HTTP 429 >&2; exit 1']}
+  - {model: fallback, command: [/bin/sh, -c, 'touch fallback']}
+steps:
+  work:
+    command: "true"
+after-pr:
+  finish:
+    prompt: finish
+    allow_commit: true
+"#,
+        )
+        .unwrap_or_else(|error| panic!("parse after-PR fixture: {error}"));
+        let compiled = crate::workflow::compile(config)?;
+        let mut vars = VariableStore::new("test".to_string());
+        let mut tracker = FileTracker::with_root(tmp.path().to_path_buf());
+        let result = run_after_pr_steps_for_test(
+            &compiled,
+            &mut vars,
+            &mut tracker,
+            tmp.path(),
+            &crate::option_handler::NoOpOptionHandler,
+        )
+        .await;
+        let Err(error @ CruiseError::PromptReplayBlocked(_)) = result else {
+            panic!("after-pr must return the blocked prompt failure: {result:?}");
+        };
+        assert!(error.to_string().contains("HTTP 429"), "{error}");
+        assert_eq!(std::fs::read(tmp.path().join("attempted"))?, b"x");
+        assert!(!tmp.path().join("fallback").exists());
+        Ok(())
     }
 
     #[tokio::test]

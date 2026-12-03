@@ -2166,6 +2166,7 @@ fn start_plan_context(
     manager: &SessionManager,
     id: &str,
     operation: OperationKind,
+    request: &PlanRequest,
     claim: OperationClaim,
     sink: &dyn ApplicationEventSink,
     execution: Option<&crate::telemetry::Operation>,
@@ -2178,6 +2179,7 @@ fn start_plan_context(
                 "session {id} is not in a phase for this planning action"
             )));
         }
+        preflight_plan_request(manager, &state, request, operation)?;
         let plan_path = state.plan_path(&manager.sessions_dir());
         let staged_plan_path = manager
             .sessions_dir()
@@ -2293,9 +2295,9 @@ fn fail_plan(
     Err(error)
 }
 
-async fn prepare_plan(
+fn plan_request_config(
     manager: &SessionManager,
-    context: &mut PlanContext,
+    state: &SessionState,
     request: &PlanRequest,
 ) -> Result<crate::config::WorkflowConfig> {
     let config_env = request
@@ -2304,11 +2306,23 @@ async fn prepare_plan(
         .map_or(crate::config::ConfigEnv::Process, |context| {
             crate::config::ConfigEnv::Snapshot(&context.config_env)
         });
-    let mut config = manager.load_config_with_env(&context.state, config_env)?;
+    let mut config = manager.load_config_with_env(state, config_env)?;
     crate::config::validate_config(&config)?;
     if request.no_interactive_planning {
         config.interactive_planning = false;
     }
+    Ok(config)
+}
+
+/// Reject planning requests the resolved backend chain cannot honor. Runs before
+/// any request effect (events, staged files, workspace, auth, Manager claims).
+fn preflight_plan_request(
+    manager: &SessionManager,
+    state: &SessionState,
+    request: &PlanRequest,
+    operation: OperationKind,
+) -> Result<()> {
+    let config = plan_request_config(manager, state, request)?;
     let planning_interactive =
         request.interactive.is_enabled() && crate::planning::sdk_plan_tools_enabled(&config);
     if request.grill && !planning_interactive {
@@ -2317,6 +2331,24 @@ async fn prepare_plan(
                 .to_string(),
         ));
     }
+    if request.skip_planning {
+        return Ok(());
+    }
+    let resumes_saved_conversation = crate::planning::saved_plan_session(state, &config).is_some();
+    let answers_pending_question = matches!(state.phase, SessionPhase::AwaitingInput);
+    crate::planning::ensure_planning_chain_supported(
+        &config,
+        matches!(operation, OperationKind::Ask | OperationKind::Verify),
+        resumes_saved_conversation || answers_pending_question,
+    )
+}
+
+async fn prepare_plan(
+    manager: &SessionManager,
+    context: &mut PlanContext,
+    request: &PlanRequest,
+) -> Result<crate::config::WorkflowConfig> {
+    let config = plan_request_config(manager, &context.state, request)?;
     let token = context.claim.token();
     let workspace = crate::telemetry::Operation::phase("workspace");
     let workspace_result = async {
@@ -3923,6 +3955,7 @@ impl CruiseApplication {
                     &self.manager,
                     id,
                     operation,
+                    &request,
                     claim,
                     &*sink,
                     Some(&execution),
@@ -8300,6 +8333,7 @@ after-pr:
             &manager,
             &id,
             OperationKind::Replan,
+            &PlanRequest::default(),
             plan_claim,
             &|_| Ok(()),
             None,
@@ -8718,32 +8752,30 @@ steps:
     }
 
     #[test]
-    fn jcode_checkpoints_defer_cleanup_until_terminal_restoration() {
+    fn jcode_checkpoints_defer_cleanup_until_terminal_restoration() -> Result<()> {
         use crate::model_selection::{Sdk, SdkSessionId};
+        let _lock = crate::test_support::lock_process();
         for outcome in ["success", "failure", "cancel"] {
-            let tmp = tempfile::tempdir()
-                .unwrap_or_else(|error| panic!("create checkpoint test directory: {error}"));
+            let tmp = tempfile::tempdir()?;
+            let _config = isolate_application_config(tmp.path());
             let manager = SessionManager::new(tmp.path().join("data"));
+            std::fs::write(
+                tmp.path().join("cruise.yaml"),
+                "sdk: jcode\ninteractive_planning: true\nsteps:\n  plan:\n    prompt: plan\n",
+            )?;
             let source = tmp.path().join("jcode");
             let home = source.join(".cruise-sdk-sessions/original");
-            std::fs::create_dir_all(&home)
-                .unwrap_or_else(|error| panic!("create original conversation home: {error}"));
-            std::fs::write(home.join(".cruise-session-id"), "original")
-                .unwrap_or_else(|error| panic!("write original session ID: {error}"));
-            std::fs::write(home.join("history"), "original history")
-                .unwrap_or_else(|error| panic!("write original conversation history: {error}"));
+            std::fs::create_dir_all(&home)?;
+            std::fs::write(home.join(".cruise-session-id"), "original")?;
+            std::fs::write(home.join("history"), "original history")?;
             let obsolete = source.join(".cruise-sdk-sessions/obsolete");
-            std::fs::create_dir_all(&obsolete)
-                .unwrap_or_else(|error| panic!("create obsolete conversation home: {error}"));
-            std::fs::write(obsolete.join(".cruise-session-id"), "obsolete")
-                .unwrap_or_else(|error| panic!("write obsolete session ID: {error}"));
+            std::fs::create_dir_all(&obsolete)?;
+            std::fs::write(obsolete.join(".cruise-session-id"), "obsolete")?;
             let mut state = crate::test_support::make_session("20261023000004", tmp.path());
             state.plan_conversation_id = Some("original".into());
             state.plan_conversation_backend = Some("jcode".into());
             state.plan_conversation_home = Some(source.clone());
-            manager
-                .create(&state)
-                .unwrap_or_else(|error| panic!("create checkpoint test session: {error}"));
+            manager.create(&state)?;
             let runtime = Arc::new(ApplicationRuntime::new(manager.clone()));
             let claim = runtime
                 .try_begin(&state.id, OperationKind::Generate)
@@ -8753,11 +8785,11 @@ steps:
                 &manager,
                 &state.id,
                 OperationKind::Generate,
+                &PlanRequest::default(),
                 claim,
                 &sink,
                 None,
-            )
-            .unwrap_or_else(|error| panic!("start checkpoint test plan context: {error}"));
+            )?;
             let checkpoint = plan_checkpoint_callback(
                 manager.clone(),
                 state.id.clone(),
@@ -8769,23 +8801,18 @@ steps:
             checkpoint(&SdkSessionId {
                 sdk: Sdk::Jcode,
                 id: "foreign".into(),
-            })
-            .unwrap_or_else(|error| panic!("checkpoint foreign Jcode conversation: {error}"));
+            })?;
             assert_eq!(
                 std::fs::read_to_string(home.join("history"))
                     .unwrap_or_else(|error| panic!("read original conversation history: {error}")),
                 "original history"
             );
-            checkpoint(&SdkSessionId {
-                sdk: Sdk::Jcode,
-                id: "obsolete".into(),
-            })
-            .unwrap_or_else(|error| panic!("checkpoint obsolete Jcode conversation: {error}"));
-            checkpoint(&SdkSessionId {
-                sdk: Sdk::Jcode,
-                id: "original".into(),
-            })
-            .unwrap_or_else(|error| panic!("restore original Jcode checkpoint: {error}"));
+            for id in ["obsolete", "original"] {
+                checkpoint(&SdkSessionId {
+                    sdk: Sdk::Jcode,
+                    id: id.into(),
+                })?;
+            }
             drop(checkpoint);
             match outcome {
                 "failure" => {
@@ -8806,11 +8833,8 @@ steps:
                     assert!(cancel_plan(&manager, &state.id, &sink, &mut context).is_err());
                 }
                 _ => {
-                    preserve_plan_checkpoint(&manager, &mut context.state)
-                        .unwrap_or_else(|error| panic!("preserve final plan checkpoint: {error}"));
-                    manager
-                        .save(&context.state)
-                        .unwrap_or_else(|error| panic!("save final plan state: {error}"));
+                    preserve_plan_checkpoint(&manager, &mut context.state)?;
+                    manager.save(&context.state)?;
                 }
             }
             assert!(obsolete.exists(), "cleanup follows final restoration");
@@ -8818,6 +8842,7 @@ steps:
             assert!(home.exists(), "final saved conversation must survive");
             assert!(!obsolete.exists(), "only obsolete storage is removed");
         }
+        Ok(())
     }
 
     #[test]
@@ -9029,6 +9054,169 @@ steps:
         };
         let value = serde_json::to_value(request).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(value["noInteractivePlanning"], true);
+    }
+
+    /// Build a session whose workflow file holds `yaml`, for `preflight_plan_request`.
+    fn plan_preflight_session(
+        temp: &tempfile::TempDir,
+        yaml: &str,
+        phase: SessionPhase,
+    ) -> (SessionManager, SessionState) {
+        std::fs::write(temp.path().join("cruise.yaml"), yaml)
+            .unwrap_or_else(|error| panic!("write preflight workflow: {error}"));
+        let manager = SessionManager::new(temp.path().join("data"));
+        let mut state = crate::test_support::make_session("20261203000001", temp.path());
+        state.phase = phase;
+        (manager, state)
+    }
+
+    const COMMAND_PLAN_CHAIN: &str = "sdk: jcode\ninteractive_planning: false\nplan_model: [{model: external, command: [runner]}]\nsteps:\n  plan:\n    prompt: plan\n";
+
+    #[test]
+    fn preflight_rejects_interactive_planning_with_command_candidate() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, state) = plan_preflight_session(
+            &temp,
+            "sdk: jcode\ninteractive_planning: true\nplan_model: [{model: external, command: [runner]}]\nsteps:\n  plan:\n    prompt: plan\n",
+            SessionPhase::Draft,
+        );
+        let Err(error) = preflight_plan_request(
+            &manager,
+            &state,
+            &PlanRequest::default(),
+            OperationKind::Generate,
+        ) else {
+            panic!("interactive planning with a command candidate must be rejected");
+        };
+        assert!(
+            error.to_string().contains("interactive_planning: false"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_grill_with_command_candidate() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, state) = plan_preflight_session(
+            &temp,
+            "sdk: jcode\ninteractive_planning: true\nplan_model: [{model: external, command: [runner]}]\nsteps:\n  plan:\n    prompt: plan\n",
+            SessionPhase::Draft,
+        );
+        let request = PlanRequest {
+            grill: true,
+            interactive: Interactive::new(true),
+            ..PlanRequest::default()
+        };
+        let Err(error) =
+            preflight_plan_request(&manager, &state, &request, OperationKind::Generate)
+        else {
+            panic!("grill with a command candidate must be rejected");
+        };
+        assert!(error.to_string().contains("grill requires"), "{error}");
+    }
+
+    #[test]
+    fn preflight_accepts_noninteractive_command_candidate_planning() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, state) =
+            plan_preflight_session(&temp, COMMAND_PLAN_CHAIN, SessionPhase::Draft);
+        preflight_plan_request(
+            &manager,
+            &state,
+            &PlanRequest::default(),
+            OperationKind::Generate,
+        )
+        .unwrap_or_else(|error| panic!("non-interactive command planning must pass: {error}"));
+    }
+
+    /// Given: a stale `plan_conversation_id` left by earlier interactive SDK planning
+    /// When: a non-interactive command-capable chain runs Fix or Replan
+    /// Then: preflight passes, because no SDK conversation is resumed
+    #[test]
+    fn preflight_ignores_stale_plan_conversation_id_without_resume() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, mut state) =
+            plan_preflight_session(&temp, COMMAND_PLAN_CHAIN, SessionPhase::AwaitingApproval);
+        state.plan_conversation_id = Some("stale-sdk-conversation".into());
+        for operation in [OperationKind::Fix, OperationKind::Replan] {
+            preflight_plan_request(&manager, &state, &PlanRequest::default(), operation)
+                .unwrap_or_else(|error| {
+                    panic!("{operation:?} with a stale conversation ID must pass: {error}")
+                });
+        }
+    }
+
+    /// Given: a non-interactive command-capable chain and an SDK question awaiting an answer
+    /// When: planning is requested
+    /// Then: preflight rejects it before any request effect
+    #[test]
+    fn preflight_rejects_pending_sdk_question_with_command_candidate() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, state) =
+            plan_preflight_session(&temp, COMMAND_PLAN_CHAIN, SessionPhase::AwaitingInput);
+        let Err(error) = preflight_plan_request(
+            &manager,
+            &state,
+            &PlanRequest::default(),
+            OperationKind::Generate,
+        ) else {
+            panic!("a pending SDK question must block a command-capable chain");
+        };
+        assert!(error.to_string().contains("awaiting an answer"), "{error}");
+    }
+
+    /// Given: a legacy top-level `command` with a string model list and a stale conversation ID
+    /// When: planning is requested while an SDK question is awaiting an answer
+    /// Then: preflight does not gate it, keeping the existing command planning behavior
+    #[test]
+    fn preflight_does_not_gate_legacy_command_configuration() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, mut state) = plan_preflight_session(
+            &temp,
+            "command: [echo]\nmodel: [a, b]\nsteps:\n  plan:\n    prompt: plan\n",
+            SessionPhase::AwaitingInput,
+        );
+        state.plan_conversation_id = Some("stale-sdk-conversation".into());
+        preflight_plan_request(
+            &manager,
+            &state,
+            &PlanRequest::default(),
+            OperationKind::Generate,
+        )
+        .unwrap_or_else(|error| panic!("legacy command planning must not be gated: {error}"));
+    }
+
+    #[test]
+    fn preflight_rejects_verify_keeping_sdk_conversation_with_mixed_chain() {
+        let _lock = crate::test_support::lock_process();
+        let temp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let _config = isolate_application_config(temp.path());
+        let (manager, state) = plan_preflight_session(
+            &temp,
+            "sdk: jcode\ninteractive_planning: false\nplan_model: [{model: external, command: [runner]}, {model: planner, sdk: jcode}]\nsteps:\n  plan:\n    prompt: plan\n",
+            SessionPhase::AwaitingApproval,
+        );
+        let Err(error) = preflight_plan_request(
+            &manager,
+            &state,
+            &PlanRequest::default(),
+            OperationKind::Verify,
+        ) else {
+            panic!("Verify keeps an SDK conversation and must reject a mixed chain");
+        };
+        assert!(error.to_string().contains("Ask and Verify"), "{error}");
     }
 
     #[tokio::test]

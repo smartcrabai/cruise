@@ -88,7 +88,7 @@ async fn run_prompt_with_usage(
         }
     };
     let outcome = executor
-        .run_with_jcode_access(
+        .run_authoring(
             PromptRun {
                 usage,
                 prompt,

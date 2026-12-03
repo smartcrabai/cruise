@@ -26,6 +26,7 @@ pub(crate) fn is_eligible_error(error: &CruiseError) -> bool {
         | CruiseError::UndefinedVariable(_)
         | CruiseError::EmptyVariableReference
         | CruiseError::InvalidTemplateSyntax(_)
+        | CruiseError::PromptReplayBlocked(_)
         | CruiseError::ProcessSpawnError(_)
         | CruiseError::LoopProtection { .. }
         | CruiseError::QualityGateExhausted { .. }

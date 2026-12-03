@@ -1,6 +1,7 @@
-//! Jcode model selection and scheduled availability.
+//! Effective prompt models and scheduled availability.
 use crate::config::{ModelEntry, ModelSpec};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,37 +26,96 @@ impl std::fmt::Display for Sdk {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum PromptBackend {
+    Sdk(Sdk),
+    Command(Arc<[String]>),
+}
+
+impl PromptBackend {
+    pub(crate) fn from_config(command: &[String]) -> Self {
+        if command.is_empty() {
+            Sdk::Jcode.into()
+        } else {
+            Self::Command(Arc::from(command))
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Sdk(sdk) => sdk.as_str(),
+            Self::Command(_) => "command",
+        }
+    }
+
+    pub(crate) fn is_command(&self) -> bool {
+        matches!(self, Self::Command(_))
+    }
+
+    pub(crate) fn identity<'a>(&self, model: &'a str) -> &'a str {
+        match self {
+            Self::Sdk(_) => crate::backend::effort::split_thinking_suffix(model).0,
+            Self::Command(_) => model,
+        }
+    }
+}
+
+impl std::fmt::Debug for PromptBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl From<Sdk> for PromptBackend {
+    fn from(sdk: Sdk) -> Self {
+        Self::Sdk(sdk)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelCandidate {
-    pub sdk: Sdk,
+    pub backend: PromptBackend,
     pub model: Option<String>,
 }
 pub type ModelCandidates = Vec<ModelCandidate>;
 
-/// Resolve a single entry against the workflow's jcode SDK.
+fn entry_backend(entry: &ModelEntry, base: &PromptBackend) -> PromptBackend {
+    if let ModelEntry::SdkModel(object) = entry {
+        if let Some(command) = &object.command {
+            return PromptBackend::Command(Arc::from(command.as_slice()));
+        }
+        if object.sdk.is_some() {
+            return Sdk::Jcode.into();
+        }
+    }
+    base.clone()
+}
+
+/// Resolve one entry against the workflow's default backend.
 #[must_use]
-pub fn resolve_entry(entry: &ModelEntry, sdk: Sdk) -> ModelCandidate {
+pub fn resolve_entry(entry: &ModelEntry, base: impl Into<PromptBackend>) -> ModelCandidate {
     ModelCandidate {
-        sdk,
+        backend: entry_backend(entry, &base.into()),
         model: Some(entry.model().to_owned()),
     }
 }
-/// User-declared unavailability keyed by jcode SDK and effort-independent model identity.
+/// User-declared unavailability keyed by backend and normalized model identity.
 #[derive(Default, Clone)]
 pub(crate) struct ModelAvailability {
-    entries: Vec<(Sdk, String, ScheduledWindows)>,
+    entries: Vec<(PromptBackend, String, ScheduledWindows)>,
 }
 
 type ScheduledWindows = Vec<(String, crate::model_schedule::TimeWindow)>;
 
 pub(crate) fn availability(
     spec: Option<&ModelSpec>,
-    base: Sdk,
+    base: impl Into<PromptBackend>,
 ) -> crate::error::Result<ModelAvailability> {
     let mut availability = ModelAvailability::default();
     if let Some(spec) = spec {
         spec.validate("model")?;
         if let ModelSpec::Multiple(entries) = spec {
+            let base = base.into();
             for entry in entries {
                 let ModelEntry::SdkModel(object) = entry else {
                     continue;
@@ -63,10 +123,8 @@ pub(crate) fn availability(
                 if object.disabled_during.is_empty() {
                     continue;
                 }
-                let format = crate::retry::ModelReferenceFormat::for_sdk(base);
-                let model = crate::retry::ModelReferenceFormat::split(format, &object.model)
-                    .0
-                    .to_owned();
+                let backend = entry_backend(entry, &base);
+                let model = backend.identity(&object.model).to_owned();
                 let windows = object
                     .disabled_during
                     .iter()
@@ -75,7 +133,7 @@ pub(crate) fn availability(
                             .map(|window| (raw.clone(), window))
                     })
                     .collect::<crate::error::Result<Vec<_>>>()?;
-                availability.entries.push((base, model, windows));
+                availability.entries.push((backend, model, windows));
             }
         }
     }
@@ -83,12 +141,16 @@ pub(crate) fn availability(
 }
 
 impl ModelAvailability {
-    pub(crate) fn disabled_by(&self, sdk: Sdk, model: &str, unix_secs: i64) -> Option<&str> {
-        let format = crate::retry::ModelReferenceFormat::for_sdk(sdk);
-        let base = crate::retry::ModelReferenceFormat::split(format, model).0;
+    pub(crate) fn disabled_by(
+        &self,
+        backend: &PromptBackend,
+        model: &str,
+        unix_secs: i64,
+    ) -> Option<&str> {
+        let base = backend.identity(model);
         self.entries
             .iter()
-            .filter(|(owner, candidate, _)| *owner == sdk && candidate == base)
+            .filter(|(owner, candidate, _)| owner == backend && candidate == base)
             .flat_map(|(_, _, windows)| windows)
             .find(|(_, window)| window.contains(unix_secs))
             .map(|(raw, _)| raw.as_str())
@@ -118,19 +180,33 @@ pub struct SdkSessionId {
     pub id: String,
 }
 
-/// Resolve strings against the workflow's jcode SDK, never the preceding entry.
+/// Resolve strings against the workflow backend, never the preceding entry.
 #[must_use]
-pub fn resolve_candidates(spec: Option<&ModelSpec>, sdk: Sdk) -> ModelCandidates {
+pub fn resolve_candidates(
+    spec: Option<&ModelSpec>,
+    base: impl Into<PromptBackend>,
+) -> ModelCandidates {
+    let base = base.into();
     match spec {
         Some(ModelSpec::Single(model)) => vec![ModelCandidate {
-            sdk,
+            backend: base,
             model: Some(model.clone()),
         }],
         Some(ModelSpec::Multiple(entries)) if !entries.is_empty() => entries
             .iter()
-            .map(|entry| resolve_entry(entry, sdk))
+            .take(
+                if base.is_command() && !spec.is_some_and(|s| s.uses_candidate_backends(true)) {
+                    1
+                } else {
+                    entries.len()
+                },
+            )
+            .map(|entry| resolve_entry(entry, base.clone()))
             .collect(),
-        _ => vec![ModelCandidate { sdk, model: None }],
+        _ => vec![ModelCandidate {
+            backend: base,
+            model: None,
+        }],
     }
 }
 
@@ -139,32 +215,42 @@ pub fn resolve_candidates(spec: Option<&ModelSpec>, sdk: Sdk) -> ModelCandidates
 pub fn select_step_model(
     workflow: Option<&ModelSpec>,
     step: Option<&str>,
-    sdk: Sdk,
+    base: impl Into<PromptBackend>,
 ) -> ModelCandidates {
+    let base = base.into();
     match step {
-        None => resolve_candidates(workflow, sdk),
-        Some(_) => resolve_candidates(step_model_spec(workflow, step, sdk).as_ref(), sdk),
+        None => resolve_candidates(workflow, base),
+        Some(_) => resolve_candidates(step_model_spec(workflow, step, base.clone()).as_ref(), base),
     }
+}
+
+pub(crate) fn step_keeps_chain(
+    workflow: Option<&ModelSpec>,
+    model: &str,
+    base: &PromptBackend,
+) -> bool {
+    workflow
+        .and_then(ModelSpec::primary)
+        .is_some_and(|primary| {
+            let same_backend = match workflow {
+                Some(ModelSpec::Multiple(entries)) => entries
+                    .first()
+                    .is_some_and(|entry| entry_backend(entry, base) == *base),
+                _ => true,
+            };
+            same_backend && base.identity(primary) == base.identity(model)
+        })
 }
 
 pub(crate) fn step_model_spec(
     workflow: Option<&ModelSpec>,
     step: Option<&str>,
-    sdk: Sdk,
+    base: impl Into<PromptBackend>,
 ) -> Option<ModelSpec> {
-    let candidates = resolve_candidates(workflow, sdk);
+    let base = base.into();
     match step {
         None => workflow.cloned(),
-        Some(model)
-            if candidates.first().is_some_and(|candidate| {
-                candidate.sdk == sdk
-                    && candidate.model.as_deref().is_some_and(|primary| {
-                        let format = crate::retry::ModelReferenceFormat::for_sdk(sdk);
-                        crate::retry::ModelReferenceFormat::split(format, primary).0
-                            == crate::retry::ModelReferenceFormat::split(format, model).0
-                    })
-            }) =>
-        {
+        Some(model) if step_keeps_chain(workflow, model, &base) => {
             let mut selected = workflow.cloned()?;
             match &mut selected {
                 ModelSpec::Single(primary) => model.clone_into(primary),
@@ -202,9 +288,9 @@ mod tests {
             expected
         );
         let candidates = resolve_candidates(Some(&selected), Sdk::Jcode);
-        assert_eq!(candidates[0].sdk, Sdk::Jcode);
+        assert_eq!(candidates[0].backend, Sdk::Jcode.into());
         assert_eq!(candidates[0].model.as_deref(), Some(overridden));
-        assert_eq!(candidates[1].sdk, Sdk::Jcode);
+        assert_eq!(candidates[1].backend, Sdk::Jcode.into());
     }
 
     #[test]
@@ -217,9 +303,52 @@ mod tests {
         let availability =
             availability(Some(&workflow), Sdk::Jcode).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(
-            availability.disabled_by(Sdk::Jcode, "test-window-identity/model:high", 0),
+            availability.disabled_by(&Sdk::Jcode.into(), "test-window-identity/model:high", 0),
             Some("00:00-24:00")
         );
+    }
+
+    #[test]
+    fn command_primary_does_not_lend_backend_to_sdk_step_override() {
+        let workflow: ModelSpec = serde_json::from_value(serde_json::json!([
+            {"model": "same/model", "command": ["runner"]},
+            {"model": "spare", "sdk": "jcode"}
+        ]))
+        .unwrap_or_else(|error| panic!("{error}"));
+        let selected = step_model_spec(Some(&workflow), Some("same/model"), Sdk::Jcode)
+            .unwrap_or_else(|| panic!("a step override always selects a model"));
+        let candidates = resolve_candidates(Some(&selected), Sdk::Jcode);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].backend, Sdk::Jcode.into());
+        assert_eq!(candidates[0].model.as_deref(), Some("same/model"));
+    }
+
+    #[test]
+    fn inherited_command_chain_step_override_keeps_argv_identity_and_windows() {
+        let workflow: ModelSpec = serde_json::from_value(serde_json::json!([
+            {"model": "same/model", "disabled_during": ["00:00-24:00"]},
+            "spare"
+        ]))
+        .unwrap_or_else(|error| panic!("{error}"));
+        let base = PromptBackend::from_config(&["runner".to_owned()]);
+        let selected = step_model_spec(Some(&workflow), Some("same/model"), base.clone())
+            .unwrap_or_else(|| panic!("matching command identity retains the chain"));
+        let candidates = resolve_candidates(Some(&selected), base);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].model.as_deref(), Some("same/model"));
+        assert_eq!(candidates[0].backend, candidates[1].backend);
+        assert!(candidates[0].backend.is_command());
+    }
+
+    #[test]
+    fn legacy_command_strings_still_select_only_the_primary() {
+        let workflow: ModelSpec = serde_json::from_str("[\"first\", \"second\"]")
+            .unwrap_or_else(|error| panic!("{error}"));
+        let base = PromptBackend::from_config(&["runner".to_owned()]);
+        let candidates = resolve_candidates(Some(&workflow), base);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].model.as_deref(), Some("first"));
+        assert!(candidates[0].backend.is_command());
     }
 
     #[test]
@@ -227,6 +356,7 @@ mod tests {
         let string = ModelEntry::String("worker".to_owned());
         let scheduled = ModelEntry::SdkModel(crate::config::SdkModel {
             sdk: None,
+            command: None,
             model: "worker".to_owned(),
             disabled_during: vec!["00:00-24:00".to_owned()],
         });
@@ -234,7 +364,7 @@ mod tests {
             assert_eq!(
                 resolve_entry(entry, Sdk::Jcode),
                 ModelCandidate {
-                    sdk: Sdk::Jcode,
+                    backend: Sdk::Jcode.into(),
                     model: Some("worker".to_owned())
                 }
             );

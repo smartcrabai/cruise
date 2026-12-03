@@ -199,18 +199,54 @@ pub(crate) fn parse_model_ref(model_ref: Option<&str>) -> Result<ModelRef> {
 /// Run one attempt on a dedicated thread, keeping blocking SDK calls off the
 /// async executor. The zero-capacity channel ensures the session id reaches the
 /// caller before a tool handler can block waiting for user input.
-pub(crate) fn stream_agent(config: JcodeRunnerConfig, prompt: String) -> Receiver<StreamChunk> {
+///
+/// A start error proves no attempt began only if the worker did not start.
+/// A started worker reports its pre-send evidence after cleanup.
+pub(crate) fn stream_agent(
+    config: JcodeRunnerConfig,
+    prompt: String,
+) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
     let (tx, rx) = sync_channel(0);
     let context = crate::telemetry::capture_jcode_context();
-    std::thread::spawn(move || {
+    match std::thread::Builder::new().spawn(move || {
         let _context_guard = context.map(opentelemetry::Context::attach);
         let terminal = match run_attempt(&config, &prompt, &tx) {
             Ok(terminal) => terminal,
             Err(message) => StreamChunk::Error(message),
         };
         let _ = tx.send(terminal);
-    });
-    rx
+    }) {
+        Ok(_worker) => Ok(rx),
+        Err(error) => Err(thread_spawn_attempt_error(&error)),
+    }
+}
+
+fn thread_spawn_attempt_error(error: &std::io::Error) -> crate::executor::PromptAttemptError {
+    let safe_to_retry = error.kind() == std::io::ErrorKind::WouldBlock;
+    let error =
+        CruiseError::ProcessSpawnError(format!("failed to start jcode SDK worker thread: {error}"));
+    if safe_to_retry {
+        crate::executor::PromptAttemptError::Safe(error)
+    } else {
+        crate::executor::PromptAttemptError::Stop(error)
+    }
+}
+
+#[cfg(test)]
+mod thread_spawn_tests {
+    use super::*;
+
+    #[test]
+    fn only_would_block_thread_spawn_is_safe_to_retry() {
+        assert!(matches!(
+            thread_spawn_attempt_error(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            crate::executor::PromptAttemptError::Safe(_)
+        ));
+        assert!(matches!(
+            thread_spawn_attempt_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            crate::executor::PromptAttemptError::Stop(_)
+        ));
+    }
 }
 
 fn run_attempt(
@@ -805,10 +841,22 @@ fn run_client_turn(
                 return Err(error.to_string());
             }
         },
-        None => client.create_session(working_dir).map_err(|error| {
-            record_sdk_failure(failure_recorded, "session", &error);
-            error.to_string()
-        })?,
+        None => match client.create_session(working_dir) {
+            Ok(session) => session,
+            Err(error) => {
+                record_sdk_failure(failure_recorded, "session", &error);
+                let message = error.to_string();
+                // This was a session RPC, not a prompt send. The worker reports
+                // this outcome only if runtime and session-home cleanup succeed.
+                if matches!(
+                    error.kind,
+                    jcode_sdk::ErrorKind::Timeout | jcode_sdk::ErrorKind::Disconnected
+                ) {
+                    return Ok(StreamChunk::Unstarted(message));
+                }
+                return Err(message);
+            }
+        },
     };
     *session_id = Some(session.session_id.clone());
     write_session_id(home, &session.session_id).map_err(|error| {

@@ -3,7 +3,7 @@ name: cruise-config
 description: Use when creating or editing a cruise YAML config file (cruise.yaml / .cruise.yaml). Covers inline and file-backed prompt steps (`prompt` / `prompt_file`), parallel prompt/command blocks, variables, flow control, groups, after-pr, and validation rules — full spec is split across reference docs.
 ---
 
-cruise is a YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary and only SDK backend (`sdk: jcode`); custom CLI commands remain available through `command:`. This skill documents the config file format.
+cruise is a YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary and only SDK backend (`sdk: jcode`); custom CLI commands remain available through `command:`. Ordered `model` and `plan_model` candidate arrays can also mix SDK and command backends. This skill documents the config file format.
 
 Workflow composition keeps string `workflow_call` references and supports required
 callee `inputs` with string-valued caller `with` mappings. See

@@ -33,7 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::effort::split_thinking_suffix;
 use crate::config::RetryConfig;
-use crate::model_selection::ModelAvailability;
+#[cfg(test)]
+use crate::model_selection::Sdk;
+use crate::model_selection::{ModelAvailability, ModelCandidate, ModelCandidates, PromptBackend};
 
 /// Fallback-chain key used when no model-specific chain matches.
 pub(crate) const DEFAULT_CHAIN_KEY: &str = "default";
@@ -45,6 +47,7 @@ pub(crate) const WILDCARD_SUFFIX: &str = "/*";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ModelReferenceFormat {
     LegacyEffort,
+    Exact,
 }
 
 /// Reasoning effort suffix on a model reference.
@@ -54,12 +57,17 @@ pub(crate) enum ModelSuffix<'a> {
 }
 
 impl ModelReferenceFormat {
-    pub(crate) fn for_sdk(_sdk: crate::model_selection::Sdk) -> Self {
-        Self::LegacyEffort
+    fn for_backend(backend: &PromptBackend) -> Self {
+        if backend.is_command() {
+            Self::Exact
+        } else {
+            Self::LegacyEffort
+        }
     }
 
     pub(crate) fn split(format: Self, model: &str) -> (&str, Option<ModelSuffix<'_>>) {
         match format {
+            Self::Exact => (model, None),
             Self::LegacyEffort => {
                 let (base, effort) = split_thinking_suffix(model);
                 (base, effort.map(ModelSuffix::Effort))
@@ -70,6 +78,7 @@ impl ModelReferenceFormat {
     fn suffix(format: Self, suffix: ModelSuffix<'_>) -> String {
         match (format, suffix) {
             (Self::LegacyEffort, ModelSuffix::Effort(value)) => format!(":{value}"),
+            (Self::Exact, _) => String::new(),
         }
     }
 }
@@ -201,9 +210,9 @@ static ACTIVE_POLICY: LazyLock<RwLock<Option<Arc<RetryPolicy>>>> =
 /// A workflow may recreate its retry policy when a later turn or config reload
 /// starts, but the plan requires a failed model to remain skipped for the full
 /// cooldown window within this process. The map is deliberately in memory only
-/// and is keyed by the reference format and suffix-stripped model reference.
-type ModelCooldownKey = (ModelReferenceFormat, crate::model_selection::Sdk, String);
-static MODEL_COOLDOWNS: LazyLock<Mutex<HashMap<ModelCooldownKey, Instant>>> =
+/// and is keyed by backend and normalized model identity.
+type ModelCooldowns = HashMap<PromptBackend, HashMap<String, Instant>>;
+static MODEL_COOLDOWNS: LazyLock<Mutex<ModelCooldowns>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // Policy context for one asynchronous run. Tokio task-local storage follows
@@ -228,29 +237,27 @@ impl RetryPolicy {
         Self { config }
     }
 
+    pub(crate) fn validate_candidates(
+        &self,
+        candidates: &[ModelCandidate],
+    ) -> crate::error::Result<()> {
+        validate_candidate_chain(Some(&self.config), candidates)
+    }
+
     /// Mark `model` as recently failed, so later turns prefer its fallbacks.
     ///
     /// Keyed by the effort-stripped reference: `provider/m:high` and
     /// `provider/m:low` are the same model behind the same quota.
     #[cfg(test)]
-    fn start_cooldown(format: ModelReferenceFormat, model: &str) {
-        Self::start_sdk_cooldown(format, crate::model_selection::Sdk::Jcode, model);
+    fn start_cooldown(_format: ModelReferenceFormat, model: &str) {
+        Self::start_backend_cooldown(&Sdk::Jcode.into(), model);
     }
-    fn start_sdk_cooldown(
-        _format: ModelReferenceFormat,
-        sdk: crate::model_selection::Sdk,
-        model: &str,
-    ) {
-        let format = ModelReferenceFormat::for_sdk(sdk);
+    fn start_backend_cooldown(backend: &PromptBackend, model: &str) {
         let mut map = MODEL_COOLDOWNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        map.insert(
-            (
-                format,
-                sdk,
-                ModelReferenceFormat::split(format, model).0.to_string(),
-            ),
+        map.entry(backend.clone()).or_default().insert(
+            backend.identity(model).to_owned(),
             Instant::now() + MODEL_COOLDOWN,
         );
     }
@@ -258,25 +265,20 @@ impl RetryPolicy {
     /// Whether `model` is still cooling down, dropping expired entries as it
     /// goes.
     #[cfg(test)]
-    fn is_cooling(format: ModelReferenceFormat, model: &str) -> bool {
-        Self::is_sdk_cooling(format, crate::model_selection::Sdk::Jcode, model)
+    fn is_cooling(_format: ModelReferenceFormat, model: &str) -> bool {
+        Self::is_backend_cooling(&Sdk::Jcode.into(), model)
     }
-    fn is_sdk_cooling(
-        _format: ModelReferenceFormat,
-        sdk: crate::model_selection::Sdk,
-        model: &str,
-    ) -> bool {
-        let format = ModelReferenceFormat::for_sdk(sdk);
+    fn is_backend_cooling(backend: &PromptBackend, model: &str) -> bool {
         let mut map = MODEL_COOLDOWNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        map.retain(|_, until| *until > now);
-        map.contains_key(&(
-            format,
-            sdk,
-            ModelReferenceFormat::split(format, model).0.to_string(),
-        ))
+        map.retain(|_, models| {
+            models.retain(|_, until| *until > now);
+            !models.is_empty()
+        });
+        map.get(backend)
+            .is_some_and(|models| models.contains_key(backend.identity(model)))
     }
 }
 
@@ -342,6 +344,8 @@ pub(crate) enum RetryClass {
     /// The backend could not dispatch the model reference at all, so only
     /// another model can help.
     ModelUnusable,
+    /// A transient subprocess launch failure before any child could run.
+    LaunchUnavailable,
 }
 
 impl RetryClass {
@@ -355,6 +359,7 @@ impl RetryClass {
             RetryClass::ModelMissing => "model_missing",
             RetryClass::Network => "network",
             RetryClass::ModelUnusable => "model_unusable",
+            RetryClass::LaunchUnavailable => "launch_unavailable",
         }
     }
 
@@ -373,6 +378,7 @@ impl RetryClass {
             RetryClass::ModelMissing => "Missing model",
             RetryClass::Network => "Network error",
             RetryClass::ModelUnusable => "Unusable model",
+            RetryClass::LaunchUnavailable => "Backend did not start",
         }
     }
 
@@ -382,7 +388,10 @@ impl RetryClass {
     /// the model.
     #[must_use]
     fn cools_down(self) -> bool {
-        !matches!(self, RetryClass::ClientError)
+        !matches!(
+            self,
+            RetryClass::ClientError | RetryClass::LaunchUnavailable
+        )
     }
 }
 
@@ -397,14 +406,16 @@ pub(crate) enum Failure<'a> {
     /// The backend refused the model reference before sending anything (an
     /// unparseable `provider/model[:effort]`, an unknown effort suffix).
     Unusable(&'a str),
+    Unstarted(&'a str),
 }
 impl<'a> Failure<'a> {
     /// The reported failure text.
     fn message(self) -> &'a str {
         match self {
-            Failure::Limited(message) | Failure::Failed(message) | Failure::Unusable(message) => {
-                message
-            }
+            Failure::Limited(message)
+            | Failure::Failed(message)
+            | Failure::Unusable(message)
+            | Failure::Unstarted(message) => message,
         }
     }
 }
@@ -687,7 +698,7 @@ fn failure_detail(class: RetryClass, text: &str) -> String {
         RetryClass::ServerError => first_server_status_code(&lower),
         RetryClass::ClientError | RetryClass::ModelMissing => first_client_status_code(&lower),
         RetryClass::Network => has_status_code(&lower, "408").then_some("408"),
-        RetryClass::ModelUnusable => None,
+        RetryClass::ModelUnusable | RetryClass::LaunchUnavailable => None,
     };
     code.map_or_else(|| class.label().to_lowercase(), str::to_string)
 }
@@ -832,68 +843,78 @@ pub(crate) fn chain_for_formats(
 /// Resolve the authoritative sequence before capability validation or cooldowns.
 pub(crate) fn effective_candidates(
     config: Option<&RetryConfig>,
-    candidates: &[crate::model_selection::ModelCandidate],
-    base_sdk: crate::model_selection::Sdk,
-) -> crate::model_selection::ModelCandidates {
-    use crate::model_selection::ModelCandidate;
-    let Some(primary) = candidates.first() else {
+    candidates: &[ModelCandidate],
+    base: impl Into<PromptBackend>,
+) -> ModelCandidates {
+    let Some(first) = candidates.first() else {
         return Vec::new();
     };
     let primary = ModelCandidate {
-        sdk: primary.sdk,
-        model: primary.model.clone().filter(|model| !model.is_empty()),
+        backend: first.backend.clone(),
+        model: first.model.clone().filter(|model| !model.is_empty()),
     };
-    let mut result = vec![primary.clone()];
     if config.is_some_and(|config| !config.model_fallback) {
+        return vec![primary];
+    }
+    let format = ModelReferenceFormat::for_backend(&primary.backend);
+    if let Some(config) = config.filter(|config| {
+        !candidates
+            .iter()
+            .any(|candidate| candidate.backend.is_command())
+            && explicit_chain(format, config, primary.model.as_deref()).is_some()
+    }) {
+        let base = base.into();
+        let backend = if base.is_command() {
+            primary.backend.clone()
+        } else {
+            base
+        };
+        let chain = chain_for_formats(
+            format,
+            ModelReferenceFormat::for_backend(&backend),
+            config,
+            primary.model.as_deref(),
+            primary.backend == backend,
+        );
+        let mut result = vec![primary];
+        result.extend(chain.into_iter().map(|model| ModelCandidate {
+            backend: backend.clone(),
+            model: Some(model),
+        }));
         return result;
     }
-    let format = ModelReferenceFormat::for_sdk(primary.sdk);
-    if let Some(config) =
-        config.filter(|config| explicit_chain(format, config, primary.model.as_deref()).is_some())
-    {
-        result.extend(
-            chain_for_formats(
-                format,
-                ModelReferenceFormat::for_sdk(base_sdk),
-                config,
-                primary.model.as_deref(),
-                primary.sdk == base_sdk,
-            )
-            .into_iter()
-            .map(|model| ModelCandidate {
-                sdk: base_sdk,
-                model: Some(model),
-            }),
-        );
-    } else {
-        let mut seen = std::collections::HashSet::new();
-        if let Some(model) = primary.model.as_deref() {
-            seen.insert((
-                primary.sdk,
-                ModelReferenceFormat::split(format, model).0.to_owned(),
-            ));
-        }
-        result.extend(
-            candidates
-                .iter()
-                .skip(1)
-                .filter(|candidate| {
-                    candidate.model.as_deref().is_some_and(|model| {
-                        seen.insert((
-                            candidate.sdk,
-                            ModelReferenceFormat::split(
-                                ModelReferenceFormat::for_sdk(candidate.sdk),
-                                model,
-                            )
-                            .0
-                            .to_owned(),
-                        ))
-                    })
-                })
-                .cloned(),
-        );
+    let mut seen = std::collections::HashSet::new();
+    if let Some(model) = first.model.as_deref().filter(|m| !m.is_empty()) {
+        seen.insert((&first.backend, first.backend.identity(model)));
     }
-    result
+    let tail = candidates.iter().skip(1).filter(|candidate| {
+        candidate.model.as_deref().is_some_and(|model| {
+            seen.insert((&candidate.backend, candidate.backend.identity(model)))
+        })
+    });
+    std::iter::once(primary).chain(tail.cloned()).collect()
+}
+
+pub(crate) fn validate_candidate_chain(
+    config: Option<&RetryConfig>,
+    candidates: &[ModelCandidate],
+) -> crate::error::Result<()> {
+    if let (Some(config), Some(primary)) = (config, candidates.first())
+        && candidates
+            .iter()
+            .any(|candidate| candidate.backend.is_command())
+        && explicit_chain(
+            ModelReferenceFormat::for_backend(&primary.backend),
+            config,
+            primary.model.as_deref(),
+        )
+        .is_some()
+    {
+        return Err(crate::error::CruiseError::InvalidStepConfig(
+            "`retry.fallback_chains` cannot override a model candidate list containing command backends".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve one chain entry against the failing reference.
@@ -920,12 +941,11 @@ pub(crate) enum Unavailable {
 /// Per-run retry state: which model the next attempt uses, what is left of the
 /// fallback chain, and how much of the retry budget the current model spent.
 pub(crate) struct FallbackEngine {
-    sdk: crate::model_selection::Sdk,
-    format: ModelReferenceFormat,
+    backend: PromptBackend,
     policy: Option<Arc<RetryPolicy>>,
     max_retries: usize,
     model: Option<String>,
-    chain: VecDeque<(crate::model_selection::Sdk, String)>,
+    chain: VecDeque<ModelCandidate>,
     /// Retries spent on the current model.
     attempts: usize,
     /// Retries spent across every model, for notices.
@@ -935,6 +955,7 @@ pub(crate) struct FallbackEngine {
     /// An availability-driven model replacement made before the first attempt,
     /// waiting to be reported.
     startup_switch: Option<(String, String)>,
+    switch_after_failure: bool,
     availability: ModelAvailability,
     /// Why the primary was unavailable before the first attempt.
     startup_reason: Option<Unavailable>,
@@ -969,32 +990,61 @@ impl FallbackEngine {
         )
     }
 
-    pub(crate) fn new_candidates(
+    #[cfg(test)]
+    fn new_candidates(
         availability: ModelAvailability,
         policy: Option<Arc<RetryPolicy>>,
-        sdk: crate::model_selection::Sdk,
-        base_sdk: crate::model_selection::Sdk,
+        sdk: Sdk,
+        base_sdk: Sdk,
         model_ref: Option<&str>,
-        candidates: &[crate::model_selection::ModelCandidate],
+        candidates: &[ModelCandidate],
         max_retries: usize,
     ) -> Self {
-        let format = ModelReferenceFormat::for_sdk(sdk);
-        let model = model_ref.filter(|m| !m.is_empty()).map(str::to_string);
-        let mut all = vec![crate::model_selection::ModelCandidate {
-            sdk,
-            model: model.clone(),
+        let mut all = vec![ModelCandidate {
+            backend: sdk.into(),
+            model: model_ref.map(str::to_owned),
         }];
         all.extend_from_slice(candidates);
-        let chain = policy.as_deref().map_or_else(VecDeque::new, |policy| {
-            effective_candidates(Some(&policy.config), &all, base_sdk)
-                .into_iter()
-                .skip(1)
-                .filter_map(|candidate| candidate.model.map(|model| (candidate.sdk, model)))
-                .collect()
-        });
+        Self::from_candidates(
+            availability,
+            policy,
+            base_sdk.into(),
+            &all,
+            max_retries,
+            false,
+        )
+    }
+
+    pub(crate) fn from_candidates(
+        availability: ModelAvailability,
+        policy: Option<Arc<RetryPolicy>>,
+        base: PromptBackend,
+        candidates: &[ModelCandidate],
+        max_retries: usize,
+        explicit_backends: bool,
+    ) -> Self {
+        let config = policy.as_ref().map(|p| &p.config);
+        let switch_after_failure = config.is_some_and(|config| config.model_fallback);
+        let primary = &candidates[0];
+        let model = primary
+            .model
+            .as_ref()
+            .filter(|model| !model.is_empty())
+            .cloned();
+        let chain = if config.is_some() || explicit_backends {
+            effective_candidates(
+                config.filter(|c| !explicit_backends || c.model_fallback),
+                candidates,
+                base,
+            )
+            .into_iter()
+            .skip(1)
+            .collect()
+        } else {
+            VecDeque::new()
+        };
         let mut engine = Self {
-            sdk,
-            format,
+            backend: primary.backend.clone(),
             policy,
             max_retries,
             model,
@@ -1003,6 +1053,7 @@ impl FallbackEngine {
             total: 0,
             budget: 0,
             startup_switch: None,
+            switch_after_failure,
             availability,
             startup_reason: None,
             startup_blocked: false,
@@ -1010,11 +1061,12 @@ impl FallbackEngine {
         if let Some(current) = engine.model.clone() {
             let reason = engine
                 .availability
-                .disabled_by(sdk, &current, unix_seconds())
+                .disabled_by(&engine.backend, &current, unix_seconds())
                 .map(|window| Unavailable::TimeWindow(window.to_owned()))
                 .or_else(|| {
-                    (engine.policy.is_some() && RetryPolicy::is_sdk_cooling(format, sdk, &current))
-                        .then_some(Unavailable::CoolingDown)
+                    ((engine.policy.is_some() || explicit_backends)
+                        && RetryPolicy::is_backend_cooling(&engine.backend, &current))
+                    .then_some(Unavailable::CoolingDown)
                 });
             if let Some(reason) = reason {
                 engine.startup_reason = Some(reason);
@@ -1040,9 +1092,16 @@ impl FallbackEngine {
     pub(crate) fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
+    pub(crate) fn backend(&self) -> &PromptBackend {
+        &self.backend
+    }
 
-    pub(crate) fn sdk(&self) -> crate::model_selection::Sdk {
-        self.sdk
+    #[cfg(test)]
+    fn sdk(&self) -> Sdk {
+        match self.backend {
+            PromptBackend::Sdk(sdk) => sdk,
+            PromptBackend::Command(_) => panic!("expected SDK"),
+        }
     }
 
     /// The availability-driven `(from, to)` replacement made at construction, if
@@ -1104,6 +1163,7 @@ impl FallbackEngine {
         // instead of making `model_fallback: false` silently disable all
         // retries.
         if self.max_retries > 0
+            && self.switch_after_failure
             && !streamed
             && let Some(action) = self.switch(class, message)
         {
@@ -1114,8 +1174,10 @@ impl FallbackEngine {
         // selected, or when the turn already streamed visible text. A refused
         // request and a missing model never do: the same request to the same
         // model returns the same status.
-        if !matches!(class, RetryClass::ClientError | RetryClass::ModelMissing)
-            && self.attempts < self.max_retries
+        if !matches!(
+            class,
+            RetryClass::ClientError | RetryClass::ModelMissing | RetryClass::LaunchUnavailable
+        ) && self.attempts < self.max_retries
             && let Some(delay) = self.delay_for(message, self.attempts + 1)
         {
             self.attempts += 1;
@@ -1135,7 +1197,7 @@ impl FallbackEngine {
             && class.cools_down()
             && let Some(model) = self.model.as_deref()
         {
-            RetryPolicy::start_sdk_cooldown(self.format, self.sdk, model);
+            RetryPolicy::start_backend_cooldown(&self.backend, model);
         }
         (RetryAction::GiveUp, Some(class))
     }
@@ -1160,6 +1222,10 @@ impl FallbackEngine {
                 .as_deref()
                 .and_then(|_| classify_retryable(message)),
             Failure::Unusable(_) => self.policy.as_deref().map(|_| RetryClass::ModelUnusable),
+            Failure::Unstarted(_) => self
+                .policy
+                .as_deref()
+                .map(|_| RetryClass::LaunchUnavailable),
         }
     }
 
@@ -1180,14 +1246,14 @@ impl FallbackEngine {
     /// — except after a [`RetryClass::ClientError`] (see
     /// [`FallbackEngine::next_with_class`]).
     fn switch(&mut self, class: RetryClass, message: &str) -> Option<RetryAction> {
-        let previous_sdk = self.sdk;
+        let previous = self.backend.clone();
         let to = self.take_candidate()?;
         let from = self.model.replace(to.clone());
         if self.policy.is_some()
             && class.cools_down()
-            && let Some(previous) = from.as_deref()
+            && let Some(previous_model) = from.as_deref()
         {
-            RetryPolicy::start_sdk_cooldown(self.format, previous_sdk, previous);
+            RetryPolicy::start_backend_cooldown(&previous, previous_model);
         }
         self.attempts = 0;
         self.total += 1;
@@ -1202,16 +1268,18 @@ impl FallbackEngine {
 
     /// Next chain entry that is neither disabled nor cooling down.
     fn take_candidate(&mut self) -> Option<String> {
-        self.policy.as_ref()?;
-        while let Some((sdk, candidate)) = self.chain.pop_front() {
-            if !RetryPolicy::is_sdk_cooling(self.format, sdk, &candidate)
+        while let Some(candidate) = self.chain.pop_front() {
+            let Some(model) = candidate.model else {
+                continue;
+            };
+            if !RetryPolicy::is_backend_cooling(&candidate.backend, &model)
                 && self
                     .availability
-                    .disabled_by(sdk, &candidate, unix_seconds())
+                    .disabled_by(&candidate.backend, &model, unix_seconds())
                     .is_none()
             {
-                self.sdk = sdk;
-                return Some(candidate);
+                self.backend = candidate.backend;
+                return Some(model);
             }
         }
         None
@@ -1354,11 +1422,11 @@ mod tests {
     fn implicit_chains_are_call_local_and_explicit_matches_override_every_tail() {
         let primary = "test-model-scopes/primary:high";
         let exec = [ModelCandidate {
-            sdk: Sdk::Jcode,
+            backend: Sdk::Jcode.into(),
             model: Some("exec-tail".to_owned()),
         }];
         let plan = [ModelCandidate {
-            sdk: Sdk::Jcode,
+            backend: Sdk::Jcode.into(),
             model: Some("plan-tail".to_owned()),
         }];
         let default = Some(Arc::new(RetryPolicy::new(policy(&[]))));
@@ -2521,11 +2589,8 @@ mod tests {
         let until = MODEL_COOLDOWNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(
-                ModelReferenceFormat::LegacyEffort,
-                crate::model_selection::Sdk::Jcode,
-                "test-cooldown/model".to_string(),
-            ))
+            .get(&Sdk::Jcode.into())
+            .and_then(|models| models.get("test-cooldown/model"))
             .copied()
             .unwrap_or_else(|| panic!("cooldown entry missing"));
         let remaining = until.saturating_duration_since(Instant::now());
@@ -2638,5 +2703,87 @@ mod tests {
                 .0,
             RetryAction::GiveUp
         );
+    }
+
+    fn sdk_candidate(model: &str) -> ModelCandidate {
+        ModelCandidate {
+            backend: Sdk::Jcode.into(),
+            model: Some(model.to_owned()),
+        }
+    }
+
+    fn command_candidate(model: &str) -> ModelCandidate {
+        ModelCandidate {
+            backend: PromptBackend::Command(Arc::from(vec!["cli".to_owned()])),
+            model: Some(model.to_owned()),
+        }
+    }
+
+    #[test]
+    fn command_launch_unavailable_switches_to_same_named_sdk_only_with_budget() {
+        let model = "test-launch/same-name";
+        let candidates = [command_candidate(model), sdk_candidate(model)];
+        for (max_retries, enabled) in [(0, true), (1, false), (1, true)] {
+            let mut config = policy(&[]);
+            config.model_fallback = enabled;
+            let mut engine = FallbackEngine::from_candidates(
+                ModelAvailability::default(),
+                Some(Arc::new(RetryPolicy::new(config))),
+                candidates[0].backend.clone(),
+                &candidates,
+                max_retries,
+                true,
+            );
+            let (action, _) =
+                engine.next_with_class(Failure::Unstarted("could not create child"), false);
+            if max_retries > 0 && enabled {
+                assert!(matches!(action, RetryAction::Switch { .. }));
+                assert_eq!(engine.backend(), &candidates[1].backend);
+                assert_eq!(engine.model(), Some(model));
+            } else {
+                assert_eq!(action, RetryAction::GiveUp);
+                assert_eq!(engine.backend(), &candidates[0].backend);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_candidate_chain_rejects_explicit_chain_over_command_candidates() {
+        let config = policy(&[("default", &["test-chain/spare"])]);
+        let candidates = [
+            sdk_candidate("test-chain/main"),
+            command_candidate("test-chain/cli"),
+        ];
+        let Err(error) = validate_candidate_chain(Some(&config), &candidates) else {
+            panic!("explicit chain must not override a command candidate");
+        };
+        assert!(
+            matches!(error, crate::error::CruiseError::InvalidStepConfig(_)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("retry.fallback_chains"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_candidate_chain_allows_explicit_chain_for_sdk_only_candidates() {
+        let config = policy(&[("default", &["test-chain/spare"])]);
+        validate_candidate_chain(
+            Some(&config),
+            &[
+                sdk_candidate("test-chain/main"),
+                sdk_candidate("test-chain/spare"),
+            ],
+        )
+        .unwrap_or_else(|error| panic!("SDK-only chain must be accepted: {error}"));
+    }
+
+    #[test]
+    fn validate_candidate_chain_allows_command_candidates_without_an_applicable_chain() {
+        let config = policy(&[("test-chain-other/main", &["test-chain-other/spare"])]);
+        validate_candidate_chain(Some(&config), &[command_candidate("test-chain/cli")])
+            .unwrap_or_else(|error| panic!("command chain without explicit entry: {error}"));
     }
 }

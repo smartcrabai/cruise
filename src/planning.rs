@@ -104,7 +104,80 @@ pub fn setup_plan_vars(
 /// file-writing (`command`-style) templates and registers no custom tools.
 #[must_use]
 pub fn sdk_plan_tools_enabled(config: &WorkflowConfig) -> bool {
-    Executor::new(config.sdk.as_deref(), &config.command).is_sdk() && config.interactive_planning()
+    planning_chain_is_sdk_only(config) && config.interactive_planning()
+}
+fn selected_plan_candidates(config: &WorkflowConfig) -> crate::model_selection::ModelCandidates {
+    let executor = Executor::new(config.sdk.as_deref(), &config.command);
+    let model = Executor::plan_model(config.plan_model.as_ref(), config.model.as_ref());
+    let base: crate::model_selection::PromptBackend = if executor.is_sdk() {
+        crate::model_selection::Sdk::Jcode.into()
+    } else {
+        crate::model_selection::PromptBackend::from_config(&config.command)
+    };
+    crate::model_selection::resolve_candidates(model.as_ref(), base)
+}
+
+/// Whether the planning chain mixes a command-capable candidate into per-candidate backends.
+///
+/// Legacy top-level `command` configurations (without candidate-level backends)
+/// are not included here and keep their existing behavior.
+pub(crate) fn planning_has_command_candidates(config: &WorkflowConfig) -> bool {
+    let executor = Executor::new(config.sdk.as_deref(), &config.command);
+    let model = Executor::plan_model(config.plan_model.as_ref(), config.model.as_ref());
+    executor.uses_candidate_backends(model.as_ref()) && executor.includes_command(model.as_ref())
+}
+
+pub(crate) fn planning_has_sdk_candidate(config: &WorkflowConfig) -> bool {
+    selected_plan_candidates(config).iter().any(|candidate| {
+        matches!(
+            candidate.backend,
+            crate::model_selection::PromptBackend::Sdk(_)
+        )
+    })
+}
+
+/// Whether every planning candidate runs on the jcode SDK, so SDK-only planning
+/// features (tools, conversation retention, resume) may be used.
+pub(crate) fn planning_chain_is_sdk_only(config: &WorkflowConfig) -> bool {
+    let executor = Executor::new(config.sdk.as_deref(), &config.command);
+    let model = Executor::plan_model(config.plan_model.as_ref(), config.model.as_ref());
+    !executor.includes_command(model.as_ref())
+        && (executor.is_sdk() || executor.uses_candidate_backends(model.as_ref()))
+        && planning_has_sdk_candidate(config)
+}
+
+/// Reject a planning chain that includes `command` when the request needs SDK-only
+/// planning. Must run before any planning request effect.
+///
+/// # Errors
+///
+/// Returns an error when a command-capable chain is combined with interactive
+/// planning, a retained SDK conversation (Ask/Verify), or an SDK conversation that
+/// is saved for resume or awaiting an answer.
+pub(crate) fn ensure_planning_chain_supported(
+    config: &WorkflowConfig,
+    retains_conversation: bool,
+    has_saved_conversation: bool,
+) -> Result<()> {
+    if !planning_has_command_candidates(config) {
+        return Ok(());
+    }
+    if config.interactive_planning() {
+        return Err(crate::error::CruiseError::InvalidStepConfig(
+            "planning candidates that include `command` require `interactive_planning: false` or `--no-interactive-planning`".to_owned(),
+        ));
+    }
+    if has_saved_conversation {
+        return Err(crate::error::CruiseError::InvalidStepConfig(
+            "an SDK planning conversation that is saved or awaiting an answer cannot be continued by a planning chain that includes `command`".to_owned(),
+        ));
+    }
+    if retains_conversation && planning_has_sdk_candidate(config) {
+        return Err(crate::error::CruiseError::InvalidStepConfig(
+            "Ask and Verify with an SDK candidate require an SDK-only planning chain; remove `command` candidates from `plan_model`/`model`".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Select the plan-generation template for the configured backend.
@@ -311,17 +384,18 @@ async fn run_plan_prompt_template_with_conversation(
         ctx.interactive,
     )?;
     let executor = ctx.executor();
-    ensure_agents_authenticated(ctx.config, AuthScope::Planning, ctx.working_dir)?;
     let model = crate::model_selection::planning_spec(
         ctx.config.plan_model.as_ref(),
         ctx.config.model.as_ref(),
     );
+    ensure_planning_chain_supported(ctx.config, retain_turn_conversation, resume.is_some())?;
+    ensure_agents_authenticated(ctx.config, AuthScope::Planning, ctx.working_dir)?;
     // Tool-based planning is gated on `interactive_planning`; when it is off the
     // plan is written to `{plan}` directly via the file-writing templates and no
     // custom tools are registered.
     let plan_tools_enabled = sdk_plan_tools_enabled(ctx.config);
     let conversation_enabled =
-        plan_tools_enabled || (retain_turn_conversation && executor.is_sdk());
+        planning_chain_is_sdk_only(ctx.config) && (plan_tools_enabled || retain_turn_conversation);
     let env = crate::engine::resolve_env(&ctx.config.env, &HashMap::new(), vars)?;
     crate::status_eprintln!("\n{} {}", style("▶").cyan().bold(), style(label).bold());
     let spinner = if ctx.progress == PlanProgress::Console
@@ -433,7 +507,7 @@ async fn run_plan_prompt_template_with_conversation(
     // Assigning `None` also clears any stale session id from a prior backend.
     if conversation_enabled {
         *resume = outcome.session_id;
-    } else if executor.is_sdk() {
+    } else {
         *resume = None;
     }
     Ok(outcome.result)
@@ -874,6 +948,53 @@ mod tests {
     #[test]
     fn grill_template_differs_from_standard_sdk_plan() {
         assert_ne!(PLAN_GRILL_PROMPT_TEMPLATE_SDK, PLAN_PROMPT_TEMPLATE_SDK);
+    }
+
+    /// Given: a legacy top-level `command` with a string model list and default interactive planning
+    /// When: the planning chain is checked for SDK-only retention and resume
+    /// Then: it is not gated, keeping the existing command planning behavior
+    #[test]
+    fn legacy_command_planning_chain_is_not_gated() {
+        let config = WorkflowConfig::from_yaml(
+            "command: [echo]\nmodel: [a, b]\nsteps:\n  s1:\n    prompt: hi\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!planning_has_command_candidates(&config));
+        assert!(!planning_chain_is_sdk_only(&config));
+        assert!(ensure_planning_chain_supported(&config, true, true).is_ok());
+    }
+
+    #[test]
+    fn mixed_planning_requires_noninteractive_mode_and_no_sdk_conversation_retention() {
+        let all_command = WorkflowConfig::from_yaml(
+            "sdk: jcode\ninteractive_planning: false\nplan_model: [{model: external, command: [runner]}]\nsteps:\n  s1:\n    prompt: hi\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(planning_has_command_candidates(&all_command));
+        assert!(!planning_chain_is_sdk_only(&all_command));
+        assert!(ensure_planning_chain_supported(&all_command, true, false).is_ok());
+
+        let interactive = WorkflowConfig::from_yaml(
+            "sdk: jcode\ninteractive_planning: true\nplan_model: [{model: external, command: [runner]}]\nsteps:\n  s1:\n    prompt: hi\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let Err(error) = ensure_planning_chain_supported(&interactive, false, false) else {
+            panic!("interactive mixed planning must be rejected");
+        };
+        assert!(
+            error.to_string().contains("interactive_planning: false"),
+            "{error}"
+        );
+
+        let mixed = WorkflowConfig::from_yaml(
+            "sdk: jcode\ninteractive_planning: false\nplan_model: [{model: external, command: [runner]}, {model: planner, sdk: jcode}]\nsteps:\n  s1:\n    prompt: hi\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let Err(error) = ensure_planning_chain_supported(&mixed, true, false) else {
+            panic!("retained SDK planning must reject a command candidate");
+        };
+        assert!(error.to_string().contains("Ask and Verify"), "{error}");
+        assert!(ensure_planning_chain_supported(&mixed, false, true).is_err());
     }
 
     // -- cancel_token field in PlanPromptCtx -----------------------------------

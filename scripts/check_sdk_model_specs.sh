@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Jcode-only ordered model fallback contracts using the shared pinned toolchain.
+# Ordered Jcode and mixed-backend model contracts use the shared pinned toolchain.
 # No credentials, external model calls, or locally installed agent CLIs required.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -33,6 +33,7 @@ fi
 source target/formal-tools/env.sh
 Q="$ROOT/tests/formal/node_modules/.bin/quint"
 MODEL=tests/formal/sdk_models.qnt
+MIXED_MODEL=tests/formal/mixed_model_backends.qnt
 # shellcheck disable=SC2016
 run_check versions bash -c '[[ $(node --version) == v26.13.1 ]] && node --version && java -version && java -XshowSettings:properties -version 2>&1 | grep -E "java.runtime.version = 25\\.0\\.5\\+8-LTS"'
 # Keep precise tool versions separate so each failure is visible in the receipt.
@@ -48,6 +49,9 @@ run_check quint-typecheck "$Q" typecheck "$MODEL"
 run_check quint-test "$Q" test "$MODEL" --backend typescript --seed 20261023 --out-itf "$RUN/test_{test}_{seq}.itf.json"
 run_check quint-simulation "$Q" run --seed 20261023 --max-samples 1000 --max-steps 12 --invariant safety --backend typescript --out-itf "$RUN/simulation_{seq}.itf.json" "$MODEL"
 run_check quint-verify node scripts/formal/verify_quint.cjs "$Q" "$MODEL" sdk_models 12 "$RUN/counterexample.itf.json"
+run_check mixed-quint-typecheck "$Q" typecheck "$MIXED_MODEL"
+run_check mixed-quint-test "$Q" test "$MIXED_MODEL" --backend typescript --seed 107 --out-itf "$RUN/mixed_test_{test}_{seq}.itf.json"
+run_check mixed-quint-simulation "$Q" run --seed 107 --max-samples 300 --max-steps 18 --invariant safety --backend typescript --out-itf "$RUN/mixed_simulation_{seq}.itf.json" "$MIXED_MODEL"
 # Alloy 6.2.0 has NO --expect option. Its documented equivalent is expect 0/1
 # on each model command. Validate every selected result, never trust exit 0 alone.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/sdk_models.als
@@ -55,7 +59,7 @@ run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal
 run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
 run_check sdk-model-bdd cargo +1.99.1 test --locked --all-features --test sdk_model_bdd
 run_check bdd-negative-controls node scripts/formal/check_sdk_model_bdd_failures.cjs "$RUN"
-run_check sdk-model-contracts cargo +1.99.1 test --locked --all-features --test model_fallback --test sdk_model_config_contract --test sdk_model_execution_cli --test app_config_cli --test workflow_defaults_cli --test model_logging_cli --test session_config_contract
+run_check sdk-model-contracts cargo +1.99.1 test --locked --all-features --test model_fallback --test sdk_model_config_contract --test sdk_model_execution_cli --test app_config_cli --test workflow_defaults_cli --test model_logging_cli --test session_config_contract --test model_schedule_schema
 run_check sdk-model-unit-contracts cargo +1.99.1 test --locked --all-features --lib
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 echo "SDK model reports: $RUN"

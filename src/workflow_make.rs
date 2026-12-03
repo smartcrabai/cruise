@@ -778,6 +778,36 @@ mod tests {
         assert!(!f.conversation.dest.exists());
     }
 
+    #[tokio::test]
+    async fn command_candidate_preserves_make_protocol_and_workspace_check() {
+        for (script_body, changes_workspace) in [
+            ("cat >/dev/null\nprintf 'Which tool?\\n'", false),
+            (
+                "cat >/dev/null\ntouch forbidden.txt\nprintf 'Which tool?\\n'",
+                true,
+            ),
+        ] {
+            let mut f = Fixture::new(script_body);
+            let argv = std::mem::take(&mut f.conversation.config.command);
+            f.conversation.config.plan_model = Some(
+                serde_json::from_value(serde_json::json!([
+                    {"model": "sdk", "disabled_during": ["00:00-24:00"]},
+                    {"model": "external", "command": argv},
+                ]))
+                .unwrap(),
+            );
+            let result = f.conversation.submit("change workflow").await;
+            if changes_workspace {
+                assert!(matches!(result, Err(CruiseError::ReadOnlyWorkspaceChanged)));
+                assert!(f.conversation.turns.is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(f.conversation.turns[1].text, "Which tool?");
+            }
+            assert_eq!(f.count(), 1);
+        }
+    }
+
     #[test]
     fn reply_protocol_handles_messages_blocks_and_invalid_tags() {
         assert_eq!(parse_reply("Which tool?").unwrap().workflow, None);

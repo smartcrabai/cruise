@@ -28,7 +28,39 @@ sdk: jcode        # Explicitly select jcode. If omitted, it is the fallback only
 
 `model`、`plan_model`、step-level `model` は jcode の **model reference** です。優先順位は command mode と同じです（step `model` > top-level `model` / `plan_model`）。`provider/model[:effort]`（例: `claude/claude-opus-4-6`）または bare model を指定します。省略可能な `:effort` suffix は推論 effort tier を選択します。`low` / `medium` / `high` / `xhigh` / `max`、alias の `minimal` / `min` / `med`、数値表記 `1`..`4` が使えます。`off` / `none` / `0` / `5` は effort 未設定として扱われ、それ以外の suffix（例: OpenRouter の `:free`）は model ID の一部として残ります。provider または model が未対応の effort は無視されます。
 
-workflow-level `model` と `plan_model` は文字列、または文字列と `{model, disabled_during}` object を含む array にできます。先頭が primary model で、後続 entry は fallback chain です。fallback entry を持つ array は自動的に model fallback を有効にします。明示的な文字列のみの `retry.fallback_chains` entry は fallback の順序で優先されます。`sdk` を含む object は使用できず、`SDK-qualified model objects are unsupported; use a plain model string` という validation error になります。
+workflow-level `model` と `plan_model` は文字列、または文字列と candidate object を混在させた順序付き array にできます。jcode 配列の fallback と明示的な文字列 `retry.fallback_chains` の優先順位は維持されます。object による backend 選択と安全条件は次の[混在 backend 候補](#mixed-backend-candidates)を参照してください。
+
+<a id="mixed-backend-candidates"></a>
+### 混在 backend 候補
+
+`model` / `plan_model` の配列では各候補に jcode または外部 command を選択できます。object は配列内のみ指定でき、空白でない `model` が必須です。任意の `sdk: jcode`、`command`、`disabled_during` を指定でき、`sdk` と `command` は相互排他です。未知 key、`null`、無効な値は拒否されます。`command` は空でない argv が必要で、実行ファイル名は空白のみではなく NUL を含められません（引数の空文字列は可）。`disabled_during` を指定する場合は既存の有効な非空 window list が必要です。backend field のない object と文字列は実効 top-level backend を継承します。直前の候補から backend を継承しません。
+
+```yaml
+sdk: jcode
+model:
+  - provider-a/main
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
+    disabled_during: ['mon-fri 01:00-04:00 UTC']
+  - {model: provider-b/spare, sdk: jcode}
+```
+
+command 候補は既存の argv resolver を使います。`{model}` の置換または `--model` の自動追加、prompt を stdin に渡す動作は変わりません。shell command として実行せず、通常の workflow `steps.*.command` の動作にも変更はありません。
+
+従来互換性を維持します。scalar、単一文字列、top-level `command` 配下の文字列のみの model 配列は以前の動作を保ちます。文字列の配列は先頭 entry のみを使用し、従来の同一 model rate-limit retry を行います。candidate object を含む array は順序付き候補選択になります。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は field 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend のみ選択します。workflow > project `default.yaml` > user `default.yaml` > app config の優先順位は field 全体に適用されます。File-backed session は設定を再読込し、snapshot は解決済み設定を保持します。許可された request 環境 override のみ、snapshot を書き換えずメモリ上で適用されます。
+
+未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
+
+起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、必須 Bubblewrap、command 候補と必須 SDK tools の併用、SDK `skip_step` action が必要な `if.no-file-changes` flow を拒否します。利用可能な候補がなければ backend を起動せず停止します。
+
+起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
+
+混在 mode での切替には retry 予算と、prompt の送信や副作用なしに先行試行が終了した証拠が必要です。jcode では SDK worker 起動前の `WouldBlock`、または新規 session 作成時の timeout・切断で cleanup が成功した場合が該当します。prompt 送信後のエラー（`429` を含む）は再送の根拠になりません。command では子 process が未起動と確定する spawn エラー（Unix の `WouldBlock`）だけが該当します。非ゼロ exit 後の空 stdout や stderr の `429` は証拠になりません。認証・権限エラー、cancel、出力、観測済み効果、送信や cleanup が不明な場合は次の試行を起動せず、元のエラーで停止します。
+SDK-only および pure command の従来経路は既存の retry 動作を維持します。ただし、resume 中の SDK attempt は再送も切替もしません。
+
+resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ対応し、resume 中の attempt は切り替えません。Ask、planning tools、SDK ID は command に渡しません。新しい通常の混在 `plan` / fix planning は `interactive_planning: false` の場合のみ対応します。interactive planning、Ask、`--grill`、resume、SDK conversation を保持する Verify、Manager conversation は SDK 専用です。既存 command 専用 planning は維持します。`advisor_model` と `subagent_model` に object 構文は追加しません。`retry.fallback_chains` は文字列 DSL のままで、command 候補に適用される明示 chain がある場合は暗黙に破棄せずエラーにします。
+
+非対話 planning では plan 由来の approval title に追加の model 送信は不要です。PR metadata と `workflow generate` / `workflow make` は候補ごとの backend と対応する出力 parser を選び、既存の出力形式と workspace 境界を維持します。
 
 対応する model reference:
 
@@ -141,7 +173,7 @@ SDK mode の planning は既定で session tool を使い、質問、plan の提
 interactive_planning: false   # tool-less, file-based planning
 ```
 
-`--grill` には interactive planning flow が必要であり、`interactive_planning` が無効なら拒否されます。常に file-based の `command` mode ではこの field の効果はありません。
+`--grill` には interactive planning flow が必要であり、`interactive_planning` が無効なら拒否されます。常に file-based の `command` mode ではこの field の効果はありません。candidate-level `command` を含む planning chain では `interactive_planning: false` が必要です。
 
 
 <a id="mcp-servers-mcp_servers"></a>

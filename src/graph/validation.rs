@@ -297,15 +297,22 @@ pub(crate) fn validate_advisor_backend(
     compiled: &CompiledWorkflow,
     skipped: &[String],
 ) -> Result<()> {
-    if !compiled.command.is_empty()
-        && let Some((name, _)) = compiled
-            .steps
-            .iter()
-            .find(|(name, step)| step.advisor && !skipped.contains(name))
-    {
-        return Err(CruiseError::InvalidStepConfig(format!(
-            "step '{name}' uses advisor, which requires the jcode backend"
-        )));
+    let executor = crate::executor::Executor::new(compiled.sdk.as_deref(), &compiled.command);
+    for (name, step) in &compiled.steps {
+        if !step.advisor || skipped.contains(name) {
+            continue;
+        }
+        let spec = crate::model_selection::advisor_spec(
+            compiled.advisor_model.as_ref(),
+            compiled.plan_model.as_ref(),
+            compiled.model.as_ref(),
+        );
+        let model = executor.step_model(step.model.as_deref(), spec);
+        if executor.includes_command(model.as_ref()) {
+            return Err(CruiseError::InvalidStepConfig(format!(
+                "step '{name}' uses advisor, which requires the jcode backend"
+            )));
+        }
     }
     Ok(())
 }

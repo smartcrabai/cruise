@@ -470,7 +470,7 @@ Cruise のプロセス環境に Slack Incoming Webhook URL を `CRUISE_NOTIFY_WE
 
 ワークフローイベント（**Action required**、**Plan ready**、**Completed**、**Failed**）の通知は、CLI と WebUI のどちらが作業を開始しても daemon が送信します。サウンドと webhook は常に daemon から配信されます。WebUI browser tab が接続されている場合、デスクトップ通知は browser notification として表示されます。接続された WebUI browser がない場合、daemon がネイティブのデスクトップ通知を表示します（macOS/Linux のデスクトップセッション）。`desktop` master と event switch は daemon の通知とブラウザー通知の両方を制御しますが、ページ内 toast は制御しません。daemon の環境に `CRUISE_DISABLE_NOTIFICATIONS=1` を設定し、`cruise daemon restart` で再起動すると、daemon のデスクトップ通知、サウンド、webhook 配信が無効になります。WebUI のブラウザー通知は無効になりません。これ以外の値ではこの全体無効化 switch は有効になりません。
 
-両形式の `model` と `plan_model` では、任意のグローバル model 既定値を設定できます。それぞれ文字列または順序付き配列を受け付け、先頭項目が primary、残りは SDK fallback です。2 形式で同じ field 名と alias を使います。`config.yaml` の例:
+両形式の `model` と `plan_model` では、任意のグローバル model 既定値を設定できます。文字列または順序付き candidate 配列を指定します。jcode 専用配列は primary と fallback として動作し、candidate object では項目ごとに backend を選べます。2 形式で同じ field 名と alias を使います。`config.yaml` の例:
 
 ```yaml
 runAllParallelism: 3
@@ -482,7 +482,7 @@ plan_model:
   - openai/gpt-6-luna:max
 ```
 
-workflow と `default.yaml` の model 設定はこれらの既定値より優先され、環境 override はさらに優先されます。どの層にも `plan_model` がない場合、計画では実効 `model` を使います。SDK 配列は既存の[フォールバック動作](sdk.md#sdk-mode)を使い、command mode では primary だけを使います。`planModel` は `plan_model` の alias として受け付けます。parallelism が未設定なら `1` が既定となるため、model のみの設定も有効です。CLI と WebUI で parallelism を更新しても両 model 設定は保持されます。
+workflow と `default.yaml` の model 設定はこれらの既定値より優先され、環境 override はさらに優先されます。どの層にも `plan_model` がない場合、計画では実効 `model` 候補を使います。jcode 配列は既存の fallback 動作を維持します。従来の文字列のみの command array は先頭だけを使い、同一 model の rate-limit retry を維持します。candidate object を含む配列は backend ごとの順序付き選択を行います。`planModel` は `plan_model` の alias として受け付けます。parallelism が未設定なら `1` が既定となるため、model のみの設定も有効です。CLI と WebUI で parallelism を更新しても両 model 設定は保持されます。
 
 同じアプリケーション設定ファイルで、対話型 workflow selector のカテゴリを構成できます。
 
@@ -500,17 +500,21 @@ others_category_name: Others
 
 `workflow_categories` は順序を持つ category map の tree です。各 category は `workflows` list と入れ子の category を含められます。項目には名前、または selector の説明を上書きする値を持つ単一 key map を指定します。`show_others_category` の既定値は `true`、`others_category_name` は `Others` です。これらは application `config.yaml` または `config.json` に置き、workflow file や `default.yaml` には置かないでください。照合と fallback の動作は[設定ファイルの解決](configuration.md#config-file-resolution)を参照してください。
 
-workflow と application settings は `model` / `plan_model` に文字列と `{model, disabled_during?}` object を含む配列を指定できます。
+workflow と application settings は `model` / `plan_model` に文字列と candidate object を混在させた配列を指定できます。
 
 ```yaml
 model:
   - openai/gpt-6.1-sol:medium
   - model: claude/claude-opus-4-6:high
+    sdk: jcode
     disabled_during: ["mon-fri 01:00-04:00"]
-  - openrouter/z-ai/glm-5.3-flash:high
+  - model: external-model
+    command: [llm-cli, --model, '{model}']
 ```
 
-JSON でも同じ文字列配列と `{"model":"...","disabled_during":[...]}` object を使います。文字列は workflow の SDK を継承し、省略時は `jcode` です。`openai/` や `openrouter/` は SDK 名ではなく model provider です。object の `sdk` field は使用できず、`SDK-qualified model objects are unsupported; use a plain model string` という validation error になります。object は空でない `model` を必要とし、未知の key を拒否します。object と `command` は併用できません。文字列だけの command array は先頭 model のみ使います。環境 model override は配列全体を置き換えます。computer use には jcode が必要です。`mcp_servers` は stdio のみ対応し、HTTP/SSE entry は validation error です。
+JSON も同じ list shape を使います。object は配列内のみで、空でない `model` が必須です。任意 field は `sdk: jcode`、`command`、`disabled_during` で、`sdk` と `command` は相互排他です。`null` と未知の key は拒否されます。backend を指定しない object は実効 top-level backend を継承し、直前の candidate の backend は継承しません。文字列も top-level backend を継承し、top-level `sdk` / `command` がない場合は jcode です。`openai/` や `openrouter/` は SDK 名ではなく model provider です。
+
+従来の scalar model と文字列のみの command array は既存動作を維持します。後者は先頭 entry のみを使い、従来の同一 model rate-limit retry を使います。candidate object を含む配列は command 候補を含め順序付き選択を行います。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は list 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend だけを変更します。該当する `retry.fallback_chains` は引き続き文字列 DSL であり、command 候補を含む list に適用される場合はエラーになります。厳格な capability 検証、安全な切替、identity、resume の規則は [SDK mode](sdk.md#sdk-mode) を参照してください。computer use には jcode が必要です。`mcp_servers` は stdio のみ対応し、HTTP/SSE entry は validation error です。
 
 <a id="candidate-unavailable-windows-disabled_during"></a>
 ## 候補を利用できない時間帯（`disabled_during`）
@@ -539,7 +543,7 @@ offset の既定値は UTC です。`UTC`、`Z`、最大絶対値 `14:00` の固
 
 Cruise は各 prompt の開始時と retry 中の候補切り替え時に時間帯を確認します。streaming 中の turn を途中で中断することはありません。一致する時間帯があれば、retry policy／retry 予算とは独立して候補を除外します。全候補が無効時間帯または cooldown 中なら backend を起動せず prompt は失敗します。
 
-無効な候補も capability 検証の対象です。override は base model が primary 候補と一致する場合に限り、workflow の配列と時間帯を継承します。それ以外の override は workflow list を継承しません。環境 model override は時間帯も含め、配列全体を置き換えます。
+無効な候補も capability 検証の対象です。step override は model/backend identity が primary 候補と一致する場合に限り、workflow の配列と時間帯を継承します。それ以外の override は workflow list を継承しません。環境 model override は時間帯も含め、配列全体を置き換えます。
 
 <a id="cruise-clean"></a>
 ## `cruise clean`

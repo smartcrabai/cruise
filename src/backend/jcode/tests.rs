@@ -173,6 +173,25 @@ fn spawn_turn(
     (rx, worker)
 }
 
+#[test]
+fn disconnected_create_session_is_a_pre_send_failure() {
+    let client = fake_harness(|frame, socket| {
+        assert!(matches!(&frame.request, ApiRequest::CreateSession { .. }));
+        socket
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap_or_else(|error| panic!("{error}"));
+    });
+    let (_chunks, worker) = spawn_turn(client, JcodeRunnerConfig::default());
+    let (result, session, _home) = worker
+        .join()
+        .unwrap_or_else(|_| panic!("turn worker panicked"));
+    assert!(
+        matches!(result, Ok(StreamChunk::Unstarted(_))),
+        "{result:?}"
+    );
+    assert!(session.is_none());
+}
+
 fn send_text_after_accept<W: Write>(writer: &mut W, session_id: &str) {
     send_event(
         jcode_sdk::ApiEvent::TextDelta {

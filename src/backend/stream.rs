@@ -51,6 +51,8 @@ pub enum StreamChunk {
     },
     /// This attempt must not be replayed, even without visible output.
     RetryBarrier,
+    /// A transient failure before sending a prompt, with cleanup confirmed.
+    Unstarted(String),
     /// The provider reported a rate/usage limit.
     Limit(LimitError),
     /// Any other error (provider error, transport error, ...) -- stringified.
@@ -108,6 +110,8 @@ pub(crate) enum ChunkOutcome {
         message: String,
         session: Option<String>,
     },
+    /// No prompt was sent and cleanup completed.
+    Unstarted(String),
     /// The run failed with a non-limit error.
     Failed {
         message: String,
@@ -193,6 +197,7 @@ impl ChunkReducer {
                     session: self.session.take(),
                 })
             }
+            StreamChunk::Unstarted(message) => Some(ChunkOutcome::Unstarted(message)),
             StreamChunk::Limit(e) => Some(ChunkOutcome::Limited {
                 message: e.to_string(),
                 session: self.session.take(),
