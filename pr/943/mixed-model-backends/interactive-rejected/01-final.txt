@@ -1,0 +1,3 @@
+config: /private/var/folders/yt/jkgjjlb55fvbjsx8t5xw72280000gn/T/verify-cruise.ffCULi/repo/../mixed-plan.yaml
+Plan generation failed: invalid step config: planning candidates that include `command` require `interactive_planning: false` or `--no-interactive-planning`
+Error: invalid step config: planning candidates that include `command` require `interactive_planning: false` or `--no-interactive-planning`

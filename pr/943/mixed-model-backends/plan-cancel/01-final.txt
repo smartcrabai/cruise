@@ -1,0 +1,8 @@
+config: /private/var/folders/yt/jkgjjlb55fvbjsx8t5xw72280000gn/T/verify-cruise.ffCULi/repo/../choose.yaml
+
++- plan.md ----------------------------------------------------------------------------------------+
+| discard me                                                                                       |
++--------------------------------------------------------------------------------------------------+
+? Action: <canceled>
+
+Cancelled. Session 20261203085357566_8820069db75445e5b0b283160a7149cf discarded.

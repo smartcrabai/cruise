@@ -1,0 +1,4 @@
+node v26.13.1
+Quint 0.33.0
+  18 passing (106ms)
+[ok] No violation found (2123ms at 141 traces/second).

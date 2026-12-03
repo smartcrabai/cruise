@@ -1,0 +1,9 @@
+-> current branch: /private/var/folders/yt/jkgjjlb55fvbjsx8t5xw72280000gn/T/verify-cruise.ffCULi/repo
+
+> run
+  Warning: Fallback: jcode:shared -> command:shared (disabled during `00:00-24:00`)
+  Model: shared
+  mixed-cli-ok
+  v 0.0s
+
+v workflow complete (1 run, 0 skipped, 0 failed) [0.1s]

@@ -1,0 +1,19 @@
+config: /private/var/folders/yt/jkgjjlb55fvbjsx8t5xw72280000gn/T/verify-cruise.ffCULi/repo/../mixed-plan.yaml
+Warning: Fallback: jcode:shared -> command:shared (disabled during `00:00-24:00`)
+Model: shared
+  # Mixed fixture
+  Build the approved change.
+
++- plan.md ----------------------------------------------------------------------------------------+
+| # Mixed fixture                                                                                  |
+|                                                                                                  |
+| Build the approved change.                                                                       |
++--------------------------------------------------------------------------------------------------+
+? Action:  
+> Approve
+  Fix
+  Ask
+  Verify
+  Execute now
+  Publish as Issue
+[↑↓ to move, enter to select, type to filter]

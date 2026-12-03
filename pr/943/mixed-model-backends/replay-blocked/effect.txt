@@ -1,0 +1,2 @@
+started process count: 1
+fallback marker: absent
