@@ -19,10 +19,7 @@ pub struct PromptResult {
 enum PromptExecutionError {
     Cruise(CruiseError),
     CommandExit(CruiseError),
-    Spawn {
-        error: CruiseError,
-        kind: std::io::ErrorKind,
-    },
+    Spawn(std::io::Error),
 }
 impl From<CruiseError> for PromptExecutionError {
     fn from(error: CruiseError) -> Self {
@@ -78,8 +75,14 @@ pub(crate) async fn run_prompt_with_attempt_model<S: std::hash::BuildHasher, F: 
             }
             Err(error) => {
                 let (error, command_exit) = match error {
-                    PromptExecutionError::Cruise(error)
-                    | PromptExecutionError::Spawn { error, .. } => (error, false),
+                    PromptExecutionError::Cruise(error) => (error, false),
+                    PromptExecutionError::Spawn(error) => (
+                        CruiseError::ProcessSpawnError(format!(
+                            "failed to spawn '{}': {error}",
+                            command[0]
+                        )),
+                        false,
+                    ),
                     PromptExecutionError::CommandExit(error) => (error, true),
                 };
                 let err_msg = error.to_string();
@@ -156,15 +159,19 @@ pub(crate) async fn run_prompt_once(
     .await
     {
         Ok((output, stderr)) => Ok(PromptResult { output, stderr }),
-        Err(PromptExecutionError::Spawn {
-            error,
-            kind: std::io::ErrorKind::WouldBlock,
-        }) => Err(crate::executor::PromptAttemptError::Safe(error)),
-        Err(
-            PromptExecutionError::Cruise(error)
-            | PromptExecutionError::Spawn { error, .. }
-            | PromptExecutionError::CommandExit(error),
-        ) => Err(crate::executor::PromptAttemptError::Stop(error)),
+        Err(PromptExecutionError::Spawn(error)) => {
+            // On Windows, assigning/resuming the job can fail after spawn.
+            let unstarted = cfg!(unix) && error.kind() == std::io::ErrorKind::WouldBlock;
+            let error = CruiseError::ProcessSpawnError(format!("failed to spawn command: {error}"));
+            if unstarted {
+                Err(crate::executor::PromptAttemptError::Safe(error))
+            } else {
+                Err(crate::executor::PromptAttemptError::Stop(error))
+            }
+        }
+        Err(PromptExecutionError::Cruise(error) | PromptExecutionError::CommandExit(error)) => {
+            Err(crate::executor::PromptAttemptError::Stop(error))
+        }
     }
 }
 
@@ -233,16 +240,7 @@ fn spawn_prompt_command<S: std::hash::BuildHasher>(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.group_spawn().map_err(|error| {
-        let kind = error.kind();
-        PromptExecutionError::Spawn {
-            error: CruiseError::ProcessSpawnError(format!(
-                "failed to spawn '{}': {error}",
-                command[0]
-            )),
-            kind,
-        }
-    })
+    cmd.group_spawn().map_err(PromptExecutionError::Spawn)
 }
 
 async fn write_prompt(

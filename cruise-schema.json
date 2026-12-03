@@ -84,7 +84,7 @@
     },
     "interactive_planning": {
       "type": "boolean",
-      "description": "Whether jcode planning uses session tools to ask questions and submit or revise the plan instead of writing `plan.md` directly. Default: true. Has no effect with a `command` backend, which always uses file-based planning."
+      "description": "Whether jcode planning uses session tools to ask questions and submit or revise the plan instead of writing `plan.md` directly. Default: true. Has no effect with a top-level `command` backend, which always uses file-based planning. A planning chain that includes candidate-level `command` entries in `model` or `plan_model` requires `false`."
     },
     "pr_language": {
       "type": "string",
@@ -181,7 +181,7 @@
     },
     "retry": {
       "$ref": "#/$defs/RetryConfig",
-      "description": "Retryable-failure policy for the jcode SDK. Without it, only provider rate limits retry on the same model, unless a model array supplies fallback entries."
+      "description": "Retryable-failure policy for ordered models. Legacy command configurations retain same-model rate-limit retries. Mixed candidate lists switch only after confirmed, effect-free failures, such as a transient SDK error before sending or a command spawn failure that proves the child did not start. An applicable `fallback_chains` entry cannot target a list containing command candidates."
     }
   },
   "$defs": {
@@ -202,14 +202,16 @@
             "command": {
               "type": "array",
               "minItems": 1,
-              "items": { "type": "string" },
+              "items": [{ "type": "string", "pattern": "\\S" }],
+              "additionalItems": { "type": "string" },
+              "allOf": [{ "items": { "pattern": "^[^\\u0000]*$" } }],
               "description": "Candidate command argv. An empty argument is allowed; the executable must be nonblank."
             },
             "disabled_during": {
               "type": "array",
               "minItems": 1,
               "items": { "type": "string", "minLength": 1, "pattern": "\\S" },
-              "description": "Jcode scheduling-only availability windows. Runtime parsing is authoritative."
+              "description": "Availability windows that skip this `model` or `plan_model` candidate during the listed times, on either backend. Runtime parsing is authoritative."
             }
           },
           "not": { "required": ["sdk", "command"] }

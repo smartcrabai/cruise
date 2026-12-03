@@ -2704,4 +2704,86 @@ mod tests {
             RetryAction::GiveUp
         );
     }
+
+    fn sdk_candidate(model: &str) -> ModelCandidate {
+        ModelCandidate {
+            backend: Sdk::Jcode.into(),
+            model: Some(model.to_owned()),
+        }
+    }
+
+    fn command_candidate(model: &str) -> ModelCandidate {
+        ModelCandidate {
+            backend: PromptBackend::Command(Arc::from(vec!["cli".to_owned()])),
+            model: Some(model.to_owned()),
+        }
+    }
+
+    #[test]
+    fn command_launch_unavailable_switches_to_same_named_sdk_only_with_budget() {
+        let model = "test-launch/same-name";
+        let candidates = [command_candidate(model), sdk_candidate(model)];
+        for (max_retries, enabled) in [(0, true), (1, false), (1, true)] {
+            let mut config = policy(&[]);
+            config.model_fallback = enabled;
+            let mut engine = FallbackEngine::from_candidates(
+                ModelAvailability::default(),
+                Some(Arc::new(RetryPolicy::new(config))),
+                candidates[0].backend.clone(),
+                &candidates,
+                max_retries,
+                true,
+            );
+            let (action, _) =
+                engine.next_with_class(Failure::Unstarted("could not create child"), false);
+            if max_retries > 0 && enabled {
+                assert!(matches!(action, RetryAction::Switch { .. }));
+                assert_eq!(engine.backend(), &candidates[1].backend);
+                assert_eq!(engine.model(), Some(model));
+            } else {
+                assert_eq!(action, RetryAction::GiveUp);
+                assert_eq!(engine.backend(), &candidates[0].backend);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_candidate_chain_rejects_explicit_chain_over_command_candidates() {
+        let config = policy(&[("default", &["test-chain/spare"])]);
+        let candidates = [
+            sdk_candidate("test-chain/main"),
+            command_candidate("test-chain/cli"),
+        ];
+        let Err(error) = validate_candidate_chain(Some(&config), &candidates) else {
+            panic!("explicit chain must not override a command candidate");
+        };
+        assert!(
+            matches!(error, crate::error::CruiseError::InvalidStepConfig(_)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("retry.fallback_chains"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_candidate_chain_allows_explicit_chain_for_sdk_only_candidates() {
+        let config = policy(&[("default", &["test-chain/spare"])]);
+        validate_candidate_chain(
+            Some(&config),
+            &[
+                sdk_candidate("test-chain/main"),
+                sdk_candidate("test-chain/spare"),
+            ],
+        )
+        .unwrap_or_else(|error| panic!("SDK-only chain must be accepted: {error}"));
+    }
+
+    #[test]
+    fn validate_candidate_chain_allows_command_candidates_without_an_applicable_chain() {
+        let config = policy(&[("test-chain-other/main", &["test-chain-other/spare"])]);
+        validate_candidate_chain(Some(&config), &[command_candidate("test-chain/cli")])
+            .unwrap_or_else(|error| panic!("command chain without explicit entry: {error}"));
+    }
 }

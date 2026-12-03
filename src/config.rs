@@ -210,14 +210,14 @@ pub struct WorkflowConfig {
     ///   `:effort` suffix. Every actual jcode prompt requires an effective
     ///   Cruise model; an unset value is an error, not a fallback to jcode's
     ///   configured default.
-    /// - `"jcode"` — drives prompts through the official `jcode-sdk`.
     ///
     /// Omitting both `sdk` and `command` also runs prompts on `jcode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk: Option<String>,
 
     /// Default model for prompt steps (e.g. "sonnet"). Per-step model overrides this.
-    /// remaining entries are fallback candidates. Under a command default, strings retain
+    /// A list uses its first entry as the primary model; the remaining entries are
+    /// fallback candidates. Under a command default, strings retain
     /// the legacy first-only behavior; object entries enable mixed-backend selection.
     /// `plan_model` follows the same rules.
     pub model: Option<ModelSpec>,
@@ -249,9 +249,10 @@ pub struct WorkflowConfig {
     /// exactly like the `command` backend (the file is read back afterward,
     /// falling back to the agent's captured output if it was not written). No
     /// custom tools are registered in that mode.
-    /// Has no effect with a `command:` backend, which is always file-based; it
-    /// does apply to the default `jcode` backend a config gets by naming
-    /// neither `command` nor `sdk`.
+    /// Has no effect with a top-level `command:` backend, which is always file-based;
+    /// it does apply to the default `jcode` backend a config gets by naming neither
+    /// `command` nor `sdk`. A planning chain with candidate-level `command` entries
+    /// requires this to be `false`.
     #[serde(default = "default_true")]
     pub interactive_planning: bool,
 
@@ -954,7 +955,7 @@ pub struct RetryConfig {
     #[serde(default = "default_max_delay_ms")]
     pub max_delay_ms: u64,
 
-    /// Whether a retryable failure may switch models via `fallback_chains`.
+    /// Whether a retryable failure may switch to a fallback model.
     #[serde(default = "default_true")]
     pub model_fallback: bool,
 
@@ -1119,12 +1120,7 @@ impl WorkflowConfig {
         serde_yaml::from_str(yaml)
     }
 
-    /// Enable fallback policy for workflow-level model arrays.
-    ///
-    /// Explicit chains remain authoritative. A model array with at least one
-    /// fallback creates the retry policy when necessary and enables model
-    /// fallback. Implicit candidates stay attached to their originating request
-    /// instead of leaking into a model-name-keyed shared map.
+    /// Derive fallback policy for arrays without overriding an explicit mixed-list policy.
     fn resolve_model_fallbacks(&mut self) {
         let model_specs = [
             self.model.as_ref(),
@@ -1138,13 +1134,14 @@ impl WorkflowConfig {
             return;
         }
 
-        let retry = self.retry.get_or_insert_with(|| RetryConfig {
-            base_delay_ms: default_base_delay_ms(),
-            max_delay_ms: default_max_delay_ms(),
-            model_fallback: true,
-            fallback_chains: HashMap::new(),
+        let base_is_command = self.sdk.is_none() && !self.command.is_empty();
+        let has_ordered_commands = model_specs[..2].iter().flatten().any(|spec| {
+            spec.uses_candidate_backends(base_is_command) && spec.includes_command(base_is_command)
         });
-        retry.model_fallback = true;
+        let retry = self.retry.get_or_insert_with(RetryConfig::default);
+        if !has_ordered_commands {
+            retry.model_fallback = true;
+        }
     }
 
     /// Resolve the effective PR language.

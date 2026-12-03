@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn mixed_safe_sdk_launch_failure_uses_same_named_command_model_and_stdin() {
+async fn mixed_safe_sdk_failure_uses_same_named_command_model_and_stdin() {
     let spec = disabled_window_spec(json!([
         "same-model",
         {"model": "same-model", "command": ["/bin/sh", "-c", "test \"$1\" = same-model && /bin/cat", "fixture", "{model}"]}
@@ -13,24 +13,32 @@ async fn mixed_safe_sdk_launch_failure_uses_same_named_command_model_and_stdin()
     req.prompt = "stdin isolated fixture";
     req.model = Some(&spec);
     req.max_retries = 1;
-    let (answer, command) = run_with_candidates(
-        &req,
-        Sdk::Jcode.into(),
-        Some(fast_policy(&[])),
-        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
-        None,
-        |_, model| {
-            assert_eq!(model, Some("same-model"));
-            Err(PromptAttemptError::Safe(CruiseError::IoError(
-                std::io::Error::from(std::io::ErrorKind::WouldBlock),
-            )))
-        },
-    )
-    .await
-    .unwrap_or_else(|error| panic!("{error}"));
-    assert!(command);
-    assert_eq!(answer.result.output, "stdin isolated fixture");
-    assert!(answer.session_id.is_none());
+    for failure in [
+        Err(PromptAttemptError::Safe(CruiseError::IoError(
+            std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        ))),
+        Ok(canned(vec![StreamChunk::Unstarted(
+            "SDK disconnected before send".into(),
+        )])),
+    ] {
+        let mut failure = Some(failure);
+        let (answer, command) = run_with_candidates(
+            &req,
+            Sdk::Jcode.into(),
+            Some(fast_policy(&[])),
+            Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+            None,
+            |_, model| {
+                assert_eq!(model, Some("same-model"));
+                failure.take().unwrap_or_else(|| panic!("SDK was retried"))
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(command);
+        assert_eq!(answer.result.output, "stdin isolated fixture");
+        assert!(answer.session_id.is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -102,6 +110,8 @@ async fn mixed_command_exit_with_stderr_limit_is_never_replayed() {
     let Err(error) = result else {
         panic!("an exit after spawn is not retryable");
     };
+    assert!(error.prompt_replay_blocked(), "{error}");
+    assert!(!crate::auto_requeue::is_eligible_error(&error));
     assert!(error.to_string().contains("HTTP 429"), "{error}");
     assert_eq!(
         std::fs::read(temp.path().join("invoked")).unwrap_or_default(),
@@ -177,4 +187,108 @@ async fn mixed_preflight_rejects_disabled_command_under_effective_restrictions()
         );
         assert!(error.to_string().contains(feature), "{error}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_cancellation_during_sdk_attempt_never_starts_the_command() {
+    for mid_stream in [false, true] {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let spec = disabled_window_spec(json!([
+            "cancel-mixed/sdk",
+            {"model": "cancel-cli", "command": ["/bin/sh", "-c", "touch invoked"]}
+        ]));
+        let token = CancellationToken::new();
+        let env = HashMap::new();
+        let mut req = base_req(&env);
+        req.model = Some(&spec);
+        req.working_dir = Some(temp.path());
+        req.cancel_token = Some(&token);
+        req.max_retries = 1;
+        let result = run_with_candidates(
+            &req,
+            Sdk::Jcode.into(),
+            Some(fast_policy(&[])),
+            Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+            None,
+            |_, _| {
+                token.cancel();
+                if mid_stream {
+                    Ok(canned(vec![StreamChunk::Delta("partial".into())]))
+                } else {
+                    // An unstarted failure would otherwise switch to the command candidate.
+                    Err(PromptAttemptError::Safe(CruiseError::IoError(
+                        std::io::Error::from(std::io::ErrorKind::WouldBlock),
+                    )))
+                }
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CruiseError::Interrupted)),
+            "mid_stream={mid_stream}: expected Interrupted"
+        );
+        assert!(
+            !temp.path().join("invoked").exists(),
+            "mid_stream={mid_stream}: command started after cancellation"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_command_identity_includes_argv_not_only_model() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "same-cli", "command": ["/bin/sh", "-c", "printf first"], "disabled_during": ["00:00-24:00"]},
+        {"model": "same-cli", "command": ["/bin/sh", "-c", "printf second"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+    let (outcome, command) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| panic!("SDK must not run for a command-only chain"),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert!(command);
+    assert_eq!(outcome.result.output, "second");
+}
+
+#[tokio::test]
+async fn mixed_sdk_start_stop_error_does_not_fall_back_to_command() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        "stop-mixed/sdk",
+        {"model": "stop-cli", "command": ["/bin/sh", "-c", "touch invoked"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+    req.max_retries = 1;
+    let result = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| {
+            Err(PromptAttemptError::Stop(CruiseError::Other(
+                "sdk start rejected".into(),
+            )))
+        },
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a stopped SDK start must not fall back");
+    };
+    assert!(error.to_string().contains("sdk start rejected"), "{error}");
+    assert!(!temp.path().join("invoked").exists());
 }

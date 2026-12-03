@@ -147,11 +147,27 @@ pub(crate) enum PromptAttemptError {
     Stop(CruiseError),
 }
 
+#[derive(Clone, Copy)]
+enum CommandAlternative<'a> {
+    None,
+    Prompt(&'a str),
+    Authoring,
+}
+
+impl<'a> CommandAlternative<'a> {
+    fn prompt(self) -> Option<&'a str> {
+        match self {
+            Self::Prompt(prompt) => Some(prompt),
+            _ => None,
+        }
+    }
+}
+
 fn validate_new_candidates(
     candidates: &[ModelCandidate],
     req: &PromptRun<'_>,
     require_bubblewrap: bool,
-    command_prompt: Option<&str>,
+    command_alternative: CommandAlternative<'_>,
 ) -> Result<()> {
     let invalid = |index: usize, feature| {
         CruiseError::InvalidStepConfig(format!(
@@ -162,7 +178,14 @@ fn validate_new_candidates(
     for (index, candidate) in candidates.iter().enumerate() {
         match &candidate.backend {
             PromptBackend::Command(argv) => {
-                let unsupported = if req.permission != crate::config::PermissionMode::Full {
+                let unsupported = if req.permission != crate::config::PermissionMode::Full
+                    && !matches!(
+                        (req.permission, command_alternative),
+                        (
+                            crate::config::PermissionMode::ReadOnly,
+                            CommandAlternative::Authoring
+                        )
+                    ) {
                     Some("read-only/edit permission")
                 } else if req.tool_policy.has_explicit() {
                     Some("disallowed_tools")
@@ -176,7 +199,7 @@ fn validate_new_candidates(
                     Some("require_bubblewrap")
                 } else if req.resume.is_some() || req.on_session_id.is_some() {
                     Some("an SDK conversation")
-                } else if command_prompt.is_none() && !req.tools.is_empty() {
+                } else if command_alternative.prompt().is_none() && !req.tools.is_empty() {
                     Some("required SDK tools")
                 } else {
                     None
@@ -307,7 +330,7 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
     ) -> impl Future<Output = Result<PromptOutcome>> + Send {
-        self.run_with_options(req, sandbox_access, None)
+        self.run_with_options(req, sandbox_access, CommandAlternative::None)
             .map(|result| result.map(|(output, _)| output))
     }
 
@@ -318,15 +341,30 @@ impl Executor {
         sandbox_access: jcode::SandboxAccess,
         command_prompt: &str,
     ) -> Result<(PromptOutcome, bool)> {
-        self.run_with_options(req, sandbox_access, Some(command_prompt))
+        self.run_with_options(
+            req,
+            sandbox_access,
+            CommandAlternative::Prompt(command_prompt),
+        )
+        .await
+    }
+
+    // Workflow authoring already checks the workspace around both backends.
+    pub(crate) async fn run_authoring(
+        &self,
+        req: PromptRun<'_>,
+        sandbox_access: jcode::SandboxAccess,
+    ) -> Result<PromptOutcome> {
+        self.run_with_options(req, sandbox_access, CommandAlternative::Authoring)
             .await
+            .map(|(output, _)| output)
     }
 
     fn run_with_options(
         &self,
         req: PromptRun<'_>,
         sandbox_access: jcode::SandboxAccess,
-        command_prompt: Option<&str>,
+        command_alternative: CommandAlternative<'_>,
     ) -> impl Future<Output = Result<(PromptOutcome, bool)>> + Send {
         let operation = match self {
             Executor::Command { .. } if !self.uses_candidate_backends(req.model) => {
@@ -338,7 +376,7 @@ impl Executor {
             ),
             _ => crate::telemetry::Operation::start("agent", &[]),
         };
-        self.run_inner(req, sandbox_access, command_prompt)
+        self.run_inner(req, sandbox_access, command_alternative)
             .with_context(operation.context())
             .map(move |result| {
                 operation.finish_result(&result);
@@ -350,7 +388,7 @@ impl Executor {
         &self,
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
-        command_prompt: Option<&str>,
+        command_alternative: CommandAlternative<'_>,
     ) -> Result<(PromptOutcome, bool)> {
         const GUARD: &str = "read-only";
 
@@ -376,7 +414,7 @@ impl Executor {
                 candidates,
                 &req,
                 sandbox_access.require_bubblewrap,
-                command_prompt,
+                command_alternative,
             )?;
         } else if matches!(self, Self::Command { .. }) && req.resume.is_some() {
             return Err(CruiseError::InvalidStepConfig(
@@ -408,17 +446,17 @@ impl Executor {
             }
             validate_candidate(&req)?;
         }
-        let bubblewrap_available =
-            isolation_requested && has_sdk && crate::backend::jcode::bubblewrap_available();
-        let isolated_jcode = resolve_bubblewrap_isolation(
+        let isolated_jcode = resolve_run_isolation(
             isolation_requested,
-            bubblewrap_available,
+            has_sdk,
+            crate::backend::jcode::bubblewrap_available,
             self.includes_command(req.model),
             req.on_notice,
         );
         let mut sandbox_access = sandbox_access;
         sandbox_access.isolate = isolated_jcode;
 
+        let command_prompt = command_alternative.prompt();
         let guard_root = (req.permission == crate::config::PermissionMode::ReadOnly).then(|| {
             req.working_dir
                 .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf)
@@ -539,6 +577,25 @@ fn resolve_bubblewrap_isolation(
         );
         false
     }
+}
+
+/// Decides Bubblewrap isolation for one run. An SDK candidate in a mixed chain
+/// keeps isolation; only a run with no SDK candidate takes the command path.
+/// The availability probe runs only when an SDK attempt could use it.
+fn resolve_run_isolation(
+    requested: bool,
+    has_sdk: bool,
+    bubblewrap_present: impl FnOnce() -> bool,
+    includes_command: bool,
+    on_notice: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> bool {
+    let available = requested && has_sdk && bubblewrap_present();
+    resolve_bubblewrap_isolation(
+        requested,
+        available,
+        includes_command && !has_sdk,
+        on_notice,
+    )
 }
 
 /// Command-backend execution: resolve the `{model}` placeholder then delegate to
@@ -813,6 +870,9 @@ async fn run_with_candidates(
     let availability = crate::model_selection::availability(req.model, base.clone())?;
     let on_delta = req.stream.and_then(|s| s.on_stdout);
     let candidates = candidates.unwrap_or_else(|| resolve_candidates(req.model, base.clone()));
+    let typed_replay = candidates
+        .iter()
+        .any(|candidate| candidate.backend.is_command());
     let primary = &candidates[0];
     if explicit_backends && let Some(policy) = &policy {
         policy.validate_candidates(&candidates)?;
@@ -902,7 +962,7 @@ async fn run_with_candidates(
                 Err(PromptAttemptError::Safe(error)) if req.resume.is_none() => {
                     return Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted { message: error.to_string(), error }));
                 }
-                Err(PromptAttemptError::Stop(error)) if !explicit_backends && req.resume.is_none() => {
+                Err(PromptAttemptError::Stop(error)) if !typed_replay && req.resume.is_none() => {
                     return Ok(AttemptCompletion::Retry(AttemptFailure::Unusable {
                         message: error.to_string(),
                         error,
@@ -931,8 +991,8 @@ async fn run_with_candidates(
             )
             .await?;
             let streamed = folded.streamed;
-            // SDK v0.99.1 does not establish absence of effects once its worker started.
-            let retry_barrier = folded.retry_barrier || req.resume.is_some() || explicit_backends;
+            // The SDK cannot prove absence of effects after prompt submission.
+            let retry_barrier = folded.retry_barrier || req.resume.is_some() || typed_replay;
             match folded.outcome {
                 ChunkOutcome::Done { output, session } => {
                     Ok(AttemptCompletion::Done(PromptOutcome {
@@ -954,7 +1014,15 @@ async fn run_with_candidates(
                         AttemptCompletion::Retry(failed)
                     })
                 }
-                ChunkOutcome::Failed { message, .. } => {
+                ChunkOutcome::Unstarted(message)
+                    if typed_replay && !folded.retry_barrier && req.resume.is_none() =>
+                {
+                    Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted {
+                        error: CruiseError::CommandError(message.clone()),
+                        message,
+                    }))
+                }
+                ChunkOutcome::Unstarted(message) | ChunkOutcome::Failed { message, .. } => {
                     let failed = AttemptFailure::Failed { message, streamed };
                     Ok(if retry_barrier {
                         AttemptCompletion::Barrier(failed)
@@ -996,7 +1064,11 @@ async fn run_with_candidates(
 
         let failed = match completion {
             Err(error) => {
-                let failed: Result<(PromptOutcome, bool)> = Err(error);
+                let failed: Result<(PromptOutcome, bool)> = Err(if typed_replay {
+                    error.forbid_prompt_replay()
+                } else {
+                    error
+                });
                 attempt.finish_result(&failed);
                 return failed;
             }
@@ -1011,7 +1083,12 @@ async fn run_with_candidates(
                     .map_or_else(|| failed.error_type(), retry::RetryClass::telemetry_type);
                 attempt.set_error_type(error_type);
                 attempt.finish("error");
-                return Err(failed.into_error());
+                let error = failed.into_error();
+                return Err(if typed_replay {
+                    error.forbid_prompt_replay()
+                } else {
+                    error
+                });
             }
             Ok(AttemptCompletion::Retry(failed)) => failed,
         };
@@ -1352,6 +1429,47 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             ["Warning: Fallback: Bubblewrap isolation unavailable; running without isolation"]
+        );
+    }
+
+    #[test]
+    fn bubblewrap_isolation_follows_sdk_presence_in_mixed_chains() {
+        let notices = Mutex::new(Vec::new());
+        let notice = |message: &str| {
+            notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.to_owned());
+        };
+        // A mixed chain isolates its SDK candidates even though a command candidate is present.
+        assert!(super::resolve_run_isolation(
+            true,
+            true,
+            || true,
+            true,
+            Some(&notice)
+        ));
+        assert!(
+            notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        // Pure command execution never isolates and warns on the command path.
+        assert!(!super::resolve_run_isolation(
+            true,
+            false,
+            || true,
+            true,
+            Some(&notice)
+        ));
+        assert_eq!(
+            *notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [
+                "Warning: Fallback: Bubblewrap isolation unavailable; running command backend without isolation"
+            ]
         );
     }
 

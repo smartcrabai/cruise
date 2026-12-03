@@ -1438,6 +1438,7 @@ async fn execute_step_kind_inner(
                 ) => Err(e),
                 Err(CruiseError::Interrupted) => Err(CruiseError::Interrupted),
                 Err(e) if advisor && is_read_only_guard_error(&e) => Err(e),
+                Err(e) if e.prompt_replay_blocked() => Err(e),
                 Err(error @ CruiseError::InvalidStepConfig(_))
                     if ctx
                         .compiled
@@ -1906,6 +1907,8 @@ pub(crate) async fn run_prompt_step(
     } else {
         executor.step_model(step.model.as_deref(), compiled.model.as_ref())
     };
+    let candidate_turn = executor.uses_candidate_backends(model_or_mode.as_ref())
+        && executor.includes_command(model_or_mode.as_ref());
     let computer_use = step.computer_use.unwrap_or(compiled.computer_use);
 
     let commit_guard = if allow_commit {
@@ -2041,9 +2044,14 @@ pub(crate) async fn run_prompt_step(
                     } else if advisor && cancel_token.is_some_and(CancellationToken::is_cancelled) {
                         Err(CruiseError::Interrupted)
                     } else {
-                        Err(CruiseError::StepTimeout {
+                        let error = CruiseError::StepTimeout {
                             step: timeout_step_name.to_string(),
                             after_secs: duration.as_secs(),
+                        };
+                        Err(if candidate_turn {
+                            error.forbid_prompt_replay()
+                        } else {
+                            error
                         })
                     }
                 }
@@ -2051,6 +2059,13 @@ pub(crate) async fn run_prompt_step(
         } else {
             run_future.await
         }
+    };
+    let prompt_result = match prompt_result {
+        // A parallel parent can retry its whole block after timing out.
+        Err(error @ CruiseError::Interrupted) if candidate_turn && !console_output => {
+            Err(CruiseError::PromptReplayBlocked(Box::new(error)))
+        }
+        result => result,
     };
     drop(spinner);
     let result = match commit_guard {

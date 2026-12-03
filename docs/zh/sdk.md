@@ -47,15 +47,15 @@ model:
 
 Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加 `--model` 的行为不变，prompt 仍通过 stdin 传递。它不会作为 shell 命令执行，普通 workflow `steps.*.command` 的行为也不变。
 
-保留传统兼容性：标量、单个字符串和纯字符串的顶层 `command` 数组继续使用原有行为。字符串数组只使用第一项，并执行既有的同模型限流重试。包含候选对象的数组会按顺序选择候选项。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` 会替换整个字段；`CRUISE_SDK` / `CRUISE_COMMAND` 仅选择候选项继承的后端。workflow > project `default.yaml` > user `default.yaml` > app config 的优先级仍作用于整个字段。File-backed session 会重新读取配置；snapshot 保存已解析配置，且仅在内存中应用允许的请求环境覆盖，不会改写 snapshot。
+保留传统兼容性：标量、单个字符串以及顶层 `command` 下仅含字符串的模型列表继续使用原有行为。字符串列表只使用第一项，并执行既有的同模型限流重试。包含候选对象的数组会按顺序选择候选项。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` 会替换整个字段；`CRUISE_SDK` / `CRUISE_COMMAND` 仅选择候选项继承的后端。workflow > project `default.yaml` > user `default.yaml` > app config 的优先级仍作用于整个字段。File-backed session 会重新读取配置；snapshot 保存已解析配置，且仅在内存中应用允许的请求环境覆盖，不会改写 snapshot。
 
-未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。诊断和 telemetry 不会暴露 command argv。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
+未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
 
 启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`、必需的 Bubblewrap、command 候选项与必需 SDK tools 的组合，以及需要 SDK `skip_step` action 的 `if.no-file-changes` 流程。若没有可用候选项，则不启动后端并停止。
 
 启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 
-混合模式下，只有在重试策略和预算允许、已确认前一次尝试结束，且没有观察到输出或效果时才能切换。Jcode 候选项仅能在类型化的 transient `WouldBlock` 证明故障发生于 SDK worker thread 启动前时切换。worker 启动后的 provider 或 transport 错误（包括 `429`）不能证明拒绝安全，因此会停止且不重放。Command 候选项仅能在类型化 spawn `WouldBlock` 证明子进程尚未启动时切换；配置和权限错误不会切换。任意非零退出码、空 stdout 或 stderr 中的 `429` 都不是证据。身份验证／权限错误、取消、输出、已观察到的效果，以及发送、清理或恢复状态不确定时，都会返回原始错误并停止。保留现有 runner 的 stdout/stderr/stdin 路径。
+混合模式下，只有在重试预算允许，且有证据表明前一次尝试已结束、未发送 prompt 也未产生副作用时才能切换。Jcode 可在 SDK worker 启动前发生 `WouldBlock`，或创建新会话时超时或断开连接且清理成功时切换。发送 prompt 后的错误（包括 `429`）不能证明可以安全重放。Command 只有在 spawn 错误证明子进程未启动时（Unix 上的 `WouldBlock`）才能切换。非零退出后的空 stdout 或 stderr 中的 `429` 不能作为证据。身份验证或权限错误、取消、输出、已观察到的效果，或发送或清理状态不确定时，都会返回原始错误而不启动下一次尝试。
 传统 SDK-only 和纯 command 路径保留原有重试行为；但恢复中的 SDK 尝试不会重放或切换。
 
 恢复仅对 SDK-only 候选链使用现有 SDK session ID 和 attach 路径；恢复中的尝试不会切换候选项。Ask、planning tools 和 SDK ID 不会传给 command。新的普通混合后端 `plan` / fix planning 仅支持 `interactive_planning: false`。交互式规划、Ask、`--grill`、resume、保持 SDK conversation 的 Verify 和 Manager conversation 仍仅支持 SDK。既有 command-only planning 保持不变。`advisor_model` 和 `subagent_model` 不增加候选对象语法。`retry.fallback_chains` 仍为字符串 DSL；若适用于含 command 候选项的列表，会报错而不是默默丢弃其中一条链。
@@ -172,7 +172,7 @@ MCP 限制仅在后端启动前筛选由工作流提供的条目。后端的用�
 interactive_planning: false   # tool-less, file-based planning
 ```
 
-`--grill` 要求使用交互式规划流程，因此在关闭 `interactive_planning` 时会被拒绝。该字段在 `command` 模式下不起作用；该模式始终基于文件。
+`--grill` 要求使用交互式规划流程，因此在关闭 `interactive_planning` 时会被拒绝。该字段在 `command` 模式下不起作用；该模式始终基于文件。包含候选项级 `command` 的规划链需要 `interactive_planning: false`。
 
 
 <a id="mcp-servers-mcp_servers"></a>

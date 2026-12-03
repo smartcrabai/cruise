@@ -165,7 +165,7 @@ Categories are ordered maps with optional `workflows` lists and nested category 
 These model defaults have lower precedence than either `default.yaml` layer
 or the workflow; environment overrides still win, and step models override
 the effective ordinary model. Jcode arrays retain their fallback behavior.
-Legacy all-string command arrays use only the first entry; candidate-object
+Legacy model lists of plain strings under a top-level `command` use only the first entry; candidate-object
 lists can use ordered mixed-backend selection. If no layer sets `plan_model`,
 planning uses the effective `model` list. File-backed sessions reload these
 settings. Edits to `default.yaml` or application settings do not change a saved
@@ -234,7 +234,7 @@ the provider's text named the model itself as absent (`model_not_supported`,
 `model_not_found`, `unknown model`): there the model is the defect, so later
 turns and later steps stop selecting it. Only a refused request -- a plain
 client error -- keeps its model immediately selectable, since such a status says
-nothing about the model's health. Legacy all-string command arrays use only the
+nothing about the model's health. Legacy model lists of plain strings under a top-level `command` use only the
 first entry and retain historical same-model retries. A candidate-object list
 uses ordered mixed-backend selection; command candidates switch only when a
 typed result proves the child never started, never on arbitrary exit status or

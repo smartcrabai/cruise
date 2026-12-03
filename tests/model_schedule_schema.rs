@@ -56,6 +56,7 @@ fn candidate_schema_accepts_schedules_without_duplicating_runtime_grammar() {
             json!({"model": "main"}),
             json!({"model": "main", "sdk": "jcode"}),
             json!({"model": "main", "command": ["llm-cli", "--model", "{model}"]}),
+            json!({"model": "main", "command": ["llm-cli", ""]}),
             json!({"model": "main", "command": ["llm-cli"], "disabled_during": ["00:00-24:00"]}),
         ] {
             let mut workflow = json!({"steps": {"main": {"prompt": "hi"}}});
@@ -86,6 +87,9 @@ fn candidate_schema_rejects_empty_untyped_and_null_schedules() {
     for field in ["model", "plan_model"] {
         for candidate in [
             json!({"model": "main", "command": []}),
+            json!({"model": "main", "command": [" "]}),
+            json!({"model": "main", "command": ["llm-cli", "\0"]}),
+            json!({"model": "main", "command": ["bad\0exe"]}),
             json!({"model": "main", "command": null}),
             json!({"model": "main", "command": [null]}),
             json!({"model": "main", "sdk": "jcode", "command": ["llm-cli"]}),

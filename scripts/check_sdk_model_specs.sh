@@ -59,7 +59,7 @@ run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal
 run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
 run_check sdk-model-bdd cargo +1.99.1 test --locked --all-features --test sdk_model_bdd
 run_check bdd-negative-controls node scripts/formal/check_sdk_model_bdd_failures.cjs "$RUN"
-run_check sdk-model-contracts cargo +1.99.1 test --locked --all-features --test model_fallback --test sdk_model_config_contract --test sdk_model_execution_cli --test app_config_cli --test workflow_defaults_cli --test model_logging_cli --test session_config_contract
+run_check sdk-model-contracts cargo +1.99.1 test --locked --all-features --test model_fallback --test sdk_model_config_contract --test sdk_model_execution_cli --test app_config_cli --test workflow_defaults_cli --test model_logging_cli --test session_config_contract --test model_schedule_schema
 run_check sdk-model-unit-contracts cargo +1.99.1 test --locked --all-features --lib
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 echo "SDK model reports: $RUN"

@@ -47,15 +47,15 @@ model:
 
 command 候補は既存の argv resolver を使います。`{model}` の置換または `--model` の自動追加、prompt を stdin に渡す動作は変わりません。shell command として実行せず、通常の workflow `steps.*.command` の動作にも変更はありません。
 
-従来互換性を維持します。scalar、単一文字列、文字列だけの top-level `command` array は以前の動作を保ちます。文字列 array は先頭 entry のみを使用し、従来の同一 model rate-limit retry を行います。candidate object を含む array は順序付き候補選択になります。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は field 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend のみ選択します。workflow > project `default.yaml` > user `default.yaml` > app config の優先順位は field 全体に適用されます。File-backed session は設定を再読込し、snapshot は解決済み設定を保持します。許可された request 環境 override のみ、snapshot を書き換えずメモリ上で適用されます。
+従来互換性を維持します。scalar、単一文字列、top-level `command` 配下の文字列のみの model 配列は以前の動作を保ちます。文字列の配列は先頭 entry のみを使用し、従来の同一 model rate-limit retry を行います。candidate object を含む array は順序付き候補選択になります。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は field 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend のみ選択します。workflow > project `default.yaml` > user `default.yaml` > app config の優先順位は field 全体に適用されます。File-backed session は設定を再読込し、snapshot は解決済み設定を保持します。許可された request 環境 override のみ、snapshot を書き換えずメモリ上で適用されます。
 
-未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。argv を診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
+未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
 
 起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、必須 Bubblewrap、command 候補と必須 SDK tools の併用、SDK `skip_step` action が必要な `if.no-file-changes` flow を拒否します。利用可能な候補がなければ backend を起動せず停止します。
 
 起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
-混在 mode での切替には retry policy と予算、attempt 終了の確認、出力や効果が未観測であることが必要です。jcode 候補は、SDK worker thread の開始前に失敗したと証明する型付き transient `WouldBlock` の場合のみ切り替えられます。worker 開始後の provider / transport error（`429` を含む）は安全な拒否を証明せず、再送せず停止します。command 候補は child が未起動だと証明する型付き spawn `WouldBlock` のみ切り替え可能です。設定／権限エラーでは切り替えません。任意の非ゼロ exit、空 stdout、stderr の `429` は証拠になりません。認証／権限エラー、cancel、出力、観測済み効果、送信・cleanup・resume 状態の不明確さでは元の error で停止します。既存 runner の stdout/stderr/stdin 経路を維持します。
+混在 mode での切替には retry 予算と、prompt の送信や副作用なしに先行試行が終了した証拠が必要です。jcode では SDK worker 起動前の `WouldBlock`、または新規 session 作成時の timeout・切断で cleanup が成功した場合が該当します。prompt 送信後のエラー（`429` を含む）は再送の根拠になりません。command では子 process が未起動と確定する spawn エラー（Unix の `WouldBlock`）だけが該当します。非ゼロ exit 後の空 stdout や stderr の `429` は証拠になりません。認証・権限エラー、cancel、出力、観測済み効果、送信や cleanup が不明な場合は次の試行を起動せず、元のエラーで停止します。
 SDK-only および pure command の従来経路は既存の retry 動作を維持します。ただし、resume 中の SDK attempt は再送も切替もしません。
 
 resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ対応し、resume 中の attempt は切り替えません。Ask、planning tools、SDK ID は command に渡しません。新しい通常の混在 `plan` / fix planning は `interactive_planning: false` の場合のみ対応します。interactive planning、Ask、`--grill`、resume、SDK conversation を保持する Verify、Manager conversation は SDK 専用です。既存 command 専用 planning は維持します。`advisor_model` と `subagent_model` に object 構文は追加しません。`retry.fallback_chains` は文字列 DSL のままで、command 候補に適用される明示 chain がある場合は暗黙に破棄せずエラーにします。
@@ -173,7 +173,7 @@ SDK mode の planning は既定で session tool を使い、質問、plan の提
 interactive_planning: false   # tool-less, file-based planning
 ```
 
-`--grill` には interactive planning flow が必要であり、`interactive_planning` が無効なら拒否されます。常に file-based の `command` mode ではこの field の効果はありません。
+`--grill` には interactive planning flow が必要であり、`interactive_planning` が無効なら拒否されます。常に file-based の `command` mode ではこの field の効果はありません。candidate-level `command` を含む planning chain では `interactive_planning: false` が必要です。
 
 
 <a id="mcp-servers-mcp_servers"></a>

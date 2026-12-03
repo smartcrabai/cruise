@@ -913,6 +913,7 @@ pub(crate) async fn run_after_pr_steps_with_checkpoint(
         }
         Err(
             e @ (CruiseError::MissingJcodeModel(_)
+            | CruiseError::PromptReplayBlocked(_)
             | CruiseError::GitHubReviewFailed { .. }
             | CruiseError::RequiredCommandFailed { .. }),
         ) => Err(e),
@@ -3337,6 +3338,43 @@ mod tests {
             matches!(fatal, Err(CruiseError::InvalidStepConfig(_))),
             "native merge opt-in must propagate preceding after-pr errors: {fatal:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_pr_does_not_hide_a_mixed_attempt_with_unknown_effects() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let compiled = crate::workflow::compile(crate::config::WorkflowConfig::from_yaml(
+            r#"
+model:
+  - {model: primary, command: [/bin/sh, -c, 'printf x >> attempted; echo HTTP 429 >&2; exit 1']}
+  - {model: fallback, command: [/bin/sh, -c, 'touch fallback']}
+steps:
+  work:
+    command: "true"
+after-pr:
+  finish:
+    prompt: finish
+    allow_commit: true
+"#,
+        )?)?;
+        let mut vars = VariableStore::new("test".to_string());
+        let mut tracker = FileTracker::with_root(tmp.path().to_path_buf());
+        let result = run_after_pr_steps_for_test(
+            &compiled,
+            &mut vars,
+            &mut tracker,
+            tmp.path(),
+            &crate::option_handler::NoOpOptionHandler,
+        )
+        .await;
+        let Err(error @ CruiseError::PromptReplayBlocked(_)) = result else {
+            panic!("after-pr must return the blocked prompt failure: {result:?}");
+        };
+        assert!(error.to_string().contains("HTTP 429"), "{error}");
+        assert_eq!(std::fs::read(tmp.path().join("attempted"))?, b"x");
+        assert!(!tmp.path().join("fallback").exists());
+        Ok(())
     }
 
     #[tokio::test]

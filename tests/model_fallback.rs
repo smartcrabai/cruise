@@ -41,6 +41,21 @@ impl ResolutionEnv {
 }
 
 #[test]
+fn resolved_mixed_policy_preserves_explicit_disable() {
+    let _env = ResolutionEnv::new();
+    let config = WorkflowConfig::from_yaml(
+        "model: [sdk, {model: cli, command: [runner]}]\nretry: {model_fallback: false}\nsteps:\n  main:\n    prompt: inspect\n",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let resolved = resolve_workflow_calls_with_defaults(config, ".", &WorkflowDefaults::default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        resolved.retry.is_some_and(|retry| !retry.model_fallback),
+        "the array must not override an explicit retry setting"
+    );
+}
+
+#[test]
 fn scheduled_candidates_survive_app_defaults_resolution_compile_and_after_pr() {
     for extension in ["json", "yaml"] {
         for from_defaults in [false, true] {
@@ -251,6 +266,75 @@ fn environment_model_overrides_replace_whole_mixed_lists_without_stale_fallbacks
         model_value(&compiled.plan_model),
         serde_json::json!("env/planning:medium")
     );
+}
+
+#[test]
+fn environment_model_candidate_objects_replace_whole_mixed_lists() {
+    let _env = ResolutionEnv::new();
+    let execution = serde_json::json!([
+        {"command": ["env-runner", "--model", "{model}"], "model": "env/external", "disabled_during": ["sat,sun 00:00-24:00"]},
+        {"sdk": "jcode", "model": "env/jcode:high"},
+        "env/plain"
+    ]);
+    let planning = serde_json::json!([
+        {"command": ["env-planner", ""], "model": "env/planner"},
+        "env/plan-fallback"
+    ]);
+    let _model = EnvGuard::set("CRUISE_MODEL", execution.to_string());
+    let _plan = EnvGuard::set("CRUISE_PLAN_MODEL", planning.to_string());
+    let resolved = resolve(
+        "model: [old/primary, old/fallback]\nplan_model: [old/plan, old/plan-fallback]\nsteps:\n  main:\n    prompt: execute\n",
+    );
+    assert_eq!(model_value(&resolved.model), execution);
+    assert_eq!(model_value(&resolved.plan_model), planning);
+    let compiled = workflow::compile(resolved)
+        .unwrap_or_else(|error| panic!("compile candidate-object overrides: {error}"));
+    assert_eq!(model_value(&compiled.model), execution);
+    assert_eq!(model_value(&compiled.plan_model), planning);
+}
+
+#[test]
+fn mixed_candidate_objects_follow_workflow_then_defaults_precedence() {
+    let env = ResolutionEnv::new();
+    let project = env.temp.path().join("project");
+    let defaults_dir = project.join(".cruise");
+    std::fs::create_dir_all(&defaults_dir)
+        .unwrap_or_else(|error| panic!("create defaults directory: {error}"));
+    let default_model = serde_json::json!([
+        {"command": ["default-runner", "--json"], "model": "default/external"},
+        "default/plain"
+    ]);
+    std::fs::write(
+        defaults_dir.join("default.yaml"),
+        format!("model: {default_model}\n"),
+    )
+    .unwrap_or_else(|error| panic!("write candidate defaults: {error}"));
+    let defaults = WorkflowDefaults::load(Some(&project))
+        .unwrap_or_else(|error| panic!("load candidate defaults: {error}"));
+
+    let inherited = resolve_workflow_calls_with_defaults(
+        WorkflowConfig::from_yaml("steps:\n  main:\n    prompt: execute\n")
+            .unwrap_or_else(|error| panic!("parse workflow: {error}")),
+        &project,
+        &defaults,
+    )
+    .unwrap_or_else(|error| panic!("resolve candidate defaults: {error}"));
+    assert_eq!(model_value(&inherited.model), default_model);
+
+    let workflow_model = serde_json::json!([
+        {"sdk": "jcode", "model": "workflow/jcode:high"},
+        {"command": ["workflow-runner"], "model": "workflow/external", "disabled_during": ["mon-fri 01:00-04:00 UTC"]}
+    ]);
+    let explicit = resolve_workflow_calls_with_defaults(
+        WorkflowConfig::from_yaml(&format!(
+            "model: {workflow_model}\nsteps:\n  main:\n    prompt: execute\n"
+        ))
+        .unwrap_or_else(|error| panic!("parse explicit workflow: {error}")),
+        &project,
+        &defaults,
+    )
+    .unwrap_or_else(|error| panic!("resolve explicit candidate workflow: {error}"));
+    assert_eq!(model_value(&explicit.model), workflow_model);
 }
 
 fn resolve(yaml: &str) -> WorkflowConfig {

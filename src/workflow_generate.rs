@@ -87,8 +87,8 @@ async fn run_prompt_with_usage(
             crate::backend::jcode::SandboxAccess::default()
         }
     };
-    let (outcome, _) = executor
-        .run_with_command_prompt(
+    let outcome = executor
+        .run_authoring(
             PromptRun {
                 usage,
                 prompt,
@@ -109,7 +109,6 @@ async fn run_prompt_with_usage(
                 computer_use: false,
             },
             sandbox_access,
-            prompt,
         )
         .await?;
     Ok(outcome.result.output)

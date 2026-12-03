@@ -152,7 +152,8 @@ pub(crate) fn planning_chain_is_sdk_only(config: &WorkflowConfig) -> bool {
 /// # Errors
 ///
 /// Returns an error when a command-capable chain is combined with interactive
-/// planning, a retained SDK conversation (Ask/Verify), or a saved SDK conversation.
+/// planning, a retained SDK conversation (Ask/Verify), or an SDK conversation that
+/// is saved for resume or awaiting an answer.
 pub(crate) fn ensure_planning_chain_supported(
     config: &WorkflowConfig,
     retains_conversation: bool,
@@ -168,12 +169,12 @@ pub(crate) fn ensure_planning_chain_supported(
     }
     if has_saved_conversation {
         return Err(crate::error::CruiseError::InvalidStepConfig(
-            "a saved SDK planning conversation cannot be continued by a planning chain that includes `command`".to_owned(),
+            "an SDK planning conversation that is saved or awaiting an answer cannot be continued by a planning chain that includes `command`".to_owned(),
         ));
     }
     if retains_conversation && planning_has_sdk_candidate(config) {
         return Err(crate::error::CruiseError::InvalidStepConfig(
-            "Ask and Verify keep an SDK conversation and cannot use a planning chain that includes `command`".to_owned(),
+            "Ask and Verify with an SDK candidate require an SDK-only planning chain; remove `command` candidates from `plan_model`/`model`".to_owned(),
         ));
     }
     Ok(())
@@ -471,7 +472,7 @@ async fn run_plan_prompt_template_with_conversation(
         }
     };
     let outcome = executor
-        .run_with_command_prompt(
+        .run_with_jcode_access(
             PromptRun {
                 usage: Some(crate::usage::UsageScope {
                     session_id: ctx.usage_session_id,
@@ -496,10 +497,8 @@ async fn run_plan_prompt_template_with_conversation(
                 tool_policy: crate::tool_policy::ToolPolicy::default(),
             },
             sandbox_access,
-            &prompt,
         )
-        .await
-        .map(|(outcome, _)| outcome);
+        .await;
     drop(spinner);
 
     let outcome = outcome?;
@@ -994,7 +993,7 @@ mod tests {
         let Err(error) = ensure_planning_chain_supported(&mixed, true, false) else {
             panic!("retained SDK planning must reject a command candidate");
         };
-        assert!(error.to_string().contains("SDK conversation"), "{error}");
+        assert!(error.to_string().contains("Ask and Verify"), "{error}");
         assert!(ensure_planning_chain_supported(&mixed, false, true).is_err());
     }
 

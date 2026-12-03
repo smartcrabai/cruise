@@ -200,8 +200,8 @@ pub(crate) fn parse_model_ref(model_ref: Option<&str>) -> Result<ModelRef> {
 /// async executor. The zero-capacity channel ensures the session id reaches the
 /// caller before a tool handler can block waiting for user input.
 ///
-/// A safe attempt error is returned only when the worker thread is known not to
-/// have started, so no jcode runtime or session state could have been touched.
+/// A start error proves no attempt began only if the worker did not start.
+/// A started worker reports its pre-send evidence after cleanup.
 pub(crate) fn stream_agent(
     config: JcodeRunnerConfig,
     prompt: String,
@@ -841,10 +841,22 @@ fn run_client_turn(
                 return Err(error.to_string());
             }
         },
-        None => client.create_session(working_dir).map_err(|error| {
-            record_sdk_failure(failure_recorded, "session", &error);
-            error.to_string()
-        })?,
+        None => match client.create_session(working_dir) {
+            Ok(session) => session,
+            Err(error) => {
+                record_sdk_failure(failure_recorded, "session", &error);
+                let message = error.to_string();
+                // This was a session RPC, not a prompt send. The worker reports
+                // this outcome only if runtime and session-home cleanup succeed.
+                if matches!(
+                    error.kind,
+                    jcode_sdk::ErrorKind::Timeout | jcode_sdk::ErrorKind::Disconnected
+                ) {
+                    return Ok(StreamChunk::Unstarted(message));
+                }
+                return Err(message);
+            }
+        },
     };
     *session_id = Some(session.session_id.clone());
     write_session_id(home, &session.session_id).map_err(|error| {
