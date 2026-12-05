@@ -1719,7 +1719,6 @@ const CONFIG_CHECKS: &[fn(&WorkflowConfig) -> crate::error::Result<()>] = &[
     validate_timeouts,
     validate_when,
     validate_retry,
-    validate_candidate_tools,
 ];
 
 /// Run independent configuration checks in runtime order and collect their errors.
@@ -2453,34 +2452,6 @@ fn step_includes_command(
         config.model.as_ref()
     };
     executor.step_includes_command(step.model.as_deref(), model)
-}
-
-fn validate_candidate_tools(config: &WorkflowConfig) -> crate::error::Result<()> {
-    let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
-    if !executor.uses_candidate_backends(config.model.as_ref()) {
-        return Ok(());
-    }
-    for step in prompt_steps(config) {
-        if !step.advisor && step_includes_command(config, &executor, step) {
-            let feature = if step.require_bubblewrap {
-                Some("require_bubblewrap")
-            } else if step
-                .if_condition
-                .as_ref()
-                .is_some_and(|condition| condition.no_file_changes.is_some())
-            {
-                Some("the SDK skip_step tool for if.no-file-changes")
-            } else {
-                None
-            };
-            if let Some(feature) = feature {
-                return Err(crate::error::CruiseError::InvalidStepConfig(format!(
-                    "command model candidates cannot be combined with {feature}"
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Validate that computer-use settings target prompt turns on the jcode backend.

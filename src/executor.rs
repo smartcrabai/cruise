@@ -166,7 +166,6 @@ impl<'a> CommandAlternative<'a> {
 fn validate_new_candidates(
     candidates: &[ModelCandidate],
     req: &PromptRun<'_>,
-    require_bubblewrap: bool,
     command_alternative: CommandAlternative<'_>,
 ) -> Result<()> {
     let invalid = |index: usize, feature| {
@@ -195,11 +194,16 @@ fn validate_new_candidates(
                     Some("computer_use")
                 } else if req.subagent_model.is_some() {
                     Some("subagent_model")
-                } else if require_bubblewrap {
-                    Some("require_bubblewrap")
                 } else if req.resume.is_some() || req.on_session_id.is_some() {
                     Some("an SDK conversation")
-                } else if command_alternative.prompt().is_none() && !req.tools.is_empty() {
+                } else if command_alternative.prompt().is_none()
+                    && req
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name != crate::sdk_tools::SKIP_STEP_TOOL)
+                {
+                    // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback,
+                    // so command candidates may ignore it. Other custom tools are required.
                     Some("required SDK tools")
                 } else {
                     None
@@ -410,12 +414,7 @@ impl Executor {
         let candidates =
             has_candidate_backends.then(|| resolve_candidates(req.model, self.default_backend()));
         if let Some(candidates) = &candidates {
-            validate_new_candidates(
-                candidates,
-                &req,
-                sandbox_access.require_bubblewrap,
-                command_alternative,
-            )?;
+            validate_new_candidates(candidates, &req, command_alternative)?;
         } else if matches!(self, Self::Command { .. }) && req.resume.is_some() {
             return Err(CruiseError::InvalidStepConfig(
                 "command cannot resume an SDK conversation".into(),

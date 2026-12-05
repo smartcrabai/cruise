@@ -5352,6 +5352,92 @@ steps:
         assert_eq!(r.run, 2, "implement + done = 2 executions (no nfc retry)");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_no_file_changes_marker_disables_failure() {
+        // Given: a mixed candidate chain whose selected command emits the plain-text
+        // intentional-no-change marker and writes no files.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'printf "%s\n" "NO_CHANGES_INTENTIONAL: command backend intentional no-change"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+  done:
+    command: "echo done"
+"#;
+        // When: executed without changing the workspace
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the command candidate is not rejected and the marker suppresses the failure
+        assert!(result.is_ok(), "expected Ok but got: {result:?}");
+        let result = result.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(result.run, 2, "implement + done = 2 executions");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_no_file_changes_without_declaration_fails() {
+        // Given: a mixed candidate chain whose selected command writes no files and
+        // does not declare that the no-change result was intentional.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'printf "%s\n" "done without changes"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+"#;
+        // When: executed
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the engine's workspace snapshot, not an SDK tool, detects the missing change
+        let Err(error) = result else {
+            panic!("expected StepMadeNoFileChanges")
+        };
+        assert!(
+            matches!(error, CruiseError::StepMadeNoFileChanges(_)),
+            "expected StepMadeNoFileChanges, got: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_file_changes_proceed() {
+        // Given: a mixed candidate chain whose selected command changes the workspace.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'touch mixed-output.txt; printf "%s\n" "changed"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+  done:
+    command: "echo done"
+"#;
+        // When: executed
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the file change satisfies the condition and the workflow proceeds
+        assert!(result.is_ok(), "expected Ok but got: {result:?}");
+        let result = result.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(result.run, 2, "implement + done = 2 executions");
+        assert!(dir.path().join("mixed-output.txt").is_file());
+    }
+
     // -- NO_CHANGES_INTENTIONAL marker: engine integration ---------------------
 
     #[cfg(unix)]
