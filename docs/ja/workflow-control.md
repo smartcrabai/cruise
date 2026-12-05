@@ -141,7 +141,7 @@ steps:
 変更がないことを常に回避すべき失敗とみなす必要はありません。plan が明示的に変更しないよう指定する場合（例: 「ここでは test を追加しない」）、agent が retry のたびに同じ結論を出すのは停滞ではなく正しい応答です。変更なしが意図的だと cruise に伝える方法は2つあり、どちらもその試行の `failed` と `retry` の**両方**を無効にします。
 
 - **Output marker** — step の raw output 内で `NO_CHANGES_INTENTIONAL: <reason>` から始まる行（行頭の空白は無視）を出力します。単なる text matching なので tool support 不要で、`command:` と3つの `sdk:` mode すべてで動作します。marker は行頭に必要です。行の途中（引用、コード block 内など）に現れても対象になりません。
-- **構造化 SDK response** — SDK mode の agent は、`if.no-file-changes` 条件を持つ prompt step で schema 検証済み structured response を使い、意図的な変更なしを宣言できます。従来の `command:` mode では output marker を使ってください。
+- **構造化 SDK response** — SDK mode の agent は、`if.no-file-changes` 条件を持つ prompt step で schema 検証済み structured response を使い、意図的な変更なしを宣言できます。command backend（command model 候補を含む）では output marker を使ってください。
 
 <a id="failure-handling-iffail"></a>
 ### Failure の処理 (`if.fail`)

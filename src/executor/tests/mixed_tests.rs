@@ -189,6 +189,58 @@ async fn mixed_preflight_rejects_disabled_command_under_effective_restrictions()
     }
 }
 
+#[tokio::test]
+async fn mixed_preflight_still_rejects_required_sdk_tools_with_command_candidates() {
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["must-not-start"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.tools = vec![CruiseTool::new(
+        "required_fixture_tool",
+        "required fixture tool",
+        json!({"type": "object", "properties": {}}),
+        Arc::new(|_| Ok(String::new())),
+    )];
+
+    let Err(error) = Executor::Jcode.run(req).await else {
+        panic!("required SDK tool accepted with a command candidate");
+    };
+    assert!(
+        matches!(error, CruiseError::InvalidStepConfig(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("required SDK tools"), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_preflight_allows_required_bubblewrap_with_command_candidates() {
+    let spec = disabled_window_spec(json!([
+        {"model": "fixture/sdk", "disabled_during": ["00:00-24:00"]},
+        {"model": "cli", "command": ["/bin/sh", "-c", "cat", "fixture", "{model}"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+
+    let outcome = Executor::Jcode
+        .run_with_jcode_access(
+            req,
+            crate::backend::jcode::SandboxAccess {
+                require_bubblewrap: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("required Bubblewrap rejected a command candidate: {error}")
+        });
+
+    assert_eq!(outcome.result.output, "hi");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn mixed_cancellation_during_sdk_attempt_never_starts_the_command() {

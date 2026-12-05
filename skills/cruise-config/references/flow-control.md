@@ -137,7 +137,7 @@ Sometimes a step legitimately makes no file changes — for example, the plan ex
          no-file-changes: retry
    ```
 
-2. **Structured SDK action** — SDK-mode agents can declare intentional no-changes through a structured action instead of relying on text matching. Schema-validated, it cannot be missed because of a typo in the marker. Available only on prompt steps with an `if.no-file-changes` condition. In classic `command:` mode, use the output marker.
+2. **Structured SDK action** — SDK-mode agents can declare intentional no-changes through a structured action instead of relying on text matching. Schema-validated, it cannot be missed because of a typo in the marker. Available only on prompt steps with an `if.no-file-changes` condition. Command backends, including command model candidates, use the output marker.
 
 Either path logs the declared reason (`intentional no-changes declared: <reason>`) so the decision stays visible in the run output even though it silently changes what would otherwise be a failure/retry.
 

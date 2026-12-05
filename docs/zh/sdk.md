@@ -51,7 +51,7 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 
 未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
 
-启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`、必需的 Bubblewrap、command 候选项与必需 SDK tools 的组合，以及需要 SDK `skip_step` action 的 `if.no-file-changes` 流程。若没有可用候选项，则不启动后端并停止。
+启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及 command 候选项与除 `skip_step` 以外必需 SDK tools 的组合。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。若没有可用候选项，则不启动后端并停止。
 
 启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 

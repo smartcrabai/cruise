@@ -51,7 +51,7 @@ command 候補は既存の argv resolver を使います。`{model}` の置換�
 
 未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
 
-起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、必須 Bubblewrap、command 候補と必須 SDK tools の併用、SDK `skip_step` action が必要な `if.no-file-changes` flow を拒否します。利用可能な候補がなければ backend を起動せず停止します。
+起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools と command 候補の併用を拒否します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。利用可能な候補がなければ backend を起動せず停止します。
 
 起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
