@@ -652,7 +652,7 @@ dependencies = [
  "indexmap",
  "inquire",
  "jcode-sdk",
- "jsonschema 0.64.0",
+ "jsonschema 0.64.1",
  "jsxrs",
  "libc",
  "notify-rust",
@@ -1056,16 +1056,6 @@ checksum = "e076045bb43dac435333ed5f04caf35c7463631d0dae2deb2638d94dd0a5b872"
 dependencies = [
  "lazy_static",
  "num",
-]
-
-[[package]]
-name = "fraction"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500"
-dependencies = [
- "num",
- "num-bigint",
 ]
 
 [[package]]
@@ -2018,7 +2008,7 @@ dependencies = [
  "data-encoding",
  "email_address",
  "fancy-regex 0.19.2",
- "fraction 0.15.4",
+ "fraction",
  "getrandom 0.3.4",
  "idna",
  "itoa",
@@ -2038,21 +2028,22 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.64.0"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc405718cd607fb9cbcc5aad5d08f02633b3b8151a299e26d18dfc4102dd39a"
+checksum = "c6721332ada72b7f5856796590e1b2f99983663135c59dd8e151989f4d7ecdb3"
 dependencies = [
  "ahash",
  "bytecount",
  "data-encoding",
  "email_address",
  "fancy-regex 0.20.2",
- "fraction 0.17.0",
  "getrandom 0.3.4",
  "itoa",
  "jsonschema-regex 0.64.1",
  "jsonschema-value 0.64.1",
+ "num-bigint",
  "num-cmp",
+ "num-integer",
  "num-traits",
  "percent-encoding",
  "referencing 0.64.1",
@@ -2090,7 +2081,7 @@ checksum = "7ec7637f83e510868ae6ed625f7ebfbbde4554ee8ce49854caa5126a8b9b9ecb"
 dependencies = [
  "ahash",
  "bytecount",
- "fraction 0.15.4",
+ "fraction",
  "num-cmp",
  "num-traits",
  "serde_json",
