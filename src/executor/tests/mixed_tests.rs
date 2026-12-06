@@ -216,29 +216,197 @@ async fn mixed_preflight_still_rejects_required_sdk_tools_with_command_candidate
 
 #[cfg(unix)]
 #[tokio::test]
-async fn mixed_preflight_allows_required_bubblewrap_with_command_candidates() {
+async fn strict_command_only_candidate_chain_stops_before_starting_command() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
     let spec = disabled_window_spec(json!([
-        {"model": "fixture/sdk", "disabled_during": ["00:00-24:00"]},
-        {"model": "cli", "command": ["/bin/sh", "-c", "cat", "fixture", "{model}"]}
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]}
     ]));
     let env = HashMap::new();
     let mut req = base_req(&env);
     req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
 
-    let outcome = Executor::Jcode
-        .run_with_jcode_access(
+    let Err(error) = Executor::Jcode
+        .run_with_candidate_origin(
             req,
             crate::backend::jcode::SandboxAccess {
                 require_bubblewrap: true,
                 ..Default::default()
             },
+            true,
         )
         .await
-        .unwrap_or_else(|error| {
-            panic!("required Bubblewrap rejected a command candidate: {error}")
-        });
+    else {
+        panic!("a command-only strict chain must not run unconfined");
+    };
 
-    assert_eq!(outcome.result.output, "hi");
+    assert!(
+        matches!(error, CruiseError::InvalidStepConfig(_)),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no isolatable candidate available"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", feature = "jcode-bubblewrap"))))]
+#[tokio::test]
+async fn strict_mixed_chain_stops_before_command_when_isolation_is_unavailable() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]},
+        {"model": "fixture/sdk", "sdk": "jcode"}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+
+    let Err(error) = Executor::Jcode
+        .run_with_candidate_origin(
+            req,
+            crate::backend::jcode::SandboxAccess {
+                require_bubblewrap: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+    else {
+        panic!("strict isolation must stop before spawning on this host");
+    };
+
+    assert!(
+        matches!(error, CruiseError::InvalidStepConfig(_)),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("isolation unavailable on host"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_filtering_never_runs_command_when_sdk_is_window_blocked() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]},
+        {"model": "strict-window/sdk", "sdk": "jcode", "disabled_during": ["00:00-24:00"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+
+    let Err(error) = Executor::Jcode
+        .run_inner(
+            req,
+            crate::backend::jcode::SandboxAccess {
+                require_bubblewrap: true,
+                ..Default::default()
+            },
+            CommandAlternative::None,
+            true,
+            || true,
+        )
+        .await
+    else {
+        panic!("a window-blocked SDK must stop the strict chain");
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("no isolatable candidate available"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_fallback_chain_naming_only_command_is_an_explicit_error() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "strict-sdk/main", "sdk": "jcode"},
+        {"model": "test-chain/cli", "command": ["/bin/sh", "-c", "touch invoked"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+
+    let result = crate::retry::with_active_policy(
+        Some(fast_policy(&[("test-chain/*", &["test-chain/spare"])])),
+        Executor::Jcode.run_inner(
+            req,
+            crate::backend::jcode::SandboxAccess {
+                require_bubblewrap: true,
+                ..Default::default()
+            },
+            CommandAlternative::None,
+            true,
+            || true,
+        ),
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a command-only fallback chain must reject the strict step");
+    };
+
+    assert!(
+        error.to_string().contains("names only command candidates"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn narrowed_command_candidate_origin_keeps_candidate_chain_validation() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let scalar: ModelSpec =
+        serde_yaml::from_str("cli").unwrap_or_else(|error| panic!("scalar fixture: {error}"));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&scalar);
+    req.working_dir = Some(temp.path());
+
+    let result = crate::retry::with_active_policy(
+        Some(fast_policy(&[("cli", &["spare"])])),
+        Executor::Command {
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "touch invoked".to_string(),
+            ],
+        }
+        .run_inner(
+            req,
+            crate::backend::jcode::SandboxAccess::default(),
+            CommandAlternative::None,
+            true,
+            || true,
+        ),
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a narrowed command candidate must keep candidate-chain validation");
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("cannot override a model candidate list containing command backends"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
 }
 
 #[cfg(unix)]
@@ -343,4 +511,89 @@ async fn mixed_sdk_start_stop_error_does_not_fall_back_to_command() {
     };
     assert!(error.to_string().contains("sdk start rejected"), "{error}");
     assert!(!temp.path().join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_safe_sdk_refusal_stops_as_no_isolatable_candidate() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "strict-safe/sdk", "sdk": "jcode"},
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+    let candidates = resolve_candidates(Some(&spec), Sdk::Jcode)
+        .into_iter()
+        .filter(|candidate| !candidate.backend.is_command())
+        .collect::<Vec<_>>();
+
+    let Err(error) = run_with_candidates_inner(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(candidates),
+        None,
+        true,
+        |_, _| {
+            Err(PromptAttemptError::Safe(CruiseError::IoError(
+                std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            )))
+        },
+    )
+    .await
+    else {
+        panic!("a safe SDK refusal must not start a command");
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("no isolatable candidate available"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[tokio::test]
+async fn strict_isolation_init_failure_stops_without_switching_candidates() {
+    let spec = disabled_window_spec(json!([
+        {"model": "strict-init/primary", "sdk": "jcode"},
+        {"model": "strict-init/spare", "sdk": "jcode"}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 2;
+    let mut starts = 0;
+
+    let Err(error) = run_with_candidates_inner(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        true,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                StreamChunk::Error("Bubblewrap isolation init failed".into()),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("isolation initialization failure must stop the step");
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains("Bubblewrap isolation init failed"),
+        "{error}"
+    );
+    assert_eq!(starts, 1, "init failure must not switch candidates");
 }

@@ -1895,20 +1895,18 @@ pub(crate) async fn run_prompt_step(
     }
 
     let executor = crate::executor::Executor::new(compiled.sdk.as_deref(), &compiled.command);
-    let model_or_mode = if advisor {
-        executor.step_model(
-            step.model.as_deref(),
-            crate::model_selection::advisor_spec(
-                compiled.advisor_model.as_ref(),
-                compiled.plan_model.as_ref(),
-                compiled.model.as_ref(),
-            ),
+    let role_model = if advisor {
+        crate::model_selection::advisor_spec(
+            compiled.advisor_model.as_ref(),
+            compiled.plan_model.as_ref(),
+            compiled.model.as_ref(),
         )
     } else {
-        executor.step_model(step.model.as_deref(), compiled.model.as_ref())
+        compiled.model.as_ref()
     };
-    let candidate_turn = executor.uses_candidate_backends(model_or_mode.as_ref())
-        && executor.includes_command(model_or_mode.as_ref());
+    let model_or_mode = executor.step_model(step.model.as_deref(), role_model);
+    let candidate_object_command =
+        executor.candidate_object_command_chain(step.model.as_deref(), role_model);
     let computer_use = step.computer_use.unwrap_or(compiled.computer_use);
 
     let commit_guard = if allow_commit {
@@ -2002,7 +2000,7 @@ pub(crate) async fn run_prompt_step(
                 cb("info", msg);
             }
         };
-        let run_future = executor.run_with_jcode_access(
+        let run_future = executor.run_with_candidate_origin(
             crate::executor::PromptRun {
                 usage: Some(crate::usage::UsageScope {
                     session_id: usage_session_id,
@@ -2030,6 +2028,7 @@ pub(crate) async fn run_prompt_step(
                 tool_policy,
             },
             sandbox_access,
+            candidate_object_command,
         );
 
         if let Some(duration) = timeout {
@@ -2048,7 +2047,7 @@ pub(crate) async fn run_prompt_step(
                             step: timeout_step_name.to_string(),
                             after_secs: duration.as_secs(),
                         };
-                        Err(if candidate_turn {
+                        Err(if candidate_object_command {
                             error.forbid_prompt_replay()
                         } else {
                             error
@@ -2062,7 +2061,7 @@ pub(crate) async fn run_prompt_step(
     };
     let prompt_result = match prompt_result {
         // A parallel parent can retry its whole block after timing out.
-        Err(error @ CruiseError::Interrupted) if candidate_turn && !console_output => {
+        Err(error @ CruiseError::Interrupted) if candidate_object_command && !console_output => {
             Err(CruiseError::PromptReplayBlocked(Box::new(error)))
         }
         result => result,
@@ -5436,6 +5435,39 @@ steps:
         let result = result.unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(result.run, 2, "implement + done = 2 executions");
         assert!(dir.path().join("mixed-output.txt").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn strict_mixed_candidate_stops_before_launch_without_bubblewrap() {
+        // Given: a required mixed chain on a host where Bubblewrap cannot exist.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'touch strict-must-not-run']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    require_bubblewrap: true
+"#;
+        // When: the required step is reached
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: neither the command nor an unconfined SDK starts.
+        let Err(error) = result else {
+            panic!("expected strict isolation to stop the step")
+        };
+        assert!(
+            matches!(error, CruiseError::InvalidStepConfig(_)),
+            "expected InvalidStepConfig, got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("isolation unavailable on host"),
+            "{error}"
+        );
+        assert!(!dir.path().join("strict-must-not-run").exists());
     }
 
     // -- NO_CHANGES_INTENTIONAL marker: engine integration ---------------------
