@@ -487,7 +487,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install taplo
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: taplo-cli
 
@@ -537,7 +537,7 @@ jobs:
         run: rustup update stable
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -611,7 +611,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: matrix.check == 'test-windows'
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.152
 
