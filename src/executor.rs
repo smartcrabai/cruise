@@ -163,10 +163,47 @@ impl<'a> CommandAlternative<'a> {
     }
 }
 
+fn no_isolatable_candidate_error() -> CruiseError {
+    CruiseError::InvalidStepConfig(
+        "no isolatable candidate available: require_bubblewrap removes command candidates from a mixed candidate chain".to_owned(),
+    )
+}
+
+/// Under strict isolation keep only candidates Bubblewrap can confine, after
+/// checking the original chain; otherwise return the chain unchanged.
+fn isolatable_candidates(candidates: ModelCandidates, strict: bool) -> Result<ModelCandidates> {
+    if !strict {
+        return Ok(candidates);
+    }
+    if let Some(policy) = retry::active_policy() {
+        // Validate the chain before command candidates are removed; otherwise a
+        // fallback chain that names only those candidates would disappear with them.
+        policy.validate_strict_isolation_candidates(&candidates)?;
+    }
+    let isolatable = candidates
+        .into_iter()
+        .filter(|candidate| !candidate.backend.is_command())
+        .collect::<ModelCandidates>();
+    if isolatable.is_empty() {
+        return Err(no_isolatable_candidate_error());
+    }
+    Ok(isolatable)
+}
+
+/// A strict visit has no unconfined fallback: stop before any backend starts.
+fn require_isolation(bubblewrap_probe: impl FnOnce() -> bool) -> Result<bool> {
+    if bubblewrap_probe() {
+        Ok(true)
+    } else {
+        Err(CruiseError::InvalidStepConfig(
+            "isolation unavailable on host: require_bubblewrap cannot run a mixed command/SDK candidate chain unconfined".to_owned(),
+        ))
+    }
+}
+
 fn validate_new_candidates(
     candidates: &[ModelCandidate],
     req: &PromptRun<'_>,
-    require_bubblewrap: bool,
     command_alternative: CommandAlternative<'_>,
 ) -> Result<()> {
     let invalid = |index: usize, feature| {
@@ -195,11 +232,16 @@ fn validate_new_candidates(
                     Some("computer_use")
                 } else if req.subagent_model.is_some() {
                     Some("subagent_model")
-                } else if require_bubblewrap {
-                    Some("require_bubblewrap")
                 } else if req.resume.is_some() || req.on_session_id.is_some() {
                     Some("an SDK conversation")
-                } else if command_alternative.prompt().is_none() && !req.tools.is_empty() {
+                } else if command_alternative.prompt().is_none()
+                    && req
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name != crate::sdk_tools::SKIP_STEP_TOOL)
+                {
+                    // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback,
+                    // so command candidates may ignore it. Other custom tools are required.
                     Some("required SDK tools")
                 } else {
                     None
@@ -311,6 +353,16 @@ impl Executor {
         self.includes_command(model)
     }
 
+    /// Whether the chain came from candidate-object syntax and its effective
+    /// candidates still include a command backend after applying the step override.
+    pub(crate) fn candidate_object_command_chain(
+        &self,
+        step: Option<&str>,
+        model: Option<&ModelSpec>,
+    ) -> bool {
+        self.uses_candidate_backends(model) && self.step_includes_command(step, model)
+    }
+
     /// Execute one prompt on the selected backend.
     ///
     /// # Errors
@@ -330,8 +382,24 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
     ) -> impl Future<Output = Result<PromptOutcome>> + Send {
-        self.run_with_options(req, sandbox_access, CommandAlternative::None)
-            .map(|result| result.map(|(output, _)| output))
+        self.run_with_candidate_origin(req, sandbox_access, false)
+    }
+
+    /// Execute one prompt, preserving candidate-chain semantics when a
+    /// candidate-object chain narrowed to a scalar effective spec.
+    pub(crate) fn run_with_candidate_origin(
+        &self,
+        req: PromptRun<'_>,
+        sandbox_access: crate::backend::jcode::SandboxAccess,
+        candidate_object_command: bool,
+    ) -> impl Future<Output = Result<PromptOutcome>> + Send {
+        self.run_with_options(
+            req,
+            sandbox_access,
+            CommandAlternative::None,
+            candidate_object_command,
+        )
+        .map(|result| result.map(|(output, _)| output))
     }
 
     // PR metadata has distinct valid protocols, unlike a request that requires SDK tools.
@@ -345,6 +413,7 @@ impl Executor {
             req,
             sandbox_access,
             CommandAlternative::Prompt(command_prompt),
+            false,
         )
         .await
     }
@@ -355,7 +424,7 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: jcode::SandboxAccess,
     ) -> Result<PromptOutcome> {
-        self.run_with_options(req, sandbox_access, CommandAlternative::Authoring)
+        self.run_with_options(req, sandbox_access, CommandAlternative::Authoring, false)
             .await
             .map(|(output, _)| output)
     }
@@ -365,6 +434,7 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: jcode::SandboxAccess,
         command_alternative: CommandAlternative<'_>,
+        candidate_object_command: bool,
     ) -> impl Future<Output = Result<(PromptOutcome, bool)>> + Send {
         let operation = match self {
             Executor::Command { .. } if !self.uses_candidate_backends(req.model) => {
@@ -376,12 +446,18 @@ impl Executor {
             ),
             _ => crate::telemetry::Operation::start("agent", &[]),
         };
-        self.run_inner(req, sandbox_access, command_alternative)
-            .with_context(operation.context())
-            .map(move |result| {
-                operation.finish_result(&result);
-                result
-            })
+        self.run_inner(
+            req,
+            sandbox_access,
+            command_alternative,
+            candidate_object_command,
+            crate::backend::jcode::bubblewrap_available,
+        )
+        .with_context(operation.context())
+        .map(move |result| {
+            operation.finish_result(&result);
+            result
+        })
     }
 
     async fn run_inner(
@@ -389,11 +465,14 @@ impl Executor {
         req: PromptRun<'_>,
         sandbox_access: crate::backend::jcode::SandboxAccess,
         command_alternative: CommandAlternative<'_>,
+        candidate_object_command: bool,
+        bubblewrap_probe: impl FnOnce() -> bool + Send,
     ) -> Result<(PromptOutcome, bool)> {
         const GUARD: &str = "read-only";
 
         let isolation_requested =
             sandbox_access.require_bubblewrap || crate::backend::jcode::bubblewrap_requested();
+        let strict_isolation = candidate_object_command && sandbox_access.require_bubblewrap;
         if (isolation_requested || self.is_sdk() || self.uses_candidate_backends(req.model))
             && req
                 .cancel_token
@@ -405,18 +484,17 @@ impl Executor {
         if let Some(model) = req.model {
             model.validate("model")?;
         }
-        let has_candidate_backends =
-            self.uses_candidate_backends(req.model) && !matches!(self, Self::Unsupported { .. });
-        let candidates =
-            has_candidate_backends.then(|| resolve_candidates(req.model, self.default_backend()));
-        if let Some(candidates) = &candidates {
-            validate_new_candidates(
-                candidates,
-                &req,
-                sandbox_access.require_bubblewrap,
-                command_alternative,
-            )?;
-        } else if matches!(self, Self::Command { .. }) && req.resume.is_some() {
+        let has_candidate_backends = (self.uses_candidate_backends(req.model)
+            || candidate_object_command)
+            && !matches!(self, Self::Unsupported { .. });
+        let candidates = has_candidate_backends
+            .then(|| resolve_candidates(req.model, self.default_backend()))
+            .map(|candidates| {
+                validate_new_candidates(&candidates, &req, command_alternative)?;
+                isolatable_candidates(candidates, strict_isolation)
+            })
+            .transpose()?;
+        if candidates.is_none() && matches!(self, Self::Command { .. }) && req.resume.is_some() {
             return Err(CruiseError::InvalidStepConfig(
                 "command cannot resume an SDK conversation".into(),
             ));
@@ -446,13 +524,17 @@ impl Executor {
             }
             validate_candidate(&req)?;
         }
-        let isolated_jcode = resolve_run_isolation(
-            isolation_requested,
-            has_sdk,
-            crate::backend::jcode::bubblewrap_available,
-            self.includes_command(req.model),
-            req.on_notice,
-        );
+        let isolated_jcode = if strict_isolation {
+            require_isolation(bubblewrap_probe)?
+        } else {
+            resolve_run_isolation(
+                isolation_requested,
+                has_sdk,
+                bubblewrap_probe,
+                self.includes_command(req.model),
+                req.on_notice,
+            )
+        };
         let mut sandbox_access = sandbox_access;
         sandbox_access.isolate = isolated_jcode;
 
@@ -469,6 +551,7 @@ impl Executor {
                     self.default_backend(),
                     Some(candidates),
                     command_prompt,
+                    strict_isolation,
                 )
                 .await;
             }
@@ -515,7 +598,9 @@ impl Executor {
                 prompt: command_prompt.unwrap_or(req.prompt),
                 ..req
             }).await.map(|output| (output, true)),
-            Executor::Jcode => run_sdk(req, sandbox_access, Sdk::Jcode.into(), None, None).await,
+            Executor::Jcode => {
+                run_sdk(req, sandbox_access, Sdk::Jcode.into(), None, None, false).await
+            }
             Executor::Unsupported { sdk } => Err(CruiseError::InvalidStepConfig(format!(
                 "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
             ))),
@@ -848,16 +933,33 @@ async fn run_with_fallback(
     .map(|(output, _)| output)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep attempt completion and retry decisions in one lifecycle loop"
-)]
+#[cfg(test)]
 async fn run_with_candidates(
     req: &PromptRun<'_>,
     base: PromptBackend,
     policy: Option<Arc<RetryPolicy>>,
     candidates: Option<ModelCandidates>,
     command_prompt: Option<&str>,
+    start: impl FnMut(
+        Sdk,
+        Option<&str>,
+    )
+        -> std::result::Result<std::sync::mpsc::Receiver<StreamChunk>, PromptAttemptError>,
+) -> Result<(PromptOutcome, bool)> {
+    run_with_candidates_inner(req, base, policy, candidates, command_prompt, false, start).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep attempt completion and retry decisions in one lifecycle loop"
+)]
+async fn run_with_candidates_inner(
+    req: &PromptRun<'_>,
+    base: PromptBackend,
+    policy: Option<Arc<RetryPolicy>>,
+    candidates: Option<ModelCandidates>,
+    command_prompt: Option<&str>,
+    strict_isolation: bool,
     mut start: impl FnMut(
         Sdk,
         Option<&str>,
@@ -888,6 +990,9 @@ async fn run_with_candidates(
     let mut model_reported = false;
     let startup_reason = engine.startup_reason().cloned();
     if engine.startup_blocked() {
+        if strict_isolation {
+            return Err(no_isolatable_candidate_error());
+        }
         let message = match &startup_reason {
             Some(Unavailable::TimeWindow(window)) => format!(
                 "all configured models are unavailable: '{}' is disabled during `{window}` and no other candidate is usable (remaining candidates are disabled or cooling down)",
@@ -1133,7 +1238,20 @@ async fn run_with_candidates(
         );
         attempt.finish("error");
         let delay = match action {
-            RetryAction::GiveUp => return Err(failed.into_error()),
+            RetryAction::GiveUp => {
+                let error = failed.into_error();
+                if strict_isolation
+                    && matches!(
+                        retry_class,
+                        Some(
+                            retry::RetryClass::ModelUnusable | retry::RetryClass::LaunchUnavailable
+                        )
+                    )
+                {
+                    return Err(no_isolatable_candidate_error());
+                }
+                return Err(error);
+            }
             RetryAction::Switch {
                 from,
                 to,
@@ -1194,6 +1312,7 @@ async fn run_sdk(
     base: PromptBackend,
     candidates: Option<ModelCandidates>,
     command_prompt: Option<&str>,
+    strict_isolation: bool,
 ) -> Result<(PromptOutcome, bool)> {
     let cancel = req
         .cancel_token
@@ -1209,12 +1328,13 @@ async fn run_sdk(
     let subagent = req
         .subagent_model
         .map(|entry| resolve_entry(entry, Sdk::Jcode));
-    run_with_candidates(
+    run_with_candidates_inner(
         &req,
         base,
         retry::active_policy(),
         candidates,
         command_prompt,
+        strict_isolation,
         |_, model_ref| {
             if sandbox_access.require_bubblewrap
                 && req
@@ -1599,6 +1719,32 @@ mod tests {
             assert_eq!(execution.len(), expected_len);
             assert_eq!(execution[0].model.as_deref(), Some(step));
         }
+    }
+
+    #[test]
+    fn candidate_object_command_chain_follows_origin_and_effective_command() {
+        let mixed: ModelSpec =
+            serde_yaml::from_str("[{model: main, sdk: jcode}, {model: cli, command: [cli]}]")
+                .unwrap_or_else(|error| panic!("mixed fixture: {error}"));
+        let sdk_only: ModelSpec =
+            serde_yaml::from_str("[{model: main, sdk: jcode}, {model: spare, sdk: jcode}]")
+                .unwrap_or_else(|error| panic!("SDK fixture: {error}"));
+        let scalar: ModelSpec =
+            serde_yaml::from_str("cli").unwrap_or_else(|error| panic!("scalar fixture: {error}"));
+        let jcode = Executor::new(None, &[]);
+        let command = Executor::new(None, &["cli".to_string()]);
+
+        assert!(jcode.candidate_object_command_chain(None, Some(&mixed)));
+        assert!(
+            !jcode.candidate_object_command_chain(Some("other"), Some(&mixed)),
+            "a non-matching override narrows to the single-SDK compatibility path"
+        );
+        assert!(
+            command.candidate_object_command_chain(Some("other"), Some(&mixed)),
+            "the same override narrows to a command under a command default and must not escape"
+        );
+        assert!(!jcode.candidate_object_command_chain(None, Some(&sdk_only)));
+        assert!(!command.candidate_object_command_chain(None, Some(&scalar)));
     }
 
     #[test]

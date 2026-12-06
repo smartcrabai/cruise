@@ -11,8 +11,11 @@ These executable contracts cover both legacy Jcode model fallback and the approv
 | Only Jcode is accepted as an SDK; provider references such as `claude/claude-opus-4-5` remain plain model strings | `sdk_model_config_contract`, `config_env_cli` |
 | Strict config validation rejects invalid backend objects and role/subagent shape changes | `sdk_model_config_contract`, `app_config_cli` |
 | Mixed ordered candidates select by backend/model identity and availability, preflight the whole chain, and switch only with positive evidence that replay is safe | `mixed_model_backends.qnt`, `executor::tests::mixed_tests` (`sdk-model-unit-contracts`) |
+| Isolation-required mixed chains retain only isolatable Jcode candidates, stop before launch when isolation is unavailable, and preserve legacy SDK-only/single-command fallbacks | `mixed_isolation_selection.qnt`, `executor::tests::mixed_tests` (`sdk-model-unit-contracts`) |
 
 `sdk_models.qnt` and `sdk_models.als` retain their Jcode-only scope: ordered fallback, effort-insensitive identity, and the barrier against fallback after visible output. `mixed_model_backends.qnt` abstracts one resolved prompt visit and a short ordered chain. Its abstract safe SDK rejection includes a worker spawn `WouldBlock` and a fresh SDK session creation timeout or disconnect followed by confirmed cleanup. The SDK does not prove absence of effects after submission, so provider errors such as `429` stop without replay. A command can switch on Unix spawn `WouldBlock`, not on exit status, empty stdout, or stderr `429`. The model does not cover real time/backoff, persistence, SDK event completeness, or external execution; Rust runner and CLI tests cover the adapter boundary separately.
+
+`mixed_isolation_selection.qnt` is the approved strict/lenient selection model for candidate-object chains whose effective candidates include a command backend. It covers narrowing overrides, command-only degeneration, host-unavailable and initialization-failure stops, window/cooldown or safe-refusal exhaustion, and the unchanged lenient paths. Rust tests cover concrete command markers and error text; the model does not execute external processes.
 
 ## Run
 

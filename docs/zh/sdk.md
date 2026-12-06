@@ -51,7 +51,7 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 
 未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
 
-启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`、必需的 Bubblewrap、command 候选项与必需 SDK tools 的组合，以及需要 SDK `skip_step` action 的 `if.no-file-changes` 流程。若没有可用候选项，则不启动后端并停止。
+启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及 command 候选项与除 `skip_step` 以外必需 SDK tools 的组合。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。若没有可用候选项，则不启动后端并停止。
 
 启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 
@@ -158,7 +158,11 @@ git update-ref             git config core.hooksPath  git -c core.hooksPath=
 
 MCP 限制仅在后端启动前筛选由工作流提供的条目。后端的用户级 MCP 配置和 Cruise 自身的会话工具仍保持启用。在 jcode 中，工作流或进程环境中的 `JCODE_HOOKS_DISABLED` 会禁用 shell 检查关卡，钩子执行失败时也会放行。这些控制属于纵深防御，并非沙箱；提示警告、reference-transaction 钩子和 CAS 回滚仍然保留。
 
-只有使用 `jcode-bubblewrap` feature 编译的 Linux 构建才提供 Bubblewrap 隔离。普通 jcode 尝试仅在守护进程启动时设置 `CRUISE_JCODE_BUBBLEWRAP=1` 才会请求隔离；工作流中的 `require_bubblewrap: true` 无论该环境变量如何设置都会请求隔离。Cruise 每个进程只探测一次可用性。如果构建未启用该 feature、宿主不是 Linux，或探测失败，请求隔离的尝试会在未隔离的情况下运行并显示警告。`command:` 后端获准运行，会在未隔离的情况下运行并显示警告。成功探测后 Bubblewrap 启动失败，仍会使本次尝试失败。每次隔离尝试都会启动独立 daemon，并以只读方式挂载 Git 元数据。`GIT_OPTIONAL_LOCKS=0` 允许 `git status`、`git diff` 和 `git log`；暂存、提交和推送由宿主执行。宿主替换索引后，下次尝试才能看到新索引。此模式不连接共享的 `jcode serve`。
+只有使用 `jcode-bubblewrap` feature 编译的 Linux 构建才提供 Bubblewrap 隔离。普通 jcode 尝试仅在守护进程启动时设置 `CRUISE_JCODE_BUBBLEWRAP=1` 才会请求隔离；工作流中的 `require_bubblewrap: true` 无论该环境变量如何设置都会请求隔离。Cruise 每个进程只探测一次可用性。除下述严格混合链规则外，如果构建未启用该 feature、宿主不是 Linux，或探测失败，请求隔离的尝试会在未隔离的情况下运行并显示警告。`command:` 后端获准运行，会在未隔离的情况下运行并显示警告。成功探测后 Bubblewrap 启动失败，仍会使本次尝试失败。每次隔离尝试都会启动独立 daemon，并以只读方式挂载 Git 元数据。`GIT_OPTIONAL_LOCKS=0` 允许 `git status`、`git diff` 和 `git log`；暂存、提交和推送由宿主执行。宿主替换索引后，下次尝试才能看到新索引。此模式不连接共享的 `jcode serve`。
+
+当链源自候选对象，且经 `steps.*.model` 解析后的有效候选项包含 command 后端时，`require_bubblewrap: true` 适用更严格的规则。Cruise 先验证原始有效链，然后移除 command 候选项。如果没有剩余 jcode 候选项，步骤会在启动前以 `InvalidStepConfig` 停止。如果宿主的 Bubblewrap 不可用，步骤会在任何后端启动前以隔离原因停止，不会退回警告后未隔离运行。隔离初始化失败时，步骤也会以该原因停止，既不启动未隔离进程，也不切换候选项。仅指向 command 候选项的 `retry.fallback_chains` key 会显式报错，而不是被静默丢弃。
+
+严格规则不适用于 SDK-only 链（对象或标量）、传统单一 command，也不适用于兼容场景：在 jcode 后端下，不匹配的 override 将混合链收缩为单个 jcode model。这些路径保留既有警告回退；仅设置 `CRUISE_JCODE_BUBBLEWRAP=1` 永远不会选择严格规则。以 command 为默认后端的混合链若收缩为单个 command，仍保持严格。内置 after-PR 冲突修复、CI 修复和评审提示保留 `require_bubblewrap: true`。在 macOS 或其他 Bubblewrap 不可用的宿主上启用这些 flag 时，工作流可能已经创建 PR，随后在第一个必需 follow-up 步骤启动智能体前停止。因 flag 关闭而不可达的必需步骤不会导致整个工作流被拒绝。
 
 
 <a id="tool-less-non-interactive-planning"></a>

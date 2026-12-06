@@ -51,7 +51,7 @@ command 候補は既存の argv resolver を使います。`{model}` の置換�
 
 未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
 
-起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、必須 Bubblewrap、command 候補と必須 SDK tools の併用、SDK `skip_step` action が必要な `if.no-file-changes` flow を拒否します。利用可能な候補がなければ backend を起動せず停止します。
+起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools と command 候補の併用を拒否します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。利用可能な候補がなければ backend を起動せず停止します。
 
 起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
@@ -159,7 +159,11 @@ git update-ref             git config core.hooksPath  git -c core.hooksPath=
 
 MCP 制限が filter するのは backend 起動前の workflow 提供 entry のみです。user-level backend MCP 設定と Cruise 独自 session tool は有効なままです。jcode では workflow または process 環境変数 `JCODE_HOOKS_DISABLED` で shell gate を無効化でき、hook の実行失敗時も fail-open になります。これらの制御は多層防御であり sandbox ではありません。prompt warning、reference-transaction hook、CAS rollback も引き続き適用されます。
 
-Bubblewrap による隔離は `jcode-bubblewrap` feature を有効にした Linux build でのみ利用できます。通常の jcode 試行は daemon 起動時に `CRUISE_JCODE_BUBBLEWRAP=1` が設定された場合に要求し、workflow の `require_bubblewrap: true` はこの環境変数に関係なく要求します。Cruise は process ごとに一度、利用可否を probe します。feature がない build、Linux 以外の host、または probe の失敗時、要求された attempt は隔離なしで実行され warning が表示されます。`command:` backend も許可され、隔離なしで実行され warning が表示されます。probe 成功後に実際の起動が失敗した場合は attempt が失敗します。隔離された各 attempt は専用 daemon を起動し、Git metadata を読み取り専用にします。`GIT_OPTIONAL_LOCKS=0` で `git status` / `git diff` / `git log` は使用可能。stage、commit、push はホストが行います。ホスト側で index を置換した場合、変更が見えるのは次の attempt です。共有 `jcode serve` には接続しません。
+Bubblewrap による隔離は `jcode-bubblewrap` feature を有効にした Linux build でのみ利用できます。通常の jcode 試行は daemon 起動時に `CRUISE_JCODE_BUBBLEWRAP=1` が設定された場合に要求し、workflow の `require_bubblewrap: true` はこの環境変数に関係なく要求します。Cruise は process ごとに一度、利用可否を probe します。下記の strict な混在列ルール以外では、feature がない build、Linux 以外の host、または probe の失敗時に、要求された attempt は隔離なしで実行され warning が表示されます。`command:` backend も許可され、隔離なしで実行され warning が表示されます。probe 成功後に実際の起動が失敗した場合は attempt が失敗します。隔離された各 attempt は専用 daemon を起動し、Git metadata を読み取り専用にします。`GIT_OPTIONAL_LOCKS=0` で `git status` / `git diff` / `git log` は使用可能。stage、commit、push はホストが行います。ホスト側で index を置換した場合、変更が見えるのは次の attempt です。共有 `jcode serve` には接続しません。
+
+`require_bubblewrap: true` では、chain の由来が candidate object で、`steps.*.model` 解決後の実効候補に command backend を含む場合、より厳しい rule を適用します。Cruise はまず元の実効列を検証し、その後 command 候補を除外します。jcode 候補が残らなければ、backend 起動前に `InvalidStepConfig` で停止します。Bubblewrap を利用できない host では、どの backend も起動せず隔離理由で停止し、warning 付きの非隔離実行には戻りません。隔離の初期化に失敗した場合も、その理由で停止し、非隔離 process の起動や別候補への切替はしません。command 候補だけを指す `retry.fallback_chains` key は、暗黙に破棄せず明示エラーにします。
+
+この strict rule は、SDK-only 列（object / scalar）、従来の単一 command、および jcode backend で非一致 override が混在列を単一 jcode model に縮退させる互換 case には適用しません。これらの経路は既存の warning fallback を維持し、`CRUISE_JCODE_BUBBLEWRAP=1` 単独では strict rule を選択しません。command default の混在列が単一 command に縮退した場合は strict のままです。組み込み after-PR の競合解消・CI 修復・レビュー prompt は `require_bubblewrap: true` を維持します。macOS など Bubblewrap を利用できない host でこれらの flag を有効にすると、workflow は PR を作成済みの状態で、最初の必須 follow-up step が agent を起動する前に停止することがあります。flag off で到達しない必須 step は workflow 全体の拒否理由になりません。
 
 
 <a id="tool-less-non-interactive-planning"></a>

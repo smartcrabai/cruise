@@ -61,6 +61,25 @@ fn model_and_plan_model_accept_mixed_backend_candidates_and_schedules() {
 }
 
 #[test]
+fn mixed_command_candidates_allow_no_file_changes_prompts() {
+    let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'printf "%s\n" "fixture"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: inspect
+    require_bubblewrap: true
+    if:
+      no-file-changes: failed
+"#;
+    let config = WorkflowConfig::from_yaml(yaml).unwrap_or_else(|error| panic!("parse: {error}"));
+    validate_config(&config).unwrap_or_else(|error| panic!("validate: {error}"));
+}
+
+#[test]
 fn candidate_backend_shapes_reject_invalid_argv_and_role_overrides() {
     for (yaml, expected) in [
         (

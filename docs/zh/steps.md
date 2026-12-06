@@ -183,7 +183,7 @@ after-pr:
 
 **第三次修复前的前提检查。** 宿主统计在同一关卡上失败的修复：宿主提交修复后 `wait-ci` 再次报告失败的 CI 检查，或 TDD apply 轮次处理过但仍为 `persists` 的 findings ledger ID。通过即重置计数（所有 CI 检查通过，或 ID 变为 `resolved` 或 `wont-fix`）。当某个关卡上已有两次修复失败且之后未检验过前提时，`ci-premise-check`（after-PR）或 `verify-review/premise-check`（TDD）会在下一次修复前经过一个只读的 premise 步骤。该步骤写出这些修复共同依赖的前提，运行一个在前提为假时结果会不同的探测，并按关卡在 `premise/ci.md` 或 `premise/review.md` 中记录 `held`、`refuted` 或 `no shared premise`；下一次修复提示会收到该记录。如果该步骤修改了工作区，宿主会停止运行。缺少关卡或字段的报告在 TDD 中作为反馈返回给该步骤，在 after-PR 中则停止运行。该步骤不消耗修复预算。计数保存在会话的 `premise/state.json` 中，跨越恢复和基线重新同步保留。
 
-`require_bubblewrap: true` 和守护进程环境变量 `CRUISE_JCODE_BUBBLEWRAP=1` 会请求使用 Linux jcode Bubblewrap 隔离。Cruise 每个进程只探测一次可用性。如果构建未启用 `jcode-bubblewrap`、宿主不是 Linux，或探测失败，该步骤会在未隔离的情况下运行并显示警告。`command:` 后端不会被拒绝；它会在未隔离的情况下运行并显示警告。成功探测后 Bubblewrap 启动失败，仍会使本次尝试失败。内置冲突修复、CI 修复和评审提示会保留 `require_bubblewrap: true`，因此在可能时会使用隔离。
+`require_bubblewrap: true` 和守护进程环境变量 `CRUISE_JCODE_BUBBLEWRAP=1` 会请求使用 Linux jcode Bubblewrap 隔离。Cruise 每个进程只探测一次可用性。通常情况下，如果构建未启用 `jcode-bubblewrap`、宿主不是 Linux，或探测失败，该步骤会在未隔离的情况下运行并显示警告，`command:` 后端也允许未隔离运行。但对于源自候选对象且有效候选项包含 command 后端的严格链，Cruise 只保留可隔离的 jcode 候选项；隔离不可用、没有此类候选项或隔离初始化失败时，会在后端启动前停止。内置冲突修复、CI 修复和评审提示保留 `require_bubblewrap: true`。在 macOS 或其他 Bubblewrap 不可用的宿主上，启用 after-PR 的运行可能已经创建 PR，随后在第一个必需 follow-up 步骤启动智能体前停止；因 flag 关闭而不可达的 after-PR 步骤不会导致整个工作流被拒绝。完整的严格/兼容矩阵见 [SDK 模式](sdk.md#sdk-mode)。
 
 自动提交 CI 修复时，如果 Bubblewrap 可用且设置了 `CRUISE_CI_VERIFY_SCRIPT`，宿主会在提交前验证准确的已暂存修复；否则 Cruise 会发出警告，在未经宿主验证的情况下提交并推送，并依赖推送后该 HEAD 的 CI。已配置的验证器若运行失败，会阻止提交。请在守护进程环境中将 `CRUISE_CI_VERIFY_SCRIPT` 设置为工作树之外可信 shell 脚本的绝对路径。该脚本不能有其他硬链接，组和其他用户不能写入。判定规则不得来自候选树中的脚本。脚本会使用只读挂载的 `/candidate` 和可写的专用 `/tmp`，且无法访问网络或继承的凭据。不支持的树（例如包含符号链接或子模块）不会发布修复。已保存的会话保留原工作流。
 

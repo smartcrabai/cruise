@@ -1895,20 +1895,18 @@ pub(crate) async fn run_prompt_step(
     }
 
     let executor = crate::executor::Executor::new(compiled.sdk.as_deref(), &compiled.command);
-    let model_or_mode = if advisor {
-        executor.step_model(
-            step.model.as_deref(),
-            crate::model_selection::advisor_spec(
-                compiled.advisor_model.as_ref(),
-                compiled.plan_model.as_ref(),
-                compiled.model.as_ref(),
-            ),
+    let role_model = if advisor {
+        crate::model_selection::advisor_spec(
+            compiled.advisor_model.as_ref(),
+            compiled.plan_model.as_ref(),
+            compiled.model.as_ref(),
         )
     } else {
-        executor.step_model(step.model.as_deref(), compiled.model.as_ref())
+        compiled.model.as_ref()
     };
-    let candidate_turn = executor.uses_candidate_backends(model_or_mode.as_ref())
-        && executor.includes_command(model_or_mode.as_ref());
+    let model_or_mode = executor.step_model(step.model.as_deref(), role_model);
+    let candidate_object_command =
+        executor.candidate_object_command_chain(step.model.as_deref(), role_model);
     let computer_use = step.computer_use.unwrap_or(compiled.computer_use);
 
     let commit_guard = if allow_commit {
@@ -2002,7 +2000,7 @@ pub(crate) async fn run_prompt_step(
                 cb("info", msg);
             }
         };
-        let run_future = executor.run_with_jcode_access(
+        let run_future = executor.run_with_candidate_origin(
             crate::executor::PromptRun {
                 usage: Some(crate::usage::UsageScope {
                     session_id: usage_session_id,
@@ -2030,6 +2028,7 @@ pub(crate) async fn run_prompt_step(
                 tool_policy,
             },
             sandbox_access,
+            candidate_object_command,
         );
 
         if let Some(duration) = timeout {
@@ -2048,7 +2047,7 @@ pub(crate) async fn run_prompt_step(
                             step: timeout_step_name.to_string(),
                             after_secs: duration.as_secs(),
                         };
-                        Err(if candidate_turn {
+                        Err(if candidate_object_command {
                             error.forbid_prompt_replay()
                         } else {
                             error
@@ -2062,7 +2061,7 @@ pub(crate) async fn run_prompt_step(
     };
     let prompt_result = match prompt_result {
         // A parallel parent can retry its whole block after timing out.
-        Err(error @ CruiseError::Interrupted) if candidate_turn && !console_output => {
+        Err(error @ CruiseError::Interrupted) if candidate_object_command && !console_output => {
             Err(CruiseError::PromptReplayBlocked(Box::new(error)))
         }
         result => result,
@@ -5350,6 +5349,125 @@ steps:
         assert!(result.is_ok(), "expected Ok but got: {result:?}");
         let r = result.unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(r.run, 2, "implement + done = 2 executions (no nfc retry)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_no_file_changes_marker_disables_failure() {
+        // Given: a mixed candidate chain whose selected command emits the plain-text
+        // intentional-no-change marker and writes no files.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'printf "%s\n" "NO_CHANGES_INTENTIONAL: command backend intentional no-change"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+  done:
+    command: "echo done"
+"#;
+        // When: executed without changing the workspace
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the command candidate is not rejected and the marker suppresses the failure
+        assert!(result.is_ok(), "expected Ok but got: {result:?}");
+        let result = result.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(result.run, 2, "implement + done = 2 executions");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_no_file_changes_without_declaration_fails() {
+        // Given: a mixed candidate chain whose selected command writes no files and
+        // does not declare that the no-change result was intentional.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'printf "%s\n" "done without changes"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+"#;
+        // When: executed
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the engine's workspace snapshot, not an SDK tool, detects the missing change
+        let Err(error) = result else {
+            panic!("expected StepMadeNoFileChanges")
+        };
+        assert!(
+            matches!(error, CruiseError::StepMadeNoFileChanges(_)),
+            "expected StepMadeNoFileChanges, got: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_command_candidate_file_changes_proceed() {
+        // Given: a mixed candidate chain whose selected command changes the workspace.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'touch mixed-output.txt; printf "%s\n" "changed"']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    if:
+      no-file-changes: failed
+  done:
+    command: "echo done"
+"#;
+        // When: executed
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: the file change satisfies the condition and the workflow proceeds
+        assert!(result.is_ok(), "expected Ok but got: {result:?}");
+        let result = result.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(result.run, 2, "implement + done = 2 executions");
+        assert!(dir.path().join("mixed-output.txt").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn strict_mixed_candidate_stops_before_launch_without_bubblewrap() {
+        // Given: a required mixed chain on a host where Bubblewrap cannot exist.
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let yaml = r#"
+sdk: jcode
+model:
+  - model: fixture/command
+    command: [sh, -c, 'touch strict-must-not-run']
+  - {model: fixture/sdk, sdk: jcode}
+steps:
+  implement:
+    prompt: "work"
+    require_bubblewrap: true
+"#;
+        // When: the required step is reached
+        let result = run_config_with_tracker(yaml, "", None, dir.path().to_path_buf()).await;
+        // Then: neither the command nor an unconfined SDK starts.
+        let Err(error) = result else {
+            panic!("expected strict isolation to stop the step")
+        };
+        assert!(
+            matches!(error, CruiseError::InvalidStepConfig(_)),
+            "expected InvalidStepConfig, got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("isolation unavailable on host"),
+            "{error}"
+        );
+        assert!(!dir.path().join("strict-must-not-run").exists());
     }
 
     // -- NO_CHANGES_INTENTIONAL marker: engine integration ---------------------

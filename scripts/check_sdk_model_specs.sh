@@ -34,6 +34,7 @@ source target/formal-tools/env.sh
 Q="$ROOT/tests/formal/node_modules/.bin/quint"
 MODEL=tests/formal/sdk_models.qnt
 MIXED_MODEL=tests/formal/mixed_model_backends.qnt
+ISOLATION_MODEL=tests/formal/mixed_isolation_selection.qnt
 # shellcheck disable=SC2016
 run_check versions bash -c '[[ $(node --version) == v26.13.1 ]] && node --version && java -version && java -XshowSettings:properties -version 2>&1 | grep -E "java.runtime.version = 25\\.0\\.5\\+8-LTS"'
 # Keep precise tool versions separate so each failure is visible in the receipt.
@@ -52,6 +53,9 @@ run_check quint-verify node scripts/formal/verify_quint.cjs "$Q" "$MODEL" sdk_mo
 run_check mixed-quint-typecheck "$Q" typecheck "$MIXED_MODEL"
 run_check mixed-quint-test "$Q" test "$MIXED_MODEL" --backend typescript --seed 107 --out-itf "$RUN/mixed_test_{test}_{seq}.itf.json"
 run_check mixed-quint-simulation "$Q" run --seed 107 --max-samples 300 --max-steps 18 --invariant safety --backend typescript --out-itf "$RUN/mixed_simulation_{seq}.itf.json" "$MIXED_MODEL"
+run_check mixed-isolation-quint-typecheck "$Q" typecheck "$ISOLATION_MODEL"
+run_check mixed-isolation-quint-test "$Q" test "$ISOLATION_MODEL" --backend typescript --seed 947 --out-itf "$RUN/mixed_isolation_test_{test}_{seq}.itf.json"
+run_check mixed-isolation-quint-simulation "$Q" run --seed 947 --max-samples 2000 --max-steps 16 --invariant safety --backend typescript --out-itf "$RUN/mixed_isolation_simulation_{seq}.itf.json" "$ISOLATION_MODEL"
 # Alloy 6.2.0 has NO --expect option. Its documented equivalent is expect 0/1
 # on each model command. Validate every selected result, never trust exit 0 alone.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/sdk_models.als

@@ -244,6 +244,42 @@ impl RetryPolicy {
         validate_candidate_chain(Some(&self.config), candidates)
     }
 
+    /// Validate strict-isolation candidate filtering before any backend starts.
+    ///
+    /// The original chain is checked first so existing capability and explicit-chain
+    /// rejections keep their meaning. A fallback-chain key that selects only command
+    /// candidates would silently lose its target once strict isolation removes those
+    /// candidates, so it is an explicit configuration error.
+    pub(crate) fn validate_strict_isolation_candidates(
+        &self,
+        original_candidates: &[ModelCandidate],
+    ) -> crate::error::Result<()> {
+        self.validate_candidates(original_candidates)?;
+        for key in self.config.fallback_chains.keys() {
+            let mut matches_command = false;
+            let mut matches_sdk = false;
+            for candidate in original_candidates {
+                let Some(model) = candidate.model.as_deref() else {
+                    continue;
+                };
+                if !chain_key_matches(key, &candidate.backend, model) {
+                    continue;
+                }
+                if candidate.backend.is_command() {
+                    matches_command = true;
+                } else {
+                    matches_sdk = true;
+                }
+            }
+            if matches_command && !matches_sdk {
+                return Err(crate::error::CruiseError::InvalidStepConfig(format!(
+                    "`retry.fallback_chains` key `{key}` names only command candidates, which strict isolation removes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Mark `model` as recently failed, so later turns prefer its fallbacks.
     ///
     /// Keyed by the effort-stripped reference: `provider/m:high` and
@@ -915,6 +951,23 @@ pub(crate) fn validate_candidate_chain(
         ));
     }
     Ok(())
+}
+/// Whether a fallback-chain key selects `model` on `backend`, using the same
+/// exact/base/provider-wildcard/default lookup order as [`explicit_chain`].
+fn chain_key_matches(key: &str, backend: &PromptBackend, model: &str) -> bool {
+    if key == DEFAULT_CHAIN_KEY {
+        return true;
+    }
+    let format = ModelReferenceFormat::for_backend(backend);
+    let (base, _) = ModelReferenceFormat::split(format, model);
+    if key == model || key == base {
+        return true;
+    }
+    let Some(provider) = key.strip_suffix(WILDCARD_SUFFIX) else {
+        return false;
+    };
+    base.split_once('/')
+        .is_some_and(|(candidate_provider, _)| candidate_provider == provider)
 }
 
 /// Resolve one chain entry against the failing reference.
@@ -2785,5 +2838,37 @@ mod tests {
         let config = policy(&[("test-chain-other/main", &["test-chain-other/spare"])]);
         validate_candidate_chain(Some(&config), &[command_candidate("test-chain/cli")])
             .unwrap_or_else(|error| panic!("command chain without explicit entry: {error}"));
+    }
+    #[test]
+    fn strict_validation_rejects_chain_key_naming_only_command_candidates() {
+        let policy = RetryPolicy::new(policy(&[("test-chain/*", &["test-chain/spare"])]));
+        let original = [
+            sdk_candidate("other-sdk/main"),
+            command_candidate("test-chain/cli"),
+        ];
+        let Err(error) = policy.validate_strict_isolation_candidates(&original) else {
+            panic!("a command-only fallback key must be explicit");
+        };
+        assert!(
+            matches!(error, crate::error::CruiseError::InvalidStepConfig(_)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("names only command candidates"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn strict_validation_allows_chain_key_that_also_names_an_sdk_candidate() {
+        let policy = RetryPolicy::new(policy(&[("test-chain/same", &["test-chain/spare"])]));
+        let original = [
+            sdk_candidate("other-sdk/main"),
+            command_candidate("test-chain/same"),
+            sdk_candidate("test-chain/same"),
+        ];
+        policy
+            .validate_strict_isolation_candidates(&original)
+            .unwrap_or_else(|error| panic!("shared SDK/command key must be accepted: {error}"));
     }
 }
