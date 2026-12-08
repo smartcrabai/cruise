@@ -69,8 +69,8 @@ if ((run_check_self_test == 0)); then
   for file in "${required_files[@]}"; do
     [[ -f $file ]] || missing+=("$file")
   done
-  if [[ $(node --version 2>/dev/null || true) != v26.13.1 ]]; then
-    echo 'Node.js 26.13.1 is required (the version used by CI).' >&2
+  if [[ $(node --version 2>/dev/null || true) != v26.14.0 ]]; then
+    echo 'Node.js 26.14.0 is required (the version used by CI).' >&2
     exit 2
   fi
   if ((${#missing[@]})); then

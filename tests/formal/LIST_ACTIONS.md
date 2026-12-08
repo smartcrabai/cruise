@@ -4,7 +4,7 @@ The two models specify the UI/delegation boundary: entry mode, top-level and nes
 
 ## Reproduce
 
-With Node 26.13.1, Bash, curl and Rust 1.99.1 (including rustfmt and Clippy), run from the repository root:
+With Node 26.14.0, Bash, curl and Rust 1.99.1 (including rustfmt and Clippy), run from the repository root:
 
 ```sh
 bash scripts/check_list_actions_specs.sh

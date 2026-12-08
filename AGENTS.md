@@ -1,6 +1,6 @@
 # Repository verification
 
-Use Node.js 26.13.1, Rust 1.99.1 for pinned production/specification checks, stable Rust for the main CI lint/test job, cargo-nextest 0.9.152, actionlint 1.7.7, and cargo-dist 0.31.0. The default runner fails preflight when these versions or the expected Docker workflow inputs are missing. It also requires Python 3, taplo, `bats`, `expect`, `jq`, `curl`, `tar`, `gh`, and Docker with its daemon available. `scripts/setup_formal.sh` downloads checksum-verified Java 25.0.5, Quint, Alloy, and Apalache; browser checks use the locked Playwright/Chromium versions. These setup steps need network access.
+Use Node.js 26.14.0, Rust 1.99.1 for pinned production/specification checks, stable Rust for the main CI lint/test job, cargo-nextest 0.9.152, actionlint 1.7.7, and cargo-dist 0.31.0. The default runner fails preflight when these versions or the expected Docker workflow inputs are missing. It also requires Python 3, taplo, `bats`, `expect`, `jq`, `curl`, `tar`, `gh`, and Docker with its daemon available. `scripts/setup_formal.sh` downloads checksum-verified Java 25.0.5, Quint, Alloy, and Apalache; browser checks use the locked Playwright/Chromium versions. These setup steps need network access.
 Install PyYAML in the `python3` environment so the Action configuration tests parse generated YAML. Structural checks alone are not a full run.
 
 Run `bash scripts/test_local_ci.sh` from the repository root for deterministic local verification. This is an executing run, not a dry-run: it builds the production daemon, runs the production WebUI browser contracts, and runs the real Action local-daemon E2E on Linux; on macOS that CI-gated E2E is explicitly NOT RUN.
@@ -26,7 +26,7 @@ The runner's release and Docker stages are local-only: it does not run `dist hos
 
 ## Targeted production E2E
 
-For the browser path, install Node 26.13.1, run `npm ci --prefix tests/webui --ignore-scripts`, install the locked browser with `tests/webui/node_modules/.bin/playwright install chromium`, then build and exercise the production daemon:
+For the browser path, install Node 26.14.0, run `npm ci --prefix tests/webui --ignore-scripts`, install the locked browser with `tests/webui/node_modules/.bin/playwright install chromium`, then build and exercise the production daemon:
 
 ```sh
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime

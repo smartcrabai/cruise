@@ -39,7 +39,7 @@ bash scripts/check_responsive_webui_bdd.sh
 
 - **Quint 0.33.0**, locked by `tests/formal/package-lock.json`. The verification helper invokes actual `quint verify --invariant safety --max-steps 8 --main ask_keyboard --init init --step step --backend apalache --apalache-version 0.62.1` with an isolated endpoint and logs the full argv. The random simulation is not proof. Apalache verification is bounded to eight transitions in the model.
 - **Alloy 6.2.0 / SAT4J**. The release JAR SHA-256 is `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`. The pinned CLI has no `--expect` flag: model commands declare `expect 0` for checks and `expect 1` for runs. The receipt checker fails on missing/extra commands, counterexamples or missing witnesses. The assertion scope is eight states and two request atoms; witness scopes are seven or eight states and exactly two request atoms.
-- **Temurin 25.0.5+8-LTS** and **Apalache 0.62.1** are checksum-pinned by `scripts/setup_formal.sh`; the supported local formal platforms are macOS arm64 and Linux x64. **Node 26.13.1**, **Rust 1.99.1**, **Cucumber 0.23.0** and **Playwright 1.62.1** are the shared CI pins. The browser setup installs Playwright's pinned Chromium, and Cucumber fails on skipped (including undefined) steps and assertion failures.
+- **Temurin 25.0.5+8-LTS** and **Apalache 0.62.1** are checksum-pinned by `scripts/setup_formal.sh`; the supported local formal platforms are macOS arm64 and Linux x64. **Node 26.14.0**, **Rust 1.99.1**, **Cucumber 0.23.0** and **Playwright 1.62.1** are the shared CI pins. The browser setup installs Playwright's pinned Chromium, and Cucumber fails on skipped (including undefined) steps and assertion failures.
 
 ## Local execution evidence
 

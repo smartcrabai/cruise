@@ -16,14 +16,14 @@ runs:
       if: ${{ runner.os == 'Linux' && runner.arch == 'X64' }}
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/node-v26.13.1-linux-x64.tar.xz
-        key: node-v1-${{ runner.os }}-${{ runner.arch }}-26.13.1-5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+        path: ${{ runner.temp }}/node-v26.14.0-linux-x64.tar.xz
+        key: node-v1-${{ runner.os }}-${{ runner.arch }}-26.14.0-9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
     - name: Install checksum-verified Node.js toolchain
       if: ${{ runner.os == 'Linux' && runner.arch == 'X64' }}
       shell: bash
       run: |
-        version=26.13.1
-        digest=5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+        version=26.14.0
+        digest=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
         archive="$RUNNER_TEMP/node-v$version-linux-x64.tar.xz"
         if [[ ! -f "$archive" ]] || [[ $(sha256sum "$archive" | awk '{print $1}') != "$digest" ]]; then
           rm -f "$archive"
