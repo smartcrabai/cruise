@@ -6,7 +6,7 @@ Run from the repository root:
 bash scripts/check_manager_specs.sh
 ```
 
-The runner installs the repository's checksum-pinned toolchain using `scripts/setup_formal.sh`: Node 26.13.1, Quint 0.33.0, Apalache 0.62.1, Temurin JDK 25.0.5+8, and Alloy 6.2.0. It uses Rust 1.99.1 and the locked Cargo dependencies. See the setup script for artifact digests and supported host platforms. The GitHub Actions workflow `.github/workflows/manager-specs.yml` executes the same checks on pull requests without secrets. Reports contain command lines, per-check logs and Alloy's JSON receipt in `target/formal-reports/manager.*`.
+The runner installs the repository's checksum-pinned toolchain using `scripts/setup_formal.sh`: Node 26.14.0, Quint 0.33.0, Apalache 0.62.1, Temurin JDK 25.0.5+8, and Alloy 6.2.0. It uses Rust 1.99.1 and the locked Cargo dependencies. See the setup script for artifact digests and supported host platforms. The GitHub Actions workflow `.github/workflows/manager-specs.yml` executes the same checks on pull requests without secrets. Reports contain command lines, per-check logs and Alloy's JSON receipt in `target/formal-reports/manager.*`.
 
 The Quint model is a bounded abstraction of approval authorization, asynchronous scheduling, dependency integration, verification, corrective approval, pause, and publication. Retry archives the failed verification, clears and audits the pending preview without authorizing work, and never resets the preview revision. Rejected retry preserves the state. Tests exercise retry with and without a preview, stale approval after another failure, and fresh approval at the next revision. A failed check abstracts a publication at the integrated tip in an eligible phase. The model represents saved preview identity by revision and failed publication history by a count. It does not model exact evidence payloads, ambiguous publication, integrated tip changes, or child task retries. The runner typechecks and runs the executable tests, simulates 1,000 traces with seed 20261120 and at most 20 steps, and checks `safety` with Apalache to 16 transitions, enough to reach fresh approval after retry. Simulation is not proof, and bounded verification only covers the modeled transitions within the stated bound. It is not a proof of the Rust implementation, Git, process recovery, or forge behavior.
 
@@ -62,7 +62,7 @@ Fixed the production defect in `manager_publication::retry_verification`: retry 
 
 ## Local execution, 2026-11-23: retry contract across all three specifications
 
-`bash scripts/check_manager_specs.sh` exited 0 on macOS arm64 using Node 26.13.1, Quint 0.33.0, Apalache 0.62.1, Temurin JDK 25.0.5+8, Alloy 6.2.0, Rust 1.99.1, and Cucumber 0.23.0. See `target/formal-reports/manager.BrMIN1/commands.log` for exact arguments and `quint-verify.log` for the expanded verification command. No additional production defects were found beyond the discard and revision-reuse bug fixed above.
+`bash scripts/check_manager_specs.sh` exited 0 on macOS arm64 using Node 26.14.0, Quint 0.33.0, Apalache 0.62.1, Temurin JDK 25.0.5+8, Alloy 6.2.0, Rust 1.99.1, and Cucumber 0.23.0. See `target/formal-reports/manager.BrMIN1/commands.log` for exact arguments and `quint-verify.log` for the expanded verification command. No additional production defects were found beyond the discard and revision-reuse bug fixed above.
 
 ```sh
 bash scripts/setup_formal.sh

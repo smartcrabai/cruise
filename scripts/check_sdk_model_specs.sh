@@ -36,7 +36,7 @@ MODEL=tests/formal/sdk_models.qnt
 MIXED_MODEL=tests/formal/mixed_model_backends.qnt
 ISOLATION_MODEL=tests/formal/mixed_isolation_selection.qnt
 # shellcheck disable=SC2016
-run_check versions bash -c '[[ $(node --version) == v26.13.1 ]] && node --version && java -version && java -XshowSettings:properties -version 2>&1 | grep -E "java.runtime.version = 25\\.0\\.5\\+8-LTS"'
+run_check versions bash -c '[[ $(node --version) == v26.14.0 ]] && node --version && java -version && java -XshowSettings:properties -version 2>&1 | grep -E "java.runtime.version = 25\\.0\\.5\\+8-LTS"'
 # Keep precise tool versions separate so each failure is visible in the receipt.
 run_check quint-version "$Q" --version
 run_check rust-version rustc +1.99.1 --version

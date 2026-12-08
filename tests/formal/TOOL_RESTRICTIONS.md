@@ -27,13 +27,13 @@ Cucumber scenarios are in `tests/features/tool_restrictions.feature`, definition
 
 ## Reproducible execution and pins
 
-From the repository root, with Node **26.13.1** on PATH and Rust **1.99.1** installed:
+From the repository root, with Node **26.14.0** on PATH and Rust **1.99.1** installed:
 
 ```sh
 bash scripts/check_tool_restrictions_specs.sh
 ```
 
-The suite reuses `scripts/setup_formal.sh`, `tests/formal/package.json` and the committed `package-lock.json`: Quint **0.33.0**, Node **26.13.1**, Apalache **0.62.1**, Alloy **6.2.0**, Rust **1.99.1**, and Cucumber **0.23.0**. Cucumber and tempfile are exact locked Cargo dependencies. It requires no provider CLI, provider credentials or paid inference.
+The suite reuses `scripts/setup_formal.sh`, `tests/formal/package.json` and the committed `package-lock.json`: Quint **0.33.0**, Node **26.14.0**, Apalache **0.62.1**, Alloy **6.2.0**, Rust **1.99.1**, and Cucumber **0.23.0**. Cucumber and tempfile are exact locked Cargo dependencies. It requires no provider CLI, provider credentials or paid inference.
 
 The runner captures installed versions and help for all four Quint commands plus `java -jar ... help exec`. **Alloy 6.2.0 does not have a CLI `--expect` option**. Its actual supported equivalent is `expect 0` on every assertion command and `expect 1` on each witness in the model. `--command '*'` explicitly selects all commands. The independent receipt validator rejects missing/duplicate/extra results, malformed solutions, expectation disagreement, SAT assertions or UNSAT witnesses. Its own regression tests run in this suite.
 

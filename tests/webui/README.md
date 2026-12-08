@@ -34,7 +34,7 @@ From the repository root, run `npm ci --prefix tests/webui --ignore-scripts`, `t
 
 ## Planning answer keyboard browser coverage
 
-From the repository root, with Node 26.13.1 and Rust 1.99.1:
+From the repository root, with Node 26.14.0 and Rust 1.99.1:
 
 ```sh
 npm ci --prefix tests/webui --ignore-scripts
@@ -127,7 +127,7 @@ The test saves stage success, dirty-base error, and merge success screenshots un
 
 ## Auto-requeue browser coverage
 
-With Node 26.13.1 and Rust 1.99.1, from the repository root run:
+With Node 26.14.0 and Rust 1.99.1, from the repository root run:
 
 ```sh
 npm ci --prefix tests/webui --ignore-scripts
@@ -141,7 +141,7 @@ On Linux install Chromium's system dependencies as described below. The test iso
 
 ## PR retry browser boundaries
 
-With Node 26.13.1, Rust 1.99.1, Git and the GitHub CLI installed, run from the repository root:
+With Node 26.14.0, Rust 1.99.1, Git and the GitHub CLI installed, run from the repository root:
 
 ```sh
 npm ci --prefix tests/webui --ignore-scripts
@@ -179,7 +179,7 @@ Run from the repository root:
 bash scripts/check_responsive_webui_bdd.sh
 ```
 
-Prerequisites: Rust **1.99.1** and build dependencies, Node.js **26.13.1**, npm, and Playwright's Chromium system libraries. The script runs `npm ci --prefix tests/webui --ignore-scripts`, installs the locked browser revision (including Linux system dependencies with `playwright install --with-deps chromium`), then executes `cargo +1.99.1 test --locked --all-features --test webui_responsive_bdd` and `node tests/webui/negative-controls.mjs`. Browser prerequisites are mandatory: missing Node, missing Chromium, crashes, undefined steps, pending/skipped steps, unknown bridge contracts and assertion failures all fail the suite. This explicit integration target is not silently included in ordinary `cargo test` on machines without browsers. The provider-native CI job always runs it explicitly.
+Prerequisites: Rust **1.99.1** and build dependencies, Node.js **26.14.0**, npm, and Playwright's Chromium system libraries. The script runs `npm ci --prefix tests/webui --ignore-scripts`, installs the locked browser revision (including Linux system dependencies with `playwright install --with-deps chromium`), then executes `cargo +1.99.1 test --locked --all-features --test webui_responsive_bdd` and `node tests/webui/negative-controls.mjs`. Browser prerequisites are mandatory: missing Node, missing Chromium, crashes, undefined steps, pending/skipped steps, unknown bridge contracts and assertion failures all fail the suite. This explicit integration target is not silently included in ordinary `cargo test` on machines without browsers. The provider-native CI job always runs it explicitly.
 
 The runner follows the existing `tests/*_bdd.rs` Rust Cucumber **0.23.0** convention. Rust invokes a bounded Node Playwright bridge once per scenario. Node owns the production `cruise-runtime daemon serve --port 0 --webui-dir <repo>/webui` child, parses its `cruise daemon WebUI login: ...` startup line, and navigates to that login URL first so Chromium receives the `cruise_webui` cookie before visiting pages or making WebUI requests. It gives the daemon an isolated HOME/XDG tree with persisted session/plan/log fixture inputs, then closes Chromium and the server after assertions. Cargo builds the real binary. In the Planning shortcut scenarios, Playwright holds the first answer POST and returns HTTP 500 without forwarding it. The test checks that a competing shortcut does not replay before an explicit retry, then holds that retry through another competing shortcut before forwarding it unchanged to the real daemon. In the Send recovery scenario, Playwright returns HTTP 500 without forwarding the first attempt, then forwards the retry unchanged to the real daemon. Nothing replaces HTMX, inserts synthetic template markup, or substitutes a fake DOM. The generated CSS endpoint, production TSX renderer and production JavaScript execute together. Local Playwright dependency pins and lockfile are independent of `tests/formal`. Raw HTTP clients include the same authentication cookie.
 
@@ -205,7 +205,7 @@ Negative controls first select `undefined-control.feature` through the test-only
 The browser uses reduced motion for deterministic observation, not arbitrary transition sleeps. The drawer scenario explicitly asserts that reduced-motion styling wins even while open and that the mobile header responds to dark mode. Assertions use computed layout, hit testing, native dialogs, network requests, localStorage, keyboard focus and real HTMX swaps rather than checking CSS source strings. The suite does not claim physical iOS behavior or exhaustive browser coverage.
 # Failed exec inventory boundary
 
-From the repository root, using the browser workflow's pinned Node 26.13.1 and Rust 1.99.1:
+From the repository root, using the browser workflow's pinned Node 26.14.0 and Rust 1.99.1:
 
 ```sh
 npm ci --prefix tests/webui
