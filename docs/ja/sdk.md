@@ -51,7 +51,7 @@ command 候補は既存の argv resolver を使います。`{model}` の置換�
 
 未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
 
-起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では `read-only` / `edit`、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools と command 候補の併用を拒否します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。利用可能な候補がなければ backend を起動せず停止します。
+起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では command 候補がある場合、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools との併用を引き続き拒否します。`read-only` / `edit` の prompt では command 候補を skip し、残る jcode 候補を順に使用します。残る候補がなければ backend を起動せず失敗します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。
 
 起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
@@ -113,7 +113,7 @@ workflow-level `computer_use` の既定値は `false` です。`true` にする�
 
 workflow-level `permission` の既定値は `full` です。prompt step に `permission: read-only | edit | full` を設定して上書きできます。`edit` は shell 実行を無効にしますが、直接の edit/write/patch tool は維持します。`read-only` はさらに file 変更 tool を無効にします。制限 mode では `computer_use: true` でも `macos_computer_use` を強制的に無効化し、mode 別 tool 設定を選択された `JCODE_DISABLED_TOOLS` に merge します。
 
-- Cruise は任意の CLI tool を制御できないため、`command:` backend では `read-only` と `edit` を拒否します。
+- `read-only` と `edit` は command のみの backend/候補列で拒否されます。混在列では、これらの prompt は command 候補を skip し、残る jcode 候補を順に使います。候補が残らない場合は起動せず失敗します。
 - `read-only` と `allow_commit: true` の併用は設定エラーです。`allow_commit: true` は HEAD/ref commit guard と暗黙の Git 拒否だけを解除します。明示的制限は解除せず、permission mode を広げません。
 - group call、`workflow_call`、parallel wrapper には `permission` を設定できません。内側の prompt または parallel prompt child に設定してください。read-only child が1つでもある parallel block は、read-only prompt child のみで構成する必要があります。
 - read-only step は step 実行中に workspace snapshot が変わると `ReadOnlyWorkspaceChanged` で失敗します。これは変更検出であり、OS sandbox や rollback ではありません。`.git`、`target`、`node_modules` は対象外です。

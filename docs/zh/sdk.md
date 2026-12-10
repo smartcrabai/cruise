@@ -51,7 +51,7 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 
 未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
 
-启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表会拒绝 `read-only` / `edit`、显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及 command 候选项与除 `skip_step` 以外必需 SDK tools 的组合。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。若没有可用候选项，则不启动后端并停止。
+启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表中存在 command 候选项时，仍会拒绝显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及除 `skip_step` 以外必需 SDK tools 的组合。`read-only` / `edit` 提示会跳过 command 候选项，并按顺序尝试剩余的 jcode 候选项；如果没有剩余候选项，则不会启动后端并会失败。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。
 
 启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 
@@ -110,7 +110,7 @@ jcode 子智能体模型必须解析为有效的非空模型。
 
 工作流级的 `permission` 默认为 `full`。提示步骤可以设置 `permission: read-only | edit | full` 来覆盖此默认值。`edit` 禁用 shell 执行，但保留直接编辑、写入和打补丁的工具。`read-only` 还会禁用文件修改工具。受限模式会强制关闭 `macos_computer_use`，即使设置了 `computer_use: true` 也是如此；jcode 按模式禁用的工具会合并到选定的 `JCODE_DISABLED_TOOLS` 列表中。
 
-- 使用 `command:` 后端时，会拒绝 `read-only` 和 `edit`，因为 cruise 无法控制任意 CLI 的工具。
+- 仅含 command 后端/候选项的配置会因 `read-only` 和 `edit` 而被拒绝；混合列表中的这些提示会跳过 command 候选项，并按顺序使用剩余的 jcode 候选项。若无剩余候选项，则不会启动后端并会失败。
 - 将 `read-only` 与 `allow_commit: true` 组合使用属于配置错误。`allow_commit: true` 仅移除 HEAD/ref 提交防护和隐式 Git 禁止规则，不会移除显式限制，也绝不会放宽权限模式。
 - 分组调用、`workflow_call` 或 `parallel` 包装层均不能设置 `permission`。请在内部提示步骤或并行提示子步骤上设置它。含有任何只读子步骤的并行块都只能包含只读提示子步骤。
 - `workflow_call` 被调用方的顶层 `permission` 会被忽略（采用调用方的默认值），但会保留被调用方内部的逐步骤覆盖设置。

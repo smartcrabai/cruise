@@ -18,9 +18,11 @@ Every other step field on the call site is rejected: `model`, `prompt`,
 `permission: read-only | edit | full` can be set on a `prompt` or `prompt_file`
 step (or a parallel prompt child) to override the workflow default. It is
 rejected on group calls, `workflow_call`, and parallel wrappers, and
-`read-only`/`edit` are rejected with `command:` backends. `read-only` cannot be
-combined with `allow_commit: true`, and a parallel block containing a
-read-only child may only contain read-only prompt children. Read-only is
+`read-only`/`edit` are rejected with command-only backends/chains; in a mixed
+candidate chain, these prompts skip command candidates and use remaining Jcode
+candidates in order. `read-only` cannot be combined with `allow_commit: true`,
+and a parallel block containing a read-only child may only contain read-only
+prompt children. Read-only is
 enforced by tool restrictions plus a workspace snapshot diff, not a sandbox.
 
 `disallowed_tools` accepts SDK-neutral `web`, `subagent`, `mcp`, `mcp:<name>`,

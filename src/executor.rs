@@ -23,8 +23,7 @@ use crate::cancellation::CancellationToken;
 use crate::config::ModelSpec;
 use crate::error::{CruiseError, Result};
 use crate::model_selection::{
-    ModelCandidate, ModelCandidates, PromptBackend, Sdk, SdkSessionId, resolve_candidates,
-    resolve_entry,
+    ModelCandidates, PromptBackend, Sdk, SdkSessionId, resolve_candidates, resolve_entry,
 };
 use crate::retry::{self, Failure, FallbackEngine, RetryAction, RetryPolicy, Unavailable};
 use crate::step::prompt::{
@@ -201,30 +200,33 @@ fn require_isolation(bubblewrap_probe: impl FnOnce() -> bool) -> Result<bool> {
     }
 }
 
-fn validate_new_candidates(
-    candidates: &[ModelCandidate],
+/// Validate the chain and return the candidates this request may run.
+///
+/// A command CLI manages its own tools, so a read-only/edit request skips
+/// command candidates and uses the remaining jcode candidates in order.
+fn runnable_candidates(
+    candidates: ModelCandidates,
     req: &PromptRun<'_>,
     command_alternative: CommandAlternative<'_>,
-) -> Result<()> {
+) -> Result<ModelCandidates> {
+    use crate::config::PermissionMode;
     let invalid = |index: usize, feature| {
         CruiseError::InvalidStepConfig(format!(
             "model candidate #{} uses command, which cannot honor {feature}",
             index + 1
         ))
     };
+    let skips_command = req.permission != PermissionMode::Full
+        && !matches!(
+            (req.permission, command_alternative),
+            (PermissionMode::ReadOnly, CommandAlternative::Authoring)
+        );
+    let mut skipped = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         match &candidate.backend {
+            PromptBackend::Command(_) if skips_command => skipped.push(index + 1),
             PromptBackend::Command(argv) => {
-                let unsupported = if req.permission != crate::config::PermissionMode::Full
-                    && !matches!(
-                        (req.permission, command_alternative),
-                        (
-                            crate::config::PermissionMode::ReadOnly,
-                            CommandAlternative::Authoring
-                        )
-                    ) {
-                    Some("read-only/edit permission")
-                } else if req.tool_policy.has_explicit() {
+                let unsupported = if req.tool_policy.has_explicit() {
                     Some("disallowed_tools")
                 } else if !req.mcp_servers.is_empty() {
                     Some("mcp_servers")
@@ -263,7 +265,33 @@ fn validate_new_candidates(
             }
         }
     }
-    Ok(())
+    if skipped.is_empty() {
+        return Ok(candidates);
+    }
+    let numbers = skipped
+        .iter()
+        .map(|number| format!("#{number}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mode = match req.permission {
+        PermissionMode::ReadOnly => "read-only",
+        _ => "edit",
+    };
+    if skipped.len() == candidates.len() {
+        let step = req.usage.and_then(|usage| usage.step).unwrap_or("prompt");
+        return Err(CruiseError::InvalidStepConfig(format!(
+            "step '{step}' requires {mode} permission, but every model candidate ({numbers}) uses command, which cannot honor it; add a jcode candidate"
+        )));
+    }
+    if let Some(notice) = req.on_notice {
+        notice(&format!(
+            "skipping command model candidate(s) {numbers}: command cannot honor {mode} permission"
+        ));
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| !candidate.backend.is_command())
+        .collect())
 }
 
 /// Prompt-execution backend.
@@ -322,7 +350,7 @@ impl Executor {
         matches!(self, Executor::Jcode)
     }
 
-    fn default_backend(&self) -> PromptBackend {
+    pub(crate) fn default_backend(&self) -> PromptBackend {
         match self {
             Self::Command { command } => PromptBackend::Command(Arc::from(command.as_slice())),
             _ => Sdk::Jcode.into(),
@@ -490,7 +518,7 @@ impl Executor {
         let candidates = has_candidate_backends
             .then(|| resolve_candidates(req.model, self.default_backend()))
             .map(|candidates| {
-                validate_new_candidates(&candidates, &req, command_alternative)?;
+                let candidates = runnable_candidates(candidates, &req, command_alternative)?;
                 isolatable_candidates(candidates, strict_isolation)
             })
             .transpose()?;

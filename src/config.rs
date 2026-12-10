@@ -2454,6 +2454,22 @@ fn step_includes_command(
     executor.step_includes_command(step.model.as_deref(), model)
 }
 
+/// Whether no effective model candidate of `step` runs on jcode.
+fn step_is_command_only(
+    config: &WorkflowConfig,
+    executor: &crate::executor::Executor,
+    step: &StepConfig,
+) -> bool {
+    crate::model_selection::resolve_candidates(
+        executor
+            .step_model(step.model.as_deref(), config.model.as_ref())
+            .as_ref(),
+        executor.default_backend(),
+    )
+    .iter()
+    .all(|candidate| candidate.backend.is_command())
+}
+
 /// Validate that computer-use settings target prompt turns on the jcode backend.
 ///
 /// # Errors
@@ -2652,9 +2668,9 @@ fn validate_permission(config: &WorkflowConfig) -> crate::error::Result<()> {
         if mode == PermissionMode::Full {
             return Ok(());
         }
-        if step_includes_command(config, &executor, step) {
+        if step_is_command_only(config, &executor, step) {
             return Err(CruiseError::InvalidStepConfig(format!(
-                "step '{name}' uses permission {mode:?} on the command backend, which cannot restrict a CLI's tools; use permission: full"
+                "step '{name}' uses permission {mode:?}, but every model candidate uses the command backend, which cannot restrict a CLI's tools; add a jcode candidate or use permission: full"
             )));
         }
         if mode == PermissionMode::ReadOnly && step.allow_commit {
@@ -9015,6 +9031,20 @@ steps:
         assert_permission_invalid(
             "command: [echo]\nsteps:\n  a:\n    prompt: hi\nafter-pr:\n  p:\n    prompt: hi\n    permission: edit\n",
             &[],
+        );
+    }
+
+    #[test]
+    fn test_permission_mixed_chain_needs_one_jcode_candidate() {
+        let chain = |second: &str| {
+            format!(
+                "model:\n  - {{model: cli, command: [echo]}}\n  - {second}\nsteps:\n  review:\n    prompt: hi\n    permission: read-only\n"
+            )
+        };
+        assert_permission_valid(&chain("{model: test/sdk, sdk: jcode}"));
+        assert_permission_invalid(
+            &chain("{model: cli-2, command: [echo]}"),
+            &["step 'review'", "every model candidate"],
         );
     }
 
