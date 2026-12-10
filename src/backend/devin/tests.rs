@@ -354,6 +354,25 @@ fn the_observed_model_and_thought_level_split_passes_the_gate_from_the_latest_se
     );
 }
 
+/// `observed` options with the speed selector rewritten: custom value order and
+/// current value, to prove the gate compares the value identity, never position.
+fn with_speed(mut options: Value, values: &[&str], current: &str) -> Value {
+    if let Some(entries) = options.as_array_mut() {
+        for entry in entries.iter_mut() {
+            if entry["id"] == "speed" {
+                entry["currentValue"] = json!(current);
+                entry["options"] = json!(
+                    values
+                        .iter()
+                        .map(|value| json!({"value": value, "name": value}))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    options
+}
+
 #[test]
 fn other_or_unknown_model_settings_stop_before_any_prompt() {
     let observed = fake_acp::observed_config_options;
@@ -384,6 +403,23 @@ fn other_or_unknown_model_settings_stop_before_any_prompt() {
             observed("swe-2-1-ultrafast-medium", "max", "standard"),
         ),
         ("swe-2-1-max", observed("swe-2-1-medium", "max", "fast")),
+        (
+            "swe-2-1-max",
+            // Fast first in the list: position must not prove normality.
+            with_speed(
+                observed("swe-2-1-medium", "max", "fast"),
+                &["fast", "standard"],
+                "fast",
+            ),
+        ),
+        (
+            "swe-2-1-max",
+            with_speed(
+                observed("swe-2-1-medium", "max", "fast"),
+                &["balanced", "standard"],
+                "balanced",
+            ),
+        ),
         ("swe-2-1-max", without_level),
         ("swe-2-1-max", duplicate_model),
         ("swe-2-1-max", Value::Null),
@@ -467,6 +503,48 @@ fn model_gate_matches_family_and_level_exactly() {
         )
         .is_err()
     );
+    // Speed is matched by the measured normal id `standard`, never by position:
+    // `standard` passes even when listed last, anything else fails even when first.
+    assert!(
+        check_model(
+            &with_speed(options.clone(), &["fast", "standard"], "standard"),
+            "swe-2-1-max"
+        )
+        .is_ok()
+    );
+    assert!(
+        check_model(
+            &with_speed(options.clone(), &["fast", "standard"], "fast"),
+            "swe-2-1-max"
+        )
+        .is_err()
+    );
+    assert!(
+        check_model(
+            &with_speed(options.clone(), &["balanced"], "balanced"),
+            "swe-2-1-max"
+        )
+        .is_err()
+    );
+    // A boolean speed selector keeps its evidence: false is the normal setting.
+    let boolean_speed = |fast: bool| {
+        let mut options = observed("swe-2-1-medium", "max", "standard");
+        if let Some(entries) = options.as_array_mut() {
+            for entry in entries.iter_mut() {
+                if entry["id"] == "speed" {
+                    entry["type"] = json!("boolean");
+                    entry["currentValue"] = json!(fast);
+                    entry
+                        .as_object_mut()
+                        .unwrap_or_else(|| panic!("speed"))
+                        .remove("options");
+                }
+            }
+        }
+        options
+    };
+    assert!(check_model(&boolean_speed(false), "swe-2-1-max").is_ok());
+    assert!(check_model(&boolean_speed(true), "swe-2-1-max").is_err());
 }
 
 #[test]

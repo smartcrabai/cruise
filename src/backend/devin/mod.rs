@@ -999,9 +999,10 @@ fn split_level<'a, 'b>(id: &'a str, levels: &[&'b str]) -> (&'a str, Option<&'b 
 /// (the family plus a level suffix, e.g. `swe-2-1-medium`) and `thought_level`
 /// (e.g. `max`). A trailing `-<level>` counts as a level only when it is one of
 /// the session's `thought_level` values, so the family must match exactly and a
-/// requested level must be the session's current level. A speed selector must
-/// stay on its first (slowest) value. Missing, ambiguous, or conflicting
-/// settings fail closed.
+/// requested level must be the session's current level. A speed selector must be
+/// `standard`, the normal-speed id a measured session reported; the value order
+/// is only a SHOULD in ACP, so position proves nothing. Missing, ambiguous, or
+/// conflicting settings fail closed.
 fn check_model(options: &Value, requested: &str) -> std::result::Result<(), String> {
     let options = options
         .as_array()
@@ -1025,8 +1026,7 @@ fn check_model(options: &Value, requested: &str) -> std::result::Result<(), Stri
     {
         None => true,
         Some(option) if option["type"] == "boolean" => option["currentValue"] == false,
-        Some(_) => selector(options, "speed")?
-            .is_some_and(|speed| speed.values.first() == Some(&speed.current)),
+        Some(_) => selector(options, "speed")?.is_some_and(|speed| speed.current == "standard"),
     };
     if wanted_family == family && level_matches && speed_standard {
         return Ok(());
@@ -1038,7 +1038,7 @@ fn check_model(options: &Value, requested: &str) -> std::result::Result<(), Stri
         if speed_standard {
             ""
         } else {
-            " and a faster speed is selected"
+            " and the speed is not `standard`"
         }
     ))
 }
