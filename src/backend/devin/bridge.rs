@@ -199,6 +199,15 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
+        // Register the stream before its thread runs: `shutdown` joins this
+        // loop first, so every accepted connection is closable by then.
+        if let Ok(clone) = stream.try_clone() {
+            shared
+                .connections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(clone);
+        }
         let conn_shared = Arc::clone(shared);
         let spawned = std::thread::Builder::new()
             .name("devin-tool-bridge-conn".to_string())
@@ -227,13 +236,6 @@ fn token_matches(presented: &[u8], expected: &[u8]) -> bool {
 /// `shared.connections` for [`ToolBridge::stop`], and a merely dropped socket
 /// would look open to the peer forever.
 fn handle_connection(stream: &TcpStream, shared: &Arc<Shared>) {
-    if let Ok(clone) = stream.try_clone() {
-        shared
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(clone);
-    }
     let mut reader = BufReader::new(stream);
     let mut writer = stream;
     run_connection(&mut reader, &mut writer, shared);
