@@ -25,7 +25,7 @@ cruise は次の順序でワークフロー設定を解決します。
 
    `refactor` は、リポジトリに既にあるステージ済み・未ステージ・未追跡の変更に加え、信頼できる base/merge-base が利用できる場合はタスクブランチとの差分を起点にします。変更範囲はその差分と必要な呼び出し元・依存関係に限定されます。差分がない場合はリポジトリ全体が対象です。既存の作業は保持され、無関係な編集を reset、stash、revert しません。
 
-   `research` workflow と `security` の inventory/audit/triage フェーズには読み取り専用の SDK permission が必要です。workflow と適用される user/project default の解決後に `command:` も `sdk:` も残らない場合、Cruise は既定の `sdk: jcode` を使います。`command:` backend は読み取り専用に制限できず、制限付き permission step では拒否されます。
+   `research` workflow と `security` の inventory/audit/triage フェーズには読み取り専用の SDK permission が必要です。workflow と適用される user/project default の解決後に `command:` も `sdk:` も残らない場合、Cruise は既定の `sdk: jcode` を使います。`command:` のみの backend/候補列は制限付き permission step で拒否されますが、混在列では制限付き prompt が `command:` 候補を skip し、残る `jcode` 候補を順に使います。
 
    対話 selector（CLI、WebUI）は組み込みやその他の候補をカテゴリ別に表示します。設定ファイルがない非対話解決では `tdd` が使われます。
 

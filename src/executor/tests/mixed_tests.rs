@@ -147,7 +147,6 @@ async fn mixed_start_skips_command_window_without_disabling_same_named_sdk() {
 
 #[tokio::test]
 async fn mixed_preflight_rejects_disabled_command_under_effective_restrictions() {
-    use crate::config::PermissionMode;
     let spec = disabled_window_spec(json!([
         {"model": "disabled-sdk", "disabled_during": ["00:00-24:00"]},
         {"model": "disabled-cli", "command": ["must-not-start"], "disabled_during": ["00:00-24:00"]}
@@ -161,18 +160,10 @@ async fn mixed_preflight_rejects_disabled_command_under_effective_restrictions()
             ..Default::default()
         },
     );
-    for feature in [
-        "read-only",
-        "edit",
-        "disallowed_tools",
-        "mcp_servers",
-        "computer_use",
-    ] {
+    for feature in ["disallowed_tools", "mcp_servers", "computer_use"] {
         let mut req = base_req(&env);
         req.model = Some(&spec);
         match feature {
-            "read-only" => req.permission = PermissionMode::ReadOnly,
-            "edit" => req.permission = PermissionMode::Edit,
             "disallowed_tools" => req.tool_policy.deny_web = true,
             "mcp_servers" => req.mcp_servers = &mcp_servers,
             "computer_use" => req.computer_use = true,
@@ -186,6 +177,103 @@ async fn mixed_preflight_rejects_disabled_command_under_effective_restrictions()
             "{error}"
         );
         assert!(error.to_string().contains(feature), "{error}");
+    }
+}
+
+#[test]
+fn restricted_permission_skips_command_candidates_in_order() {
+    use crate::config::PermissionMode;
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["must-not-start"]},
+        {"model": "skip/first", "sdk": "jcode"},
+        {"model": "cli-2", "command": ["must-not-start"]},
+        {"model": "skip/second", "sdk": "jcode"}
+    ]));
+    let env = HashMap::new();
+    for permission in [PermissionMode::ReadOnly, PermissionMode::Edit] {
+        let notices = std::sync::Mutex::new(Vec::new());
+        let on_notice = |notice: &str| {
+            notices
+                .lock()
+                .unwrap_or_else(|error| panic!("{error}"))
+                .push(notice.to_owned());
+        };
+        let mut req = base_req(&env);
+        req.model = Some(&spec);
+        req.permission = permission;
+        req.on_notice = Some(&on_notice);
+        let candidates = runnable_candidates(
+            resolve_candidates(Some(&spec), Sdk::Jcode),
+            &req,
+            CommandAlternative::None,
+        )
+        .unwrap_or_else(|error| panic!("{permission:?}: {error}"));
+        let models = candidates
+            .iter()
+            .map(|candidate| (candidate.backend.is_command(), candidate.model.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            models,
+            [(false, Some("skip/first")), (false, Some("skip/second"))]
+        );
+        let notices = notices
+            .into_inner()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("#1, #3"), "{notices:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restricted_permission_never_starts_a_leading_command_candidate() {
+    use crate::config::PermissionMode;
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]},
+        {"model": "skip-window/sdk", "sdk": "jcode", "disabled_during": ["00:00-24:00"]}
+    ]));
+    let env = HashMap::new();
+    for permission in [PermissionMode::ReadOnly, PermissionMode::Edit] {
+        let mut req = base_req(&env);
+        req.model = Some(&spec);
+        req.permission = permission;
+        req.working_dir = Some(temp.path());
+        // The only jcode candidate is window-blocked, so no backend starts.
+        let Err(error) = Executor::Jcode.run(req).await else {
+            panic!("{permission:?}: a window-blocked jcode candidate cannot run");
+        };
+        assert!(!error.to_string().contains("cannot honor"), "{error}");
+        assert!(!temp.path().join("invoked").exists());
+    }
+}
+
+#[test]
+fn restricted_permission_rejects_command_only_chain_with_step_and_candidates() {
+    use crate::config::PermissionMode;
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["must-not-start"]},
+        {"model": "cli-2", "command": ["must-not-start"]}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.permission = PermissionMode::ReadOnly;
+    req.usage = Some(crate::usage::UsageScope {
+        session_id: None,
+        step: Some("quint-draft"),
+        purpose: crate::usage::UsagePurpose::WorkflowStep,
+    });
+    let Err(error) = runnable_candidates(
+        resolve_candidates(Some(&spec), Sdk::Jcode),
+        &req,
+        CommandAlternative::None,
+    ) else {
+        panic!("a command-only chain cannot honor read-only");
+    };
+    let message = error.to_string();
+    for fragment in ["step 'quint-draft'", "read-only", "#1, #2"] {
+        assert!(message.contains(fragment), "{fragment:?} in {message}");
     }
 }
 

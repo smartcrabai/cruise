@@ -27,7 +27,7 @@ cruise resolves the workflow config as follows:
 
    `refactor` starts from the repository's existing staged, unstaged, and untracked changes plus task-branch changes against a trustworthy base/merge-base when available. It limits changes to that diff and necessary callers/dependencies; with no diff, it scopes to the whole repository. Existing work is preserved and unrelated edits are not reset, stashed, or reverted.
 
-   The research workflow and security inventory/audit/triage phases require SDK permissions for read-only work. When neither `command:` nor `sdk:` remains set after workflow and applicable user/project defaults are resolved, Cruise uses its default `sdk: jcode`; a `command:` backend cannot be confined to read-only mode and is rejected for restricted-permission steps.
+   The research workflow and security inventory/audit/triage phases require SDK permissions for read-only work. When neither `command:` nor `sdk:` remains set after workflow and applicable user/project defaults are resolved, Cruise uses its default `sdk: jcode`; command-only backends/chains are rejected for restricted-permission steps, while mixed chains skip `command:` candidates and use the remaining `jcode` candidates in order.
 
    Interactive selectors (CLI and WebUI) organize built-ins and other candidates into categories. Non-interactive resolution with no config file uses `tdd`.
 
