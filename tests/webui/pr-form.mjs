@@ -14,6 +14,31 @@ const env = { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: join(root, 'c
   CRUISE_DISABLE_NOTIFICATIONS: '1', CRUISE_DISABLE_HERDR: '1', NO_COLOR: '1',
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' };
 let server, closed, browser, logs = '';
+const htmxDebounceMs = 350;
+const installHtmxActivityTracking = page => page.addInitScript(() => {
+  window.__cruiseHtmxActivity = { pending: 0, idleSince: 0 };
+  document.addEventListener('htmx:before:request', () => {
+    window.__cruiseHtmxActivity.pending += 1;
+    window.__cruiseHtmxActivity.idleSince = 0;
+  });
+  document.addEventListener('htmx:finally:request', () => {
+    window.__cruiseHtmxActivity.pending = Math.max(0, window.__cruiseHtmxActivity.pending - 1);
+    window.__cruiseHtmxActivity.idleSince = 0;
+  });
+});
+// Debounced config/step-tree refreshes swap in new action buttons that are
+// visible and enabled before HTMX processes them, so a click in that window
+// sends nothing. Wait for a full debounce window without HTMX request activity.
+const waitForHtmxToSettle = page => page.waitForFunction(quietMs => {
+  const activity = window.__cruiseHtmxActivity;
+  if (!activity) return false;
+  if (activity.pending !== 0) {
+    activity.idleSince = 0;
+    return false;
+  }
+  if (!activity.idleSince) activity.idleSince = Date.now();
+  return Date.now() - activity.idleSince >= quietMs;
+}, htmxDebounceMs + 100, { polling: 50 });
 const watchdog = setTimeout(() => { console.error('PR form browser watchdog expired', logs); server?.kill('SIGKILL'); process.exit(1); }, 90000);
 try {
   await mkdir(output, { recursive: true });
@@ -34,6 +59,7 @@ try {
   browser = await chromium.launch({ headless: true, env: browserEnv });
   console.log(`Chromium ${browser.version()}`);
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+  await installHtmxActivityTracking(page);
   await loginWebUi(page, loginUrl);
   page.setDefaultTimeout(10000);
   const errors = [];
@@ -69,6 +95,7 @@ try {
   // validation, so it exercises the server's u64 boundary without forge access.
   for (const value of ['0', '18446744073709551616']) {
     await pr.fill(value);
+    await waitForHtmxToSettle(page);
     const response = page.waitForResponse(r => r.url().endsWith('/webui/sessions/draft') && r.request().method() === 'POST');
     await page.getByRole('button', { name: 'Create draft' }).click();
     const result = await response;
@@ -90,6 +117,7 @@ try {
   await page.locator('input[name="skipPlanning"]').check();
   await page.screenshot({ path: join(output, 'directory-after-invalid-pr.png'), fullPage: true });
   const valid = await page.locator('#new-session-form').evaluate(form => form.checkValidity());
+  await waitForHtmxToSettle(page);
   await page.getByRole('button', { name: 'Create & plan' }).click();
   assert.equal(valid, true,
     'hidden invalid PR input must not block a directory session');
