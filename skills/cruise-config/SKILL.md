@@ -3,7 +3,7 @@ name: cruise-config
 description: Use when creating or editing a cruise YAML config file (cruise.yaml / .cruise.yaml). Covers inline and file-backed prompt steps (`prompt` / `prompt_file`), parallel prompt/command blocks, variables, flow control, groups, after-pr, and validation rules — full spec is split across reference docs.
 ---
 
-cruise is a YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary and only SDK backend (`sdk: jcode`); custom CLI commands remain available through `command:`. Ordered `model` and `plan_model` candidate arrays can also mix SDK and command backends. This skill documents the config file format.
+cruise is a YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary SDK backend and Devin CLI over ACP as an additional SDK backend; custom CLI commands remain available through `command:`. Ordered `model` and `plan_model` candidate arrays can mix jcode, devin, and command backends. This skill documents the config file format.
 
 Workflow composition keeps string `workflow_call` references and supports required
 callee `inputs` with string-valued caller `with` mappings. See
@@ -63,7 +63,7 @@ model reference; project defaults are never auto-created. External
 
 `cruise manager` ignores workflow discovery, `-c`, and `CRUISE_CONFIG`. Its conversation and child sessions resolve `builtin:tdd` with user/project `default.yaml` and overrides from the daemon environment; the CLI does not forward its `CRUISE_*` overrides to Manager. Conversation requires `sdk: jcode` (not `command:`) and a `plan_model` or `model`. Each proposal freezes the resolved child workflow with `create_pr`, `cleanup_after_pr`, and `force_exec` off and the after-PR steps and `after_pr`/`merge` flags removed. To change Manager children, edit `default.yaml` (or the daemon environment) and request a new proposal; project workflow YAML has no effect.
 
-For a jcode-only read-only second opinion, use a top-level `advisor: true` prompt with an `output_file`. See [Advisor steps](references/sdk.md#advisor-steps) for model precedence, fresh artifacts, and fatal guard failures. `builtin:tdd` already provides an opt-in `advisor` flag.
+For an SDK-backed read-only second opinion, use a top-level `advisor: true` prompt with an `output_file`. See [Advisor steps](references/sdk.md#advisor-steps) for model precedence, fresh artifacts, and fatal guard failures. Devin CLI over ACP is supported as well; see [its SDK reference](../../docs/en/sdk.md#sdk-devin). `builtin:tdd` already provides an opt-in `advisor` flag.
 
 ## Minimal config
 
@@ -76,7 +76,7 @@ steps:
     prompt: "{input}"
 ```
 
-Or with the only SDK backend instead of an external command (see [references/sdk.md](references/sdk.md)) — `sdk: jcode` (the default; uses jcode-sdk and requires a compatible jcode CLI for its API bridge):
+Or with an SDK backend instead of an external command (see [references/sdk.md](references/sdk.md)) — `sdk: jcode` (the default; uses jcode-sdk and requires a compatible jcode CLI for its API bridge) or `sdk: devin` (see [Devin CLI over ACP](../../docs/en/sdk.md#sdk-devin)):
 
 ```yaml
 sdk: jcode
@@ -93,7 +93,7 @@ The full spec is split into the files below. Load only the sections you need.
 | Doc | Contents |
 |-----|----------|
 | [references/top-level.md](references/top-level.md) | Top-level structure, `command` and `{model}`, `sdk`, `description`, language settings (`languages.pr` / `languages.plan`, deprecated fields, and locale inference), `cleanup_after_pr`, workflow-only `create_pr`, `commit_message_template`, `pr_body_template`, `force_exec`, hot-reload, rate-limit retry |
-| [references/sdk.md](references/sdk.md) | jcode SDK (default, requires jcode CLI v0.88.0+); model references, session tools, workflow-level MCP servers, and differences from command mode |
+| [references/sdk.md](references/sdk.md) | jcode SDK (default, requires jcode CLI v0.88.0+) and Devin CLI over ACP; model references, session tools, workflow-level MCP servers, and differences from command mode |
 | [references/steps.md](references/steps.md) | Step types and file-backed prompts: prompt, `prompt_file`, `output_file`, `quality_gates`, command, option, parallel, `github-review` (after-pr only); child restrictions, `instruction`, `timeout` |
 | [references/variables.md](references/variables.md) | Template variables: `{input}`, `{prev.*}`, `{plan}`, `{file:...}`, `{plan.language}`, `{pr.*}` |
 | [references/flow-control.md](references/flow-control.md) | `next` / `skip` / `when.exists` / `if.file-changed` / `if.head-changed` / `if.no-file-changes` / `if.fail` / `quality_gates` / `timeout` / migration from the removed `fail-if-no-file-changes` |
@@ -109,7 +109,7 @@ The full spec is split into the files below. Load only the sections you need.
 
 After writing or editing a config, verify each of the following:
 
-1. **Required fields**: is `steps` present? `command` and `sdk` must not both be set (a validation error); when neither remains set in the resolved workflow after applicable `default.yaml` layers are applied, the default `jcode` backend runs. When `sdk` is set, is it `jcode`? (Any other value is a validation error.)
+1. **Required fields**: is `steps` present? `command` and `sdk` must not both be set (a validation error); when neither remains set in the resolved workflow after applicable `default.yaml` layers are applied, the default `jcode` backend runs. When `sdk` is set, is it `jcode` or `devin`? (Any other value produces `unsupported SDK "{value}"; only "jcode" and "devin" are supported`.)
 2. **Step type uniqueness**: each executable step holds one of `prompt` / `prompt_file` / `command` / `option` / `parallel` (pure `group` and `workflow_call` call sites hold none of these). Parallel children must be prompt/command steps; apply the parent and child restrictions in [references/steps.md](references/steps.md#parallel-step). Use `prompt_file` for long prompts; relative paths are resolved relative to the configuration file (or the called workflow's directory).
 3. **Variable availability**: when referencing `{prev.*}`, does the previous step produce that output? `{plan}` is set by both `cruise run` and `cruise exec` (exec points it at an empty `plan.md` placeholder); `{pr.*}` is only available inside `after-pr`. Literal braces must be escaped Rust-`format!`-style (`{{` / `}}`) — an unescaped `{`/`}` that isn't a valid variable reference is a validation error, not passed through literally.
 4. **`next:` targets**: do referenced step names exist (no typos)?

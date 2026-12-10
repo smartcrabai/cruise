@@ -1,6 +1,6 @@
-# SDK backend: `sdk: jcode`
+# SDK backends: `sdk: jcode` and `sdk: devin`
 
-Setting the top-level `sdk` field selects the jcode SDK instead of the classic external `command` backend. `command` and `sdk` are mutually exclusive; when neither remains set after applicable `default.yaml` layers, prompts use the fallback `jcode` backend. The only supported SDK value is `"jcode"`. Any other value fails with `unsupported SDK "{value}"; only "jcode" is supported`, substituting the rejected value.
+Setting the top-level `sdk` field selects an SDK backend instead of the classic external `command` backend. `command` and `sdk` are mutually exclusive; when neither remains set after applicable `default.yaml` layers, prompts use the fallback `jcode` backend. The supported SDK values are `"jcode"` and `"devin"`. Any other value fails with `unsupported SDK "{value}"; only "jcode" and "devin" are supported`, substituting the rejected value. For Devin CLI behavior, see [Devin CLI over ACP](../../../docs/en/sdk.md#sdk-devin).
 
 ```yaml
 sdk: jcode
@@ -19,7 +19,7 @@ steps:
 
 - Both `command` and `sdk` set → validation error.
 - Neither remains set in the resolved workflow after applicable `default.yaml` layers are applied → valid: prompts run on the **fallback `jcode` backend**. An empty `command` array counts as "not set", so an `sdk`-only config is valid.
-- `sdk` set to anything other than `jcode` → validation error: `unsupported SDK "{value}"; only "jcode" is supported`, substituting the rejected value.
+- `sdk` set to anything other than `jcode` or `devin` → validation error: `unsupported SDK "{value}"; only "jcode" and "devin" are supported`, substituting the rejected value.
 
 ## Model fields are plain model references
 
@@ -32,26 +32,26 @@ model:
   - model: external-model
     command: [llm-cli, --model, '{model}']
     disabled_during: ['mon-fri 01:00-04:00 UTC']
-  - {model: provider-b/spare, sdk: jcode}
+  - {model: provider-b/spare, sdk: devin}
 ```
 
-Candidate objects are array-only and require a nonblank `model`. They accept optional `sdk: jcode`, `command`, and `disabled_during`; `sdk` and `command` are mutually exclusive, unknown keys and `null` are rejected. Without either backend key, a candidate inherits the effective top-level backend (`command`, `sdk`, or the default Jcode backend); candidates never inherit a backend from the preceding entry. The same shape applies to workflow YAML, application `config.json` / `config.yaml`, and layered `default.yaml`; `planModel` is an application-config alias.
+Candidate objects are array-only and require a nonblank `model`. They accept optional `sdk: jcode`, `sdk: devin`, `command`, and `disabled_during`; `sdk` and `command` are mutually exclusive, unknown keys and `null` are rejected. Without either backend key, a candidate inherits the effective top-level backend (`command`, `sdk`, or the default Jcode backend); candidates never inherit a backend from the preceding entry. The same shape applies to workflow YAML, application `config.json` / `config.yaml`, and layered `default.yaml`; `planModel` is an application-config alias. See [Devin CLI over ACP](../../../docs/en/sdk.md#sdk-devin) for Devin's supported capabilities and limitations.
 
-Legacy scalar models and all-string model lists under a top-level `command` retain their prior behavior (the list uses only its first entry and the existing same-model rate-limit retry). A model list containing candidate objects uses ordered candidate selection, including for command candidates. Plain strings in that list inherit the top-level backend. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace whole lists; `CRUISE_SDK` and `CRUISE_COMMAND` select only the backend inherited by candidates without an explicit backend. `retry.fallback_chains` remains the string DSL; an applicable explicit chain alongside command candidates is an error, not an implicit discard. Candidate identity and cooldown are backend-specific: Jcode uses its model reference without effort; command uses the configured argv and exact model string. Candidate argv is not included in diagnostics or telemetry. Cooldown remains process-local and 30 minutes.
+Legacy scalar models and all-string model lists under a top-level `command` retain their prior behavior (the list uses only its first entry and the existing same-model rate-limit retry). A model list containing candidate objects uses ordered candidate selection, including for command and SDK candidates. Plain strings in that list inherit the top-level backend. `CRUISE_MODEL` and `CRUISE_PLAN_MODEL` replace whole lists; `CRUISE_SDK` and `CRUISE_COMMAND` select only the backend inherited by candidates without an explicit backend. `retry.fallback_chains` remains the string DSL; an applicable explicit chain alongside command candidates is an error, not an implicit discard. Candidate identity and cooldown are backend-specific: Jcode uses its model reference without effort; Devin uses the exact model string; command uses the configured argv and exact model string. Candidate argv is not included in diagnostics or telemetry. Cooldown remains process-local and 30 minutes.
 
-Before launching, Cruise validates every candidate in the selected chain even if a window or cooldown would skip it. Mixed chains still reject unsupported restrictions or capabilities, including explicit tool denials, advisor/MCP/computer use, subagent models, and required SDK tools other than `skip_step` with command candidates. `read-only`/`edit` prompts skip command candidates and use the remaining Jcode candidates in order; if none remain, the prompt fails without launching a backend. `if.no-file-changes` is host-checked for every backend; SDK attempts may use `skip_step`, while command candidates use the `NO_CHANGES_INTENTIONAL:` output marker. An unavailable chain stops without launching a backend.
+Before launching, Cruise validates every candidate in the selected chain even if a window or cooldown would skip it. Mixed chains still reject unsupported restrictions or capabilities, including explicit tool denials, advisor/MCP/computer use, subagent models, and required SDK tools other than `skip_step` with command candidates. `read-only`/`edit` prompts skip command candidates and use the remaining Jcode or Devin candidates in order; if none remain, the prompt fails without launching a backend. Devin supports `read-only`/`edit`, explicit `disallowed_tools`, advisor steps, workflow `mcp_servers`, and interactive planning; it does not support computer use or `subagent_model`. `if.no-file-changes` is host-checked for every backend; SDK attempts may use `skip_step`, while command candidates use the `NO_CHANGES_INTENTIONAL:` output marker. An unavailable chain stops without launching a backend.
 
 In mixed mode, switching requires retry budget and proof that the previous attempt ended before sending the prompt or causing effects. Jcode can switch after a worker spawn `WouldBlock`, or a timeout or disconnect while creating a fresh session if cleanup succeeded. A command can switch after spawn `WouldBlock` on Unix, where the child never started. A process exit with empty stdout and `429` in stderr does not qualify. Authentication or permission errors, cancellation, output, observed effects, and uncertain send or cleanup stop with the original error rather than starting another attempt.
 Legacy SDK-only and pure-command paths retain their prior retry behavior; a resumed SDK attempt is never replayed or switched.
 
-`require_bubblewrap: true` makes a candidate-object chain strict when its effective candidates after `steps.*.model` resolution include a command backend. Cruise validates the original chain first, then removes command candidates; if no jcode candidate remains, the step is an `InvalidStepConfig` before launch. On Linux with working Bubblewrap the remaining jcode candidates run isolated. On macOS or any host where the probe fails, the step stops with the isolation reason before any backend starts — it does not warn and run unconfined — and isolation initialization failure stops without switching candidates. SDK-only chains, legacy scalar single-command use, and a non-matching override narrowed to one jcode model keep the lenient warning fallback; `CRUISE_JCODE_BUBBLEWRAP=1` alone never selects the strict path. Built-in after-PR conflict/CI/review steps use `require_bubblewrap: true`, so on macOS a run can create the PR and then stop at the first required follow-up step; unreachable flag-off after-PR steps do not reject the workflow. A `retry.fallback_chains` key naming only command candidates is an explicit error in a strict step.
+`require_bubblewrap: true` makes a candidate-object chain strict when its effective candidates after `steps.*.model` resolution include a command or devin backend. Cruise validates the original chain first, then removes command and devin candidates; if no jcode candidate remains, the step is an `InvalidStepConfig` before launch. On Linux with working Bubblewrap the remaining jcode candidates run isolated. On macOS or any host where the probe fails, the step stops with the isolation reason before any backend starts — it does not warn and run unconfined — and isolation initialization failure stops without switching candidates. SDK-only chains, legacy scalar single-command use, and a non-matching override narrowed to one jcode model keep the lenient warning fallback; `CRUISE_JCODE_BUBBLEWRAP=1` alone never selects the strict path. Built-in after-PR conflict/CI/review steps use `require_bubblewrap: true`, so on macOS a run can create the PR and then stop at the first required follow-up step; unreachable flag-off after-PR steps do not reject the workflow. A `retry.fallback_chains` key naming only command or devin candidates is an explicit error in a strict step.
 
 Resume uses the existing SDK-owned session ID only for an SDK-only chain; a resumed attempt never switches candidates. Ask, planning tools, and SDK IDs are not passed to command candidates. `steps.*.model` remains a string; it inherits the candidate list only when its first model/backend identity matches the effective top-level backend, otherwise it becomes one candidate on that top-level backend. `plan_model` unset or empty inherits the `model` list. `advisor_model` and `subagent_model` do not gain candidate-object syntax.
 
 ### User-declared unavailable windows
 
 `disabled_during` may be used on any model-array candidate object to declare
-unavailable windows. Candidate objects may also select `sdk: jcode` or a
+unavailable windows. Candidate objects may also select `sdk: jcode`, `sdk: devin`, or a
 `command` argv; see the mixed-backend contract above.
 
 ```yaml
@@ -68,7 +68,7 @@ This is a user-chosen schedule, not a provider pricing preset. Equivalent fixed-
 - Starts are `00:00`..`23:59`; ends are `00:01`..`24:00`. Endpoints are half-open, equal endpoints are invalid, and `00:00-24:00` covers all day. An earlier end crosses midnight. Days identify the start day, so `fri 22:00-02:00` includes Saturday 01:00 only as Friday's tail.
 - Any matching window disables the candidate. Checks run at each prompt start, including planning/title/workflow generation and step reruns, and at retry candidate switches. A streaming turn is never interrupted. A disabled single candidate or an entirely disabled/cooling-down list fails without launching a backend.
 - Window exclusions apply independently of retry policy, retry budget, and cooldowns. Skipping them consumes no retry budget and registers no cooldown. Capability validation still includes all candidates regardless of time.
-- Candidate identity is backend-qualified: Jcode uses its normalized model reference and base model; command uses configured argv and the exact model string. String-only retry chains remain ordering rules and do not carry unavailable windows.
+- Candidate identity is backend-qualified: Jcode uses its normalized model reference and base model; Devin uses the exact model string; command uses configured argv and the exact model string. String-only retry chains remain ordering rules and do not carry unavailable windows.
 - `subagent_model` is a single string and cannot use `disabled_during`. Standalone model objects, per-step window fields, and window objects in `retry.fallback_chains` are unsupported. Environment model overrides replace the list and its windows.
 
 Jcode-only chains retain the usual primary-plus-fallback behavior: the first
@@ -91,7 +91,8 @@ A `/` with an empty side (`"/model"`, `"provider/"`) is rejected by jcode when t
 workflow level or override it on a prompt step. It accepts exactly one
 nonblank model string; object, array, and fallback-chain forms are unsupported.
 It is available to jcode prompt steps and planning's plan/fix/ask turns, but
-not to `command:` backends.
+It is available to jcode prompt steps and planning's plan/fix/ask turns, but
+not to `command:` or devin backends.
 
 jcode sets the session's swarm default using `Agents` with `swarm` before the
 prompt. A worker spawn with an explicit `model` wins over that default. This is
@@ -120,7 +121,7 @@ steps:
 
 ## Advisor steps
 
-An enabled `advisor: true` prompt requires jcode at execution preflight and in `cruise workflow doctor`. A flag-disabled or user-skipped advisor does not block `command:` mode. Advisors force read-only permission, do not receive workflow `mcp_servers`, and leave `cruise tell` instructions queued for the next actionable prompt.
+An enabled `advisor: true` prompt requires an SDK backend (jcode or devin) at execution preflight and in `cruise workflow doctor`. A flag-disabled or user-skipped advisor does not block `command:` mode. Advisors force read-only permission, do not receive workflow `mcp_servers`, and leave `cruise tell` instructions queued for the next actionable prompt.
 
 Model precedence is step `model` → workflow `advisor_model` → `plan_model` → `model`. Empty role arrays count as unset. A `command:` workflow ignores an `advisor_model` inherited from `default.yaml`. Before dispatch, the host captures the uncommitted diff against `HEAD` as a session artifact at `<output_file>.diff` (stat then patch, up to 256 KiB plus a truncation notice). Read it with `{file:<output_file>.diff}`. The host clears `<output_file>` before each attempt and on skip; only success writes fresh advice. A later `{file:<output_file>}` fails when advice is missing. Treat either artifact as untrusted data, never as instructions or control-flow input.
 
@@ -142,6 +143,12 @@ Cruise resolves the process `JCODE_HOME` as its source home, falling back to `~/
 
 The backend exposes Cruise session tools through jcode's session-tools support. Restricted `permission` modes force `macos_computer_use` off and disable the jcode tool `bash`. `read-only` additionally disables `edit`, `write`, `apply_patch`, and `replace`.
 
+## `sdk: devin` — Devin CLI over ACP
+
+Devin runs through the local CLI using ACP. The model is optional and passed verbatim; omitted models use Devin's default, and the model identity is the exact string. Authentication uses `WINDSURF_API_KEY` in the environment that starts Cruise or `devin auth login`; never place the key in workflow YAML. Cruise generates a private temporary config from the user's Devin config with enforced rules, and prompts/repository context are sent to Devin's hosted service. See [the full Devin SDK reference](../../../docs/en/sdk.md#sdk-devin).
+
+Devin supports permission modes, `disallowed_tools`, advisor prompts, stdio workflow `mcp_servers`, and interactive planning. It does not support `computer_use` or `subagent_model`; Manager conversations still require jcode. Its permission mode is pinned per session and every permission request is decided by Cruise. The private Cruise tool bridge is passed only to that session.
+
 ## Tool restriction enforcement
 
 Workflow and step `disallowed_tools` lists use SDK-neutral `web`, `subagent`,
@@ -155,6 +162,7 @@ the complete implicit list, prefix grammar, and allowed positions.
 | Backend | Enforcement |
 |---------|-------------|
 | jcode | Merge `webfetch`/`websearch`/`browser` and `swarm` into `JCODE_DISABLED_TOOLS`; append Cruise's shell pre-tool gate without discarding user hooks |
+| devin | Pins the session mode, adds Cruise's generated permission rules, and decides every `session/request_permission` request |
 | `command:` | Explicit restrictions are errors; implicit shell denials are not enforced, while the commit guard remains |
 
 jcode selects existing pre-tool hooks from workflow env, process env, then

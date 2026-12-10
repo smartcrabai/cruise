@@ -5,7 +5,7 @@
 <a id="sdk-mode"></a>
 ## SDK mode
 
-外部 CLI を `command` で起動する代わりに、top-level の `sdk` field で jcode SDK を選択して prompt step を実行できます。`command` と `sdk` は相互排他です。適用される `default.yaml` layer を解決した後に両方とも設定されていない場合、既定の `jcode` backend が使われます。対応する SDK 値は `jcode` のみです。それ以外は validation error になります。
+外部 CLI を `command` で起動する代わりに、top-level の `sdk` field で SDK backend を選択して prompt step を実行できます。`command` と `sdk` は相互排他です。適用される `default.yaml` layer を解決した後に両方とも設定されていない場合、既定の `jcode` backend が使われます。対応する SDK 値は `jcode` と `devin` です（[`sdk: devin`](#sdk-devin) を参照）。それ以外は validation error になります。
 
 <a id="startup-oauth-expiration-checks"></a>
 ### 起動時の OAuth 有効期限チェック
@@ -33,7 +33,7 @@ workflow-level `model` と `plan_model` は文字列、または文字列と can
 <a id="mixed-backend-candidates"></a>
 ### 混在 backend 候補
 
-`model` / `plan_model` の配列では各候補に jcode または外部 command を選択できます。object は配列内のみ指定でき、空白でない `model` が必須です。任意の `sdk: jcode`、`command`、`disabled_during` を指定でき、`sdk` と `command` は相互排他です。未知 key、`null`、無効な値は拒否されます。`command` は空でない argv が必要で、実行ファイル名は空白のみではなく NUL を含められません（引数の空文字列は可）。`disabled_during` を指定する場合は既存の有効な非空 window list が必要です。backend field のない object と文字列は実効 top-level backend を継承します。直前の候補から backend を継承しません。
+`model` / `plan_model` の配列では各候補に jcode、Devin、または外部 command を選択できます。object は配列内のみ指定でき、空白でない `model` が必須です。任意の `sdk: jcode` または `sdk: devin`、`command`、`disabled_during` を指定でき、`sdk` と `command` は相互排他です。未知 key、`null`、無効な値は拒否されます。`command` は空でない argv が必要で、実行ファイル名は空白のみではなく NUL を含められません（引数の空文字列は可）。`disabled_during` を指定する場合は既存の有効な非空 window list が必要です。backend field のない object と文字列は実効 top-level backend を継承します。直前の候補から backend を継承しません。
 
 ```yaml
 sdk: jcode
@@ -49,16 +49,16 @@ command 候補は既存の argv resolver を使います。`{model}` の置換�
 
 従来互換性を維持します。scalar、単一文字列、top-level `command` 配下の文字列のみの model 配列は以前の動作を保ちます。文字列の配列は先頭 entry のみを使用し、従来の同一 model rate-limit retry を行います。candidate object を含む array は順序付き候補選択になります。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は field 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend のみ選択します。workflow > project `default.yaml` > user `default.yaml` > app config の優先順位は field 全体に適用されます。File-backed session は設定を再読込し、snapshot は解決済み設定を保持します。許可された request 環境 override のみ、snapshot を書き換えずメモリ上で適用されます。
 
-未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
+未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、Devin identity は指定された model 文字列そのもの、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
 
-起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では command 候補がある場合、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools との併用を引き続き拒否します。`read-only` / `edit` の prompt では command 候補を skip し、残る jcode 候補を順に使用します。残る候補がなければ backend を起動せず失敗します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。
+起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では command 候補がある場合、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools との併用を引き続き拒否します。`read-only` / `edit` の prompt では command 候補を skip し、残る jcode または Devin 候補を順に使用します。残る候補がなければ backend を起動せず失敗します。Devin 候補は permission mode、`disallowed_tools`、advisor step、workflow `mcp_servers`、interactive planning をサポートしますが、`computer_use` と `subagent_model` は拒否します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。
 
-起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
+起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command と devin 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
 混在 mode での切替には retry 予算と、prompt の送信や副作用なしに先行試行が終了した証拠が必要です。jcode では SDK worker 起動前の `WouldBlock`、または新規 session 作成時の timeout・切断で cleanup が成功した場合が該当します。prompt 送信後のエラー（`429` を含む）は再送の根拠になりません。command では子 process が未起動と確定する spawn エラー（Unix の `WouldBlock`）だけが該当します。非ゼロ exit 後の空 stdout や stderr の `429` は証拠になりません。認証・権限エラー、cancel、出力、観測済み効果、送信や cleanup が不明な場合は次の試行を起動せず、元のエラーで停止します。
 SDK-only および pure command の従来経路は既存の retry 動作を維持します。ただし、resume 中の SDK attempt は再送も切替もしません。
 
-resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ対応し、resume 中の attempt は切り替えません。Ask、planning tools、SDK ID は command に渡しません。新しい通常の混在 `plan` / fix planning は `interactive_planning: false` の場合のみ対応します。interactive planning、Ask、`--grill`、resume、SDK conversation を保持する Verify、Manager conversation は SDK 専用です。既存 command 専用 planning は維持します。`advisor_model` と `subagent_model` に object 構文は追加しません。`retry.fallback_chains` は文字列 DSL のままで、command 候補に適用される明示 chain がある場合は暗黙に破棄せずエラーにします。
+resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ対応し、resume 中の attempt は切り替えません。Ask、planning tools、SDK ID は command に渡しません。新しい通常の混在 `plan` / fix planning は `interactive_planning: false` の場合のみ対応します。interactive planning、Ask、`--grill`、resume、SDK conversation を保持する Verify は SDK 専用ですが、Manager conversation には jcode backend が必要です。既存 command 専用 planning は維持します。`advisor_model` と `subagent_model` に object 構文は追加しません。`retry.fallback_chains` は文字列 DSL のままで、command 候補に適用される明示 chain がある場合は暗黙に破棄せずエラーにします。
 
 非対話 planning では plan 由来の approval title に追加の model 送信は不要です。PR metadata と `workflow generate` / `workflow make` は候補ごとの backend と対応する出力 parser を選び、既存の出力形式と workspace 境界を維持します。
 
@@ -71,7 +71,7 @@ resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ
 <a id="subagent-model"></a>
 ### subagent model
 
-workflow-level または prompt step に `subagent_model` を設定して、spawn する agent の model を選びます。step 値は workflow 値を上書きします。空でない単一の model 文字列のみ指定でき、object、array、fallback chain は受け付けません。jcode prompt で使用され、`command:` backend では利用できません。
+workflow-level または prompt step に `subagent_model` を設定して、spawn する agent の model を選びます。step 値は workflow 値を上書きします。空でない単一の model 文字列のみ指定でき、object、array、fallback chain は受け付けません。jcode prompt で使用され、`command:` と devin backend では利用できません。
 
 ```yaml
 sdk: jcode
@@ -92,7 +92,7 @@ jcode の subagent model は有効な空でない model に解決される必要
 
 モデルはステップの `model` → `advisor_model` → `plan_model` → ワークフローの `model` の順で選択します。空のロール配列は未設定として扱います。`advisor_model` は `plan_model` と同様、モデル文字列または `disabled_during` を含められるフォールバック配列を指定できます。ワークフローやユーザー／プロジェクトの `default.yaml` に設定し、`CRUISE_ADVISOR_MODEL`（文字列または JSON 配列）で上書きできます。`command:` ワークフローは `default.yaml` から継承した `advisor_model` を無視します。`cruise config` の設定項目ではなく、他の prompt には影響しません。
 
-有効なアドバイザーには jcode が必要です。実行前の検証（dry run を含む）では、フラグで無効化されたアドバイザーと、ユーザーが明示的にスキップしたアドバイザーをこの確認から除外します。`cruise workflow doctor` が適用するのはフラグによるスキップのみです。アドバイザーは `cruise tell` で保留中の指示を消費しません。
+有効なアドバイザーには SDK backend（jcode または devin）が必要です。実行前の検証（dry run を含む）では、フラグで無効化されたアドバイザーと、ユーザーが明示的にスキップしたアドバイザーをこの確認から除外します。`cruise workflow doctor` が適用するのはフラグによるスキップのみです。アドバイザーは `cruise tell` で保留中の指示を消費しません。
 
 実行前に Cruise はセッションの成果物 `<output_file>.diff` を生成します。`{file:<output_file>.diff}` で読み込めます。内容は統計に続く `HEAD` からの未コミット差分です。無視されていない未追跡ファイルを含み、`.worktreeinclude` に記載されたパスは除外します。256 KiB を超える場合は行の境界で切り詰め、その旨を追記します。試行前やスキップ時には古い助言を削除し、成功した場合だけ新しい助言を保存します。助言がないのに `{file:<output_file>}` で読み込むとエラーになります。
 
@@ -106,14 +106,51 @@ jcode の subagent model は有効な空でない model に解決される必要
 <a id="computer-use"></a>
 #### Computer use
 
-workflow-level `computer_use` の既定値は `false` です。`true` にすると macOS 上の prompt turn で jcode の `macos_computer_use` desktop-control tool を許可します。prompt step では `computer_use: true` または `false` を指定して workflow default を上書きできます。この tool は macOS 専用で、Linux では設定の効果はありません。ユーザーには macOS の Accessibility と Screen Recording permission が必要です。
+workflow-level `computer_use` の既定値は `false` です。`true` にすると macOS 上の prompt turn で jcode の `macos_computer_use` desktop-control tool を許可します。prompt step では `computer_use: true` または `false` を指定して workflow default を上書きできます。この tool は macOS 専用で、Linux では設定の効果はなく、jcode backend が必要です。ユーザーには macOS の Accessibility と Screen Recording permission が必要です。
+
+<a id="sdk-devin"></a>
+### `sdk: devin` — ACP 経由の Devin CLI
+
+`sdk: devin` は Agent Client Protocol（ACP）を使い、[Devin CLI](https://docs.devin.ai/cli) で prompt を実行します。top-level（`sdk: devin`）、candidate object（`model` / `plan_model` 配列内の `{model: <name>, sdk: devin}`）、`CRUISE_SDK=devin`、または `cruise exec --instant --sdk devin` で選択できます。
+
+**model。** `model` は省略可能で、指定すると `devin acp --model <model>` にそのまま渡されます（`opus` のような Devin の fuzzy 名。`provider/` の parse はなく、認識される `:effort` suffix は拒否されます）。省略時は Devin 自身または enterprise の既定が使われます。cooldown、`disabled_during`、`retry.fallback_chains` の一致に使う model identity は指定文字列そのものです。session 作成後、Devin が報告する model に要求した名前が含まれない場合、prompt 送信前に `requested Devin model '<x>' is not available for this session` で失敗します。
+
+**起動と認証。** Cruise は step の `PATH` から `devin`（Windows では `devin.exe` / `devin.cmd`）を実行します。`CRUISE_DEVIN_CLI_PATH`（絶対または cwd 相対の file）で binary を指定できます。Devin CLI の install はドキュメントに従ってください。Cruise が install することはありません。コマンドは `devin --config <generated file> --respect-workspace-trust false acp [--model M]` で、step の working directory で、process 環境に workflow/step の `env` を加えて実行します。認証は Devin の仕組みです。Cruise を起動する環境（daemon 環境）の `WINDSURF_API_KEY`、または `devin auth login` の credential を使います。key を workflow YAML に書かないでください。Cruise は ACP `authenticate` を呼ばず、browser も開きません。`auth_required` の応答では `devin auth login` を実行するか、Cruise 起動環境に `WINDSURF_API_KEY` を設定する案内で失敗します。起動時の OAuth 有効期限チェックは Devin 候補を skip します。Devin はローカルで動作しますが、推論は Cognition がホストします。prompt と repository context は Devin に送信され、usage は Devin に請求されます（enterprise では ACU）。
+
+生成される config file（private な一時 directory 内の mode 0600、Cruise が Devin session を閉じるときに削除）は、ユーザーの Devin config（既定では `~/.config/devin/config.json`。Windows では `%APPDATA%\devin\config.json`。JSON または JSONC）から `permission_mode` を除き、Cruise の rule を追加したものです。project の `.devin/` config と organization policy は引き続き適用され、Devin の deny rule が常に優先されます。
+
+**capability gate。** ACP handshake（protocol version 1）と session 設定の後、Cruise は要求に必要なもの（pin する session mode、Cruise tool が必要な場合の Cruise tool bridge、conversation を保持する Verify のための session resume/load 対応）をすべて確認し、prompt 送信前に `Devin capability missing: <feature>` で停止します。capability、認証、protocol の失敗は configuration 系エラーで、model fallback はありません。spawn 失敗（`devin` が見つからない）は未起動として扱われ、混在列の次の候補に fallback できます。
+
+**permission。** Devin が bypass mode で動くことはありません。Cruise は `session/set_mode` で session mode を pin します。`permission: read-only` は `ask` に、`edit` と `full` は `accept-edits` に対応します。turn 中に Devin が mode を切り替えた場合、Cruise は turn を cancel し、policy 違反として失敗させます。生成される config rule は Cruise tool bridge（`mcp__cruise__*`）を許可します。read-only ではさらに `exec`、`edit`、`Write(**)`、およびすべての workflow MCP server の tool を拒否します。edit では `exec` を拒否します。full では Cruise の shell rule（明示的な `shell:` entry と、`allow_commit: true` でない限りの暗黙 Git 拒否）ごとに `Exec(<prefix>)` を拒否します。`disallowed_tools` は Devin の rule に対応します。`web` は `Fetch(**)` を拒否し、`mcp` / `mcp:<name>` は server を渡さずその tool を拒否し、`subagent` は `subagents_enabled: false` にします。
+
+すべての `session/request_permission` は Cruise が決定し、`allow_once` / `reject_once` のみで応答します（Devin config に残る "always" は使いません）。
+
+| permission 要求 | read-only | edit | full |
+|--------------------|-----------|------|------|
+| read / search / think | allow | allow | allow |
+| edit / delete / move | reject | step の working directory 内のみ allow | allow |
+| execute | reject | reject | Cruise の shell deny rule に一致しなければ allow |
+| fetch | `web` が無効でなければ allow | `web` が無効でなければ allow | `web` が無効でなければ allow |
+| Cruise tool（`mcp__cruise__*`） | allow | allow | allow |
+| workflow MCP tool | reject | 無効化されていなければ allow | 無効化されていなければ allow |
+| `switch_mode` / その他 / 未知 | reject | reject | reject |
+
+shell rule がある場合、識別できない command は拒否します。read-only step では Cruise の workspace 変更検出（`ReadOnlyWorkspaceChanged`）も維持されます。`edit` mode の shell 禁止は Devin による rule と mode の強制に依存します。
+
+**Cruise tool bridge。** turn が Cruise tool（`skip_step`、`submit_plan`、`update_plan`、`ask_user`、`generate_title`、`submit_pr_metadata`）を必要とする場合、Cruise は `session/new` で `cruise` という名前の private な session 専用 stdio MCP server を渡します。これは random token で保護された loopback listener に呼び出しを転送します。user config に書き込まれることはなく、その Devin session のみに提供され、model には `mcp__cruise__skip_step` のような MCP tool として見えます。interactive planning、`--grill`、`ask_user`、plan の提出と修正、PR metadata、title、`skip_step` は jcode と同様に動作します。Devin が 30 秒以内に bridge に接続しない場合、必須 tool は capability エラーで失敗します。`skip_step` だけが必要な turn は継続し、`NO_CHANGES_INTENTIONAL:` marker を使えます。
+
+**conversation。** conversation の継続（Ask、plan 修正、interactive planning、Verify）は、turn の合間に Devin process と ACP session を Cruise process 内で生かしたまま保持します。idle 状態の保持 session は 30 分後に閉じられます。保持 session が失われた場合（daemon 再起動など）、または turn の設定が変わった場合、Devin が advertise すれば `session/resume`、なければ `session/load`（再生された履歴は出力に表示されません）を使います。どちらもなければ planning と Ask は新しい session を開始し、prompt に Cruise 自身の成果物を含めます。conversation を保持する Verify は capability エラーで失敗します。Manager conversation は引き続き jcode が必要です。
+
+**非対応。** `computer_use` は jcode 専用で、`computer_use requires the jcode backend and cannot be used with the command or devin backend` で失敗します。`subagent_model` は devin backend ではサポートされません。`require_bubblewrap: true` の strict な混在列 rule では Devin 候補は command 候補と同様に除外され、command または devin 候補だけを指す `retry.fallback_chains` key はエラーになります。strict でない隔離要求は warning を出して非隔離で実行します。
+
+**streaming、cancel、usage。** assistant の text は jcode と同様に行ごとに stream されます。tool や thought の更新は表示されません。cancel は `session/cancel` を送り、最大 5 秒待ってから MCP 子 process を含む Devin の process group を kill します。step の `timeout` 以外に prompt ごとの timeout はありません。prompt 送信は retry barrier であり、送信後に再送されません。token 数は ACP prompt response の draft field `usage` がある場合に、cost は累積 USD cost を示す `usage_update` の per-turn 差分がある場合に記録され、それ以外は `not_reported` です。`end_turn` 以外の stop reason で終了した turn は失敗します。Devin エラー内の rate-limit 表現は rate-limit retry として扱われます。
 
 <a id="permission-modes"></a>
 ### permission mode
 
 workflow-level `permission` の既定値は `full` です。prompt step に `permission: read-only | edit | full` を設定して上書きできます。`edit` は shell 実行を無効にしますが、直接の edit/write/patch tool は維持します。`read-only` はさらに file 変更 tool を無効にします。制限 mode では `computer_use: true` でも `macos_computer_use` を強制的に無効化し、mode 別 tool 設定を選択された `JCODE_DISABLED_TOOLS` に merge します。
 
-- `read-only` と `edit` は command のみの backend/候補列で拒否されます。混在列では、これらの prompt は command 候補を skip し、残る jcode 候補を順に使います。候補が残らない場合は起動せず失敗します。
+- `read-only` と `edit` は command のみの backend/候補列で拒否されます。混在列では、これらの prompt は command 候補を skip し、残る jcode または Devin 候補を順に使います。候補が残らない場合は起動せず失敗します。`sdk: jcode` と `sdk: devin` はどちらもこれらの mode を強制します。
 - `read-only` と `allow_commit: true` の併用は設定エラーです。`allow_commit: true` は HEAD/ref commit guard と暗黙の Git 拒否だけを解除します。明示的制限は解除せず、permission mode を広げません。
 - group call、`workflow_call`、parallel wrapper には `permission` を設定できません。内側の prompt または parallel prompt child に設定してください。read-only child が1つでもある parallel block は、read-only prompt child のみで構成する必要があります。
 - read-only step は step 実行中に workspace snapshot が変わると `ReadOnlyWorkspaceChanged` で失敗します。これは変更検出であり、OS sandbox や rollback ではありません。`.git`、`target`、`node_modules` は対象外です。
@@ -161,7 +198,7 @@ MCP 制限が filter するのは backend 起動前の workflow 提供 entry の
 
 Bubblewrap による隔離は `jcode-bubblewrap` feature を有効にした Linux build でのみ利用できます。通常の jcode 試行は daemon 起動時に `CRUISE_JCODE_BUBBLEWRAP=1` が設定された場合に要求し、workflow の `require_bubblewrap: true` はこの環境変数に関係なく要求します。Cruise は process ごとに一度、利用可否を probe します。下記の strict な混在列ルール以外では、feature がない build、Linux 以外の host、または probe の失敗時に、要求された attempt は隔離なしで実行され warning が表示されます。`command:` backend も許可され、隔離なしで実行され warning が表示されます。probe 成功後に実際の起動が失敗した場合は attempt が失敗します。隔離された各 attempt は専用 daemon を起動し、Git metadata を読み取り専用にします。`GIT_OPTIONAL_LOCKS=0` で `git status` / `git diff` / `git log` は使用可能。stage、commit、push はホストが行います。ホスト側で index を置換した場合、変更が見えるのは次の attempt です。共有 `jcode serve` には接続しません。
 
-`require_bubblewrap: true` では、chain の由来が candidate object で、`steps.*.model` 解決後の実効候補に command backend を含む場合、より厳しい rule を適用します。Cruise はまず元の実効列を検証し、その後 command 候補を除外します。jcode 候補が残らなければ、backend 起動前に `InvalidStepConfig` で停止します。Bubblewrap を利用できない host では、どの backend も起動せず隔離理由で停止し、warning 付きの非隔離実行には戻りません。隔離の初期化に失敗した場合も、その理由で停止し、非隔離 process の起動や別候補への切替はしません。command 候補だけを指す `retry.fallback_chains` key は、暗黙に破棄せず明示エラーにします。
+`require_bubblewrap: true` では、chain の由来が candidate object で、`steps.*.model` 解決後の実効候補に command または devin backend を含む場合、より厳しい rule を適用します。Cruise はまず元の実効列を検証し、その後 command と devin 候補を除外します。jcode 候補が残らなければ、backend 起動前に `InvalidStepConfig` で停止します。Bubblewrap を利用できない host では、どの backend も起動せず隔離理由で停止し、warning 付きの非隔離実行には戻りません。隔離の初期化に失敗した場合も、その理由で停止し、非隔離 process の起動や別候補への切替はしません。command または devin 候補だけを指す `retry.fallback_chains` key は、暗黙に破棄せず明示エラーにします。
 
 この strict rule は、SDK-only 列（object / scalar）、従来の単一 command、および jcode backend で非一致 override が混在列を単一 jcode model に縮退させる互換 case には適用しません。これらの経路は既存の warning fallback を維持し、`CRUISE_JCODE_BUBBLEWRAP=1` 単独では strict rule を選択しません。command default の混在列が単一 command に縮退した場合は strict のままです。組み込み after-PR の競合解消・CI 修復・レビュー prompt は `require_bubblewrap: true` を維持します。macOS など Bubblewrap を利用できない host でこれらの flag を有効にすると、workflow は PR を作成済みの状態で、最初の必須 follow-up step が agent を起動する前に停止することがあります。flag off で到達しない必須 step は workflow 全体の拒否理由になりません。
 
@@ -183,7 +220,7 @@ interactive_planning: false   # tool-less, file-based planning
 <a id="mcp-servers-mcp_servers"></a>
 ### MCP server (`mcp_servers`)
 
-省略可能な top-level `mcp_servers` map は、すべての jcode prompt run に MCP server を提供します。workflow prompt step（parallel child を含む）、`after-pr` step、planning turn、session title 生成、PR-description 生成が対象です。step-level override はありませんが、prompt の `disallowed_tools: [mcp]` または `["mcp:<name>"]` で workflow entry を除外できます。user-level MCP 設定には影響しません。呼び出された workflow の top-level `mcp_servers` は無視され、caller の設定が維持されます。
+省略可能な top-level `mcp_servers` map は、すべての jcode / devin prompt run に MCP server を提供します。workflow prompt step（parallel child を含む）、`after-pr` step、planning turn、session title 生成、PR-description 生成が対象です。step-level override はありませんが、prompt の `disallowed_tools: [mcp]` または `["mcp:<name>"]` で workflow entry を除外できます。user-level MCP 設定には影響しません。呼び出された workflow の top-level `mcp_servers` は無視され、caller の設定が維持されます。
 
 entry は MCP server の形式です。ローカル server では `type` を省略するか `type: stdio` を指定します。HTTP と SSE transport は非対応で、config validation error になります。`command` backend には MCP server を渡せません。
 

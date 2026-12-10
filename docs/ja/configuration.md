@@ -118,7 +118,7 @@ command:                   # LLM invocation command (mutually exclusive with `sd
 # sdk: jcode              # Use jcode-sdk (the fallback only when neither
                           # `command` nor `sdk` remains set after applicable
                           # `default.yaml` layers; see SDK Mode)
-# sdk: jcode is the only supported SDK value.
+# SDK 値は `jcode` と `devin` です。[ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。
 
 description: |             # one-line summary shown next to the filename in selectors (optional)
   Team-shared review-heavy flow with auto-PR.
@@ -137,7 +137,7 @@ languages:                # prompt languages (optional; defaults to English)
 # force_exec: false       # execute direct plan entry points in place (use --no-force-exec to opt out)
 # permission: full        # prompt permission: read-only | edit | full (default full)
 # disallowed_tools: [web, subagent, "shell:npm publish"] # SDK prompt deny list
-# computer_use: false     # jcode only, macOS: let prompts control the desktop (macos_computer_use)
+# computer_use: false     # jcode backend only, macOS: let prompts control the desktop (macos_computer_use)
 # Deprecated compatibility fields: pr_language and plan_language
 
 env:                      # environment variables applied to all steps (optional)
@@ -205,7 +205,7 @@ steps:
 
 ### 順序付き混在 backend 候補
 
-`model` / `plan_model` の配列では文字列に加えて、backend を選ぶ candidate object (`sdk: jcode` または `command` argv) を指定できます。object は配列内のみで、空でない `model` が必須です。任意の `disabled_during` を指定できますが、両 backend field の同時指定はできません。backend を省略した候補と文字列は実効 top-level backend を継承します。
+`model` / `plan_model` の配列では文字列に加えて、backend を選ぶ candidate object（`sdk: jcode`、`sdk: devin` または `command` argv）を指定できます。object は配列内のみで、空でない `model` が必須です。任意の `disabled_during` を指定できますが、両 backend field の同時指定はできません。backend を省略した候補と文字列は実効 top-level backend を継承します。[ACP 経由の Devin CLI](sdk.md#sdk-devin) も参照してください。
 
 ```yaml
 sdk: jcode
@@ -216,7 +216,7 @@ model:
   - {model: provider-b/spare, sdk: jcode}
 ```
 
-従来の scalar と top-level `command` 配下の文字列のみの model 配列は従来どおりです。後者は先頭 entry のみ使用し、同一 model の rate-limit retry を行います。candidate object を含む配列は順序付き候補選択になります。model 解決と環境 override は従来どおり field 全体を置換または継承し、`plan_model` が未設定または空の場合は `model` を継承します。混在実行は候補列全体を事前検証し、backend の型付き証拠により再試行安全性が確定した場合のみ切り替えます。厳格な能力・再送安全条件は [SDK mode](sdk.md#sdk-mode) を参照してください。
+従来の scalar と top-level `command` 配下の文字列のみの model 配列は従来どおりです。後者は先頭 entry のみ使用し、同一 model の rate-limit retry を行います。candidate object を含む配列は順序付き候補選択になります。model 解決と環境 override は従来どおり field 全体を置換または継承し、`plan_model` が未設定または空の場合は `model` を継承します。混在実行は候補列全体を事前検証し、backend の型付き証拠により再試行安全性が確定した場合のみ切り替えます。厳格な capability・再送安全条件は [SDK mode](sdk.md#sdk-mode)、Devin の対応範囲は [ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。
 
 <a id="prompt-languages"></a>
 ### prompt の言語
@@ -276,7 +276,7 @@ process-level 設定 override は workflow と default の解決後に適用さ�
 | `CRUISE_PLAN_MODEL` | `plan_model` | model |
 | `CRUISE_ADVISOR_MODEL` | `advisor_model` | model |
 | `CRUISE_SUBAGENT_MODEL` | `subagent_model` | model entry |
-| `CRUISE_SDK` | `sdk` | text（`jcode` のみ） |
+| `CRUISE_SDK` | `sdk` | text（`jcode` または `devin`） |
 | `CRUISE_COMMAND` | `command` | JSON array |
 | `CRUISE_MAX_RETRIES` | `max_retries` | integer |
 | `CRUISE_INTERACTIVE_PLANNING` | `interactive_planning` | boolean |

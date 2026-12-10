@@ -214,7 +214,7 @@ Options:
 
 指定 `--skip-planning` 时不会调用 LLM：输入会直接写入 `plan.md`。在交互式 TTY 上前台运行 `cruise plan --skip-planning` 仍会打开计划审批菜单；对于非 TTY stdin 和后台根命令 `cruise --plan --skip-planning` 路径，则会自动审批为 Planned。（如果 `force_exec: true`，除非使用 issue 输入或其他退出方式，否则 workflow 会直接执行；显式传入 `--no-force-exec` 可退出。）空输入或仅含空白的输入会被拒绝。若你已自行编写计划，只想让 Cruise 执行它，可使用此选项。
 
-指定 `--grill` 后，SDK 规划会进入访谈模式：agent 一次提出一个问题，并在写入 `plan.md` 前推荐回答。它要求使用 SDK 后端（包括默认的 `jcode` 后端）、交互式终端以及 `interactive_planning: true`。它与 `--skip-planning` 冲突，且仅用于初始规划。
+指定 `--grill` 后，SDK 规划会进入访谈模式：agent 一次提出一个问题，并在写入 `plan.md` 前推荐回答。它要求使用 SDK 后端（包括默认的 `jcode` 后端；Devin CLI 见[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)）、交互式终端以及 `interactive_planning: true`。它与 `--skip-planning` 冲突，且仅用于初始规划。
 
 即使 workflow 配置中的 `interactive_planning: true`，传入 `--no-interactive-planning` 后，SDK 规划也会采用直接写入文件的流程。该 flag 与 `--grill` 冲突。
 
@@ -224,7 +224,7 @@ Options:
 - `after_pr` 启用 after-PR 自动化，但不执行合并。
 - `merge` 选择相同的 after-PR 前置流程，并在最后执行原生同步 squash merge。在 GitHub 上，合并前会自动同步并恢复落后于 base 或存在冲突的 PR。GitLab 不执行此恢复。它不会启用自动合并、绕过策略或使用合并队列。
 - `formal_methods` 在计划审批后、`pre/*` 和实现前先编写 Quint 模型。在会话的 WebUI 面板或 CLI 中检查 PNG。CLI 在支持的 Kitty 和 iTerm2 终端中内嵌显示图像，也会打印菜单打开期间可手动查看的路径。可以批准、拒绝并停止，或提出修改并查看新版。[Quint 工具设置](configuration.md#quint-workflow-review)。关闭时行为不变。
-- `advisor` 在 `builtin:tdd` 完成实现后启用一次[只读顾问评审](sdk.md#advisor-steps)（仅限 jcode，默认关闭）。普通错误会跳过 `apply-advice`；成功时普通模型会检查一次建议，即使结果是 `NO FINDINGS`。
+- `advisor` 会在 `builtin:tdd` 完成实现后启用一次[只读顾问评审](sdk.md#advisor-steps)（支持 jcode 或 devin，默认关闭）。普通错误会跳过 `apply-advice`；成功时普通模型会检查一次建议，即使结果是 `NO FINDINGS`。
 - `interrogate` 为 `builtin:tdd` 的评审循环增加复现关卡（默认关闭）。consolidate 之后，只读的 `reproduce` 步骤运行每个 REV/PLAN/WIRE 工作项的 `repro:` 命令，宿主只把复现成功的项（以及 SIMP/DOC 项）交给 apply。未复现的项以 `not reproduced` 丢弃；blocked 项不做修改并保持 `persists`；复现期间工作区发生变化会停止运行。
 - `evidence` 在评审循环之后，使用仓库的验证 skill（`.agents/skills/verify-*/`，按各 feature 文件的 `Covers:` 路径匹配）运行此次变更涉及的功能，并在 PR/MR 的 `## Implementation evidence` 中添加 `### Feature journeys`（默认关闭）。在 GitHub 上，截图、终端画面和录屏会推送到 `cruise-evidence` 分支并按提交链接。缺少 skill、功能失败或被阻塞、出现类似凭据的文本、或在 skill 之外的编辑都会在创建 PR 之前停止运行。PR 之后工作区发生变化时（CI 修复或基线同步），该节会被标记为过期，并在合并前重新采集证据。
 
@@ -295,7 +295,7 @@ Arguments:
 Options:
   -c, --config <PATH>              Path to the workflow config file; use __builtin__ or builtin:<name> for a built-in workflow (see Config File Resolution)
       --instant                    Build a single-agent workflow without a workflow YAML (requires INPUT; conflicts with --config and --flag)
-      --sdk <NAME>                 Instant SDK backend: jcode only (requires --instant)
+      --sdk <NAME>                 Instant SDK backend: jcode or devin (requires --instant; see sdk.md#sdk-devin)
       --model <MODEL>              Instant model (requires --instant)
       --review                     Add a bounded review loop (requires --instant)
       --review-rounds <N>          Maximum review passes, at least 1 (requires --review; default: 2)
@@ -314,7 +314,7 @@ Options:
 
 恢复时会沿用最初显式指定的 `--max-retries`，除非通过 `cruise run <id> --max-retries <N>` 覆盖。如果两次都未指定，则使用工作流默认值。`--rate-limit-retries` 仍按每次运行单独设置。
 
-`--instant` 会在内存中组装一个包含单个 implement step 的 workflow，不解析 workflow YAML。未指定时，`cruise exec` 仍使用常规配置解析。没有配置文件时，交互式终端会在分类选择器中提供内置 workflow；非交互执行会自动选择 `tdd`。Instant 要求非空白任务。Workflow 默认值可以在开头插入 command pre-steps；workflow 默认值和环境变量覆盖仍然生效，且 `CRUISE_SDK`（仅接受 `jcode`）和 `CRUISE_MODEL` 优先于 `--sdk` / `--model`。
+`--instant` 会在内存中组装一个包含单个 implement step 的 workflow，不解析 workflow YAML。未指定时，`cruise exec` 仍使用常规配置解析。没有配置文件时，交互式终端会在分类选择器中提供内置 workflow；非交互执行会自动选择 `tdd`。Instant 要求非空白任务。Workflow 默认值可以在开头插入 command pre-steps；workflow 默认值和环境变量覆盖仍然生效，且 `CRUISE_SDK`（接受 `jcode` 和 `devin`；参阅[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)）和 `CRUISE_MODEL` 优先于 `--sdk` / `--model`。
 
 ```sh
 cruise exec --instant --sdk jcode --model my-model --review --review-rounds 2 \
@@ -521,9 +521,9 @@ model:
     command: [llm-cli, --model, '{model}']
 ```
 
-JSON 使用相同的列表结构。候选对象只能出现在数组内，必须有非空白的 `model`，可选字段为 `sdk: jcode`、`command` 和 `disabled_during`；`sdk` 与 `command` 互斥，`null` 和未知键无效。未指定后端的对象会继承生效的顶层后端，不会继承前一候选项的后端。字符串也继承顶层后端；顶层没有 `sdk` / `command` 时默认为 jcode。`openai/`、`openrouter/` 等是模型提供商引用，不是 SDK 名称。
+JSON 使用相同的列表结构。候选对象只能出现在数组内，必须有非空白的 `model`，可选字段为 `sdk: jcode`、`sdk: devin`、`command` 和 `disabled_during`；`sdk` 与 `command` 互斥，`null` 和未知键无效。未指定后端的对象会继承生效的顶层后端，不会继承前一候选项的后端。字符串也继承顶层后端；顶层没有 `sdk` / `command` 时默认为 jcode。`openai/`、`openrouter/` 等是模型提供商引用，不是 SDK 名称。另请参阅[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)。
 
-传统标量模型和纯字符串 command 数组保留原有行为：command 数组只使用第一项，并保留原有同模型限流重试。包含候选对象的数组会按顺序选择候选项，包括 command 候选项。`CRUISE_MODEL` 和 `CRUISE_PLAN_MODEL` 会替换整个列表；`CRUISE_SDK` 和 `CRUISE_COMMAND` 只更改候选项继承的后端，不会覆盖候选对象显式指定的后端。适用的 `retry.fallback_chains` 仍然是字符串 DSL；若它适用于含 command 候选项的列表，则会报错。有关能力限制、重放安全规则、identity 和 resume 行为，请参阅 [SDK 模式](sdk.md#sdk-mode)。Computer use 需要 jcode；`mcp_servers` 仅支持 stdio，HTTP/SSE 条目会导致验证错误。
+传统标量模型和纯字符串 command 数组保留原有行为：command 数组只使用第一项，并保留原有同模型限流重试。包含候选对象的数组会按顺序选择候选项，包括 command 和 SDK 候选项。`CRUISE_MODEL` 和 `CRUISE_PLAN_MODEL` 会替换整个列表；`CRUISE_SDK` 和 `CRUISE_COMMAND` 只更改候选项继承的后端，不会覆盖候选对象显式指定的后端。适用的 `retry.fallback_chains` 仍然是字符串 DSL；若它适用于含 command 候选项的列表，则会报错。有关能力限制、重放安全规则、identity 和 resume 行为，请参阅 [SDK 模式](sdk.md#sdk-mode)。Computer use 需要 jcode；`mcp_servers` 仅支持 stdio，HTTP/SSE 条目会导致验证错误。Devin 的支持范围见[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)。
 
 <a id="candidate-unavailable-windows-disabled_during"></a>
 ## 候选模型不可用时间窗口（`disabled_during`）
