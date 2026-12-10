@@ -120,8 +120,11 @@ impl Fixture {
 fn a_devin_step_runs_one_gated_prompt_and_reports_its_text() {
     let fixture = Fixture::new();
     let (ok, output) = fixture.run(
-        "sdk: devin\nmodel: opus\nsteps:\n  answer:\n    prompt: '{input}'\n",
-        &json!({"chunks": ["DEVIN_E2E_DONE"], "sessionModel": "claude-opus-4-6"}),
+        "sdk: devin\nmodel: swe-2-1-max\nsteps:\n  answer:\n    prompt: '{input}'\n",
+        &json!({
+            "chunks": ["DEVIN_E2E_DONE"],
+            "configOptions": fake_acp::observed_config_options("swe-2-1-medium", "max", "standard"),
+        }),
     );
     assert!(ok, "{output}");
     let methods = fake_acp::methods(&fixture.path("frames"));
@@ -149,7 +152,7 @@ fn a_devin_step_runs_one_gated_prompt_and_reports_its_text() {
             "false",
             "acp",
             "--model",
-            "opus"
+            "swe-2-1-max"
         ]
     );
 }

@@ -126,8 +126,9 @@ fn end_turn_streams_text_after_gating_and_closes_the_process() {
         "currentMode": "bypass",
         "chunks": ["Hello ", "world"],
         "close": true,
+        "configOptions": fake_acp::observed_config_options("swe-2-1-medium", "max", "standard"),
     }));
-    config.model = Some("opus".to_owned());
+    config.model = Some("swe-2-1-max".to_owned());
     let collected = run(config, "do it");
     assert!(collected.done, "{collected:?}");
     assert_eq!(collected.text, "Hello world");
@@ -159,7 +160,7 @@ fn end_turn_streams_text_after_gating_and_closes_the_process() {
             "false",
             "acp",
             "--model",
-            "opus"
+            "swe-2-1-max"
         ]
     );
     // The generated config lives only for the attempt.
@@ -323,10 +324,149 @@ fn unexpected_model_is_rejected_before_prompting() {
     let collected = run(config, "x");
     let message = collected.terminal.unwrap_or_default();
     assert!(
-        message.contains("requested Devin model 'opus' is not available"),
+        message.contains("requested Devin model 'opus' does not match this session"),
         "{message}"
     );
     assert!(!collected.barrier);
+}
+
+#[test]
+fn the_observed_model_and_thought_level_split_passes_the_gate_from_the_latest_settings() {
+    let fixture = Fixture::new();
+    // Session setup still reports `high`; the update after `set_mode` is the latest.
+    let mut config = fixture.config(&json!({
+        "configOptions": fake_acp::observed_config_options("swe-2-1-medium", "high", "standard"),
+        "configUpdate": fake_acp::observed_config_options("swe-2-1-medium", "max", "standard"),
+        "chunks": ["CRUISE-DEVIN-136-OK"],
+    }));
+    config.permission = PermissionMode::ReadOnly;
+    config.model = Some("swe-2-1-max".to_owned());
+    let collected = run(config, "reply");
+    assert!(collected.done, "{collected:?}");
+    assert_eq!(collected.text, "CRUISE-DEVIN-136-OK");
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "session/prompt")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn other_or_unknown_model_settings_stop_before_any_prompt() {
+    let observed = fake_acp::observed_config_options;
+    let mut duplicate_model = observed("swe-2-1-medium", "max", "standard");
+    if let Some(options) = duplicate_model.as_array_mut() {
+        options.push(json!({"id": "model2", "category": "model", "type": "select",
+            "currentValue": "swe-2-1-medium", "options": [{"value": "swe-2-1-medium", "name": "x"}]}));
+    }
+    let mut without_level = observed("swe-2-1-medium", "max", "standard");
+    if let Some(options) = without_level.as_array_mut() {
+        options.retain(|option| option["id"] != "thought_level");
+    }
+    for (requested, options) in [
+        (
+            "swe-2-1-max",
+            observed("swe-2-1-medium", "high", "standard"),
+        ),
+        (
+            "swe-2-1-max",
+            observed(
+                "fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium",
+                "max",
+                "standard",
+            ),
+        ),
+        (
+            "swe-2-1-max",
+            observed("swe-2-1-ultrafast-medium", "max", "standard"),
+        ),
+        ("swe-2-1-max", observed("swe-2-1-medium", "max", "fast")),
+        ("swe-2-1-max", without_level),
+        ("swe-2-1-max", duplicate_model),
+        ("swe-2-1-max", Value::Null),
+        (
+            "opus",
+            observed("claude-opus-5-5-medium", "max", "standard"),
+        ),
+        ("max", observed("swe-2-1-medium", "max", "standard")),
+    ] {
+        let fixture = Fixture::new();
+        let mut scenario = json!({"chunks": ["unexpected"]});
+        if !options.is_null() {
+            scenario["configOptions"] = options;
+        }
+        let mut config = fixture.config(&scenario);
+        config.model = Some(requested.to_owned());
+        let collected = run(config, "reply");
+        assert!(!collected.done, "{requested}: {collected:?}");
+        assert!(!collected.barrier, "{requested}: a prompt must not be sent");
+        assert!(
+            !fixture.methods().contains(&"session/prompt".to_owned()),
+            "{requested}"
+        );
+    }
+}
+
+#[test]
+fn a_gate_failure_closes_the_created_session_once_and_leaves_no_process() {
+    for close in [true, false] {
+        let fixture = Fixture::new();
+        let mut config = fixture.config(&json!({
+            "close": close,
+            "configOptions": fake_acp::observed_config_options("swe-2-1-medium", "high", "standard"),
+        }));
+        config.model = Some("swe-2-1-max".to_owned());
+        let collected = run(config, "reply");
+        let message = collected.terminal.unwrap_or_default();
+        assert!(message.contains("does not match this session"), "{message}");
+        let methods = fixture.methods();
+        assert!(!methods.contains(&"session/prompt".to_owned()));
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| *method == "session/close")
+                .count(),
+            usize::from(close),
+            "{methods:?}"
+        );
+        let pid = fake_acp::agent_pid(&fixture.log()).unwrap_or_else(|| panic!("agent pid"));
+        assert!(
+            !fake_acp::process_alive(pid),
+            "agent process {pid} survived"
+        );
+    }
+}
+
+#[test]
+fn model_gate_matches_family_and_level_exactly() {
+    let observed = fake_acp::observed_config_options;
+    let options = observed("swe-2-1-medium", "max", "standard");
+    assert!(check_model(&options, "swe-2-1-max").is_ok());
+    assert!(check_model(&options, "swe-2-1").is_ok());
+    assert!(
+        check_model(&options, "swe-2-1-medium").is_err(),
+        "level conflicts"
+    );
+    assert!(check_model(&options, "swe-2-1-xhigh").is_err());
+    assert!(check_model(&options, "swe-2").is_err());
+    assert!(check_model(&options, "swe-2-1-ultrafast-max").is_err());
+    assert!(
+        check_model(
+            &observed("swe-2-1-medium", "xhigh", "standard"),
+            "swe-2-1-xhigh"
+        )
+        .is_ok()
+    );
+    assert!(
+        check_model(
+            &observed("swe-2-1-medium", "xhigh", "standard"),
+            "swe-2-1-high"
+        )
+        .is_err()
+    );
 }
 
 #[test]

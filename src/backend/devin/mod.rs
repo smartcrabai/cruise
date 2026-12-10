@@ -312,6 +312,10 @@ struct Host {
     key: HostKey,
     /// Last cumulative session cost Devin reported in USD.
     cost_usd: Option<f64>,
+    /// Latest `configOptions` Devin reported for the session.
+    config_options: Value,
+    /// This process created the session with `session/new`.
+    created_session: bool,
     last_used: Instant,
 }
 
@@ -399,12 +403,14 @@ impl Host {
             stderr,
             key: HostKey::of(config),
             cost_usd: None,
+            config_options: Value::Null,
+            created_session: false,
             last_used: Instant::now(),
         };
         match host.handshake(config) {
             Ok(()) => Ok(host),
             Err(failure) => {
-                host.kill();
+                host.abandon();
                 Err(failure)
             }
         }
@@ -475,12 +481,22 @@ impl Host {
                     ));
                 };
                 id.clone_into(&mut self.session_id);
+                self.created_session = true;
                 created
             }
         };
+        self.config_options = session["configOptions"].clone();
         self.pin_mode(&session, cancel)?;
         if let Some(model) = &config.model {
-            check_model(&session["configOptions"], model).map_err(Launch::Failed)?;
+            // Apply option updates Devin already sent after the session response.
+            while let Some(message) = self.conn.recv_timeout(Duration::ZERO) {
+                if let Incoming::Notification { method, params } = message
+                    && method == "session/update"
+                {
+                    self.track_update(&params["update"]);
+                }
+            }
+            check_model(&self.config_options, model).map_err(Launch::Failed)?;
         }
         if let Some(bridge) = &self.bridge
             && !bridge.wait_probe(BRIDGE_PROBE_TIMEOUT, cancel)
@@ -595,9 +611,8 @@ impl Host {
                             .respond_error(&id, METHOD_NOT_FOUND, "not supported by Cruise")
                     };
                 }
-                // Track the cumulative session cost so the next turn reports only its share.
                 Some(Incoming::Notification { method, params }) if method == "session/update" => {
-                    self.track_cost(&params["update"]);
+                    self.track_update(&params["update"]);
                 }
                 // Other handshake updates (including `session/load` history
                 // replay) are not output of the coming turn.
@@ -606,12 +621,20 @@ impl Host {
         }
     }
 
-    fn track_cost(&mut self, update: &Value) {
-        if update["sessionUpdate"] == "usage_update"
-            && update["cost"]["currency"].as_str() == Some("USD")
-            && let Some(amount) = update["cost"]["amount"].as_f64()
-        {
-            self.cost_usd = Some(amount);
+    /// Track the latest session configuration and the cumulative session cost,
+    /// so the gate checks current settings and the next turn reports only its share.
+    fn track_update(&mut self, update: &Value) {
+        match update["sessionUpdate"].as_str() {
+            Some("config_option_update") if update["configOptions"].is_array() => {
+                self.config_options = update["configOptions"].clone();
+            }
+            Some("usage_update")
+                if update["cost"]["currency"].as_str() == Some("USD")
+                    && let Some(amount) = update["cost"]["amount"].as_f64() =>
+            {
+                self.cost_usd = Some(amount);
+            }
+            _ => {}
         }
     }
 
@@ -742,7 +765,7 @@ impl Host {
                                 ));
                             }
                         }
-                        Some("usage_update") => self.track_cost(update),
+                        Some("usage_update" | "config_option_update") => self.track_update(update),
                         _ => {}
                     }
                 }
@@ -799,6 +822,28 @@ impl Host {
                 break;
             }
             std::thread::sleep(POLL);
+        }
+        self.kill();
+    }
+
+    /// Tear down after a failed handshake: a session this process created is
+    /// closed once (bounded) when Devin supports it, then the process is killed.
+    /// The caller keeps reporting the original failure.
+    fn abandon(mut self) {
+        if self.created_session
+            && self.caps.close
+            && let Ok(id) = self
+                .conn
+                .request("session/close", &json!({"sessionId": self.session_id}))
+        {
+            let deadline = Instant::now() + CLOSE_TIMEOUT;
+            while Instant::now() < deadline {
+                match self.conn.recv_timeout(POLL) {
+                    Some(Incoming::Response { id: got, .. }) if got == id => break,
+                    Some(Incoming::Closed) => break,
+                    _ => {}
+                }
+            }
         }
         self.kill();
     }
@@ -893,41 +938,109 @@ fn prompt_error(error: &RpcError) -> StreamChunk {
     StreamChunk::Error(format!("Devin failed the turn: {detail}"))
 }
 
-/// The requested model must be what the session actually uses; Devin resolves
-/// fuzzy names and may fall back to a default silently.
+/// One `select` session config option: its current value and every listed value.
+struct Selector<'a> {
+    current: &'a str,
+    values: Vec<&'a str>,
+}
+
+/// Find the single option with `kind` as its id or category. Several matches,
+/// a non-`select` type, or a current value outside its list are errors: the
+/// gate cannot tell what the session will use.
+fn selector<'a>(
+    options: &'a [Value],
+    kind: &str,
+) -> std::result::Result<Option<Selector<'a>>, String> {
+    let mut found = options
+        .iter()
+        .filter(|option| option["id"] == kind || option["category"] == kind);
+    let Some(option) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(format!("Devin reported several `{kind}` session options"));
+    }
+    let values: Vec<&str> = option["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| match entry["options"].as_array() {
+            Some(group) => group.iter().collect::<Vec<_>>(),
+            None => vec![entry],
+        })
+        .filter_map(|entry| entry["value"].as_str())
+        .collect();
+    match option["currentValue"].as_str() {
+        Some(current) if option["type"] == "select" && values.contains(&current) => {
+            Ok(Some(Selector { current, values }))
+        }
+        _ => Err(format!(
+            "Devin reported an unreadable `{kind}` session option"
+        )),
+    }
+}
+
+/// Split a trailing `-<level>` off `id` when `<level>` is a listed thought level.
+fn split_level<'a, 'b>(id: &'a str, levels: &[&'b str]) -> (&'a str, Option<&'b str>) {
+    levels
+        .iter()
+        .find_map(|value| {
+            id.strip_suffix(value)
+                .and_then(|base| base.strip_suffix('-'))
+                .filter(|base| !base.is_empty())
+                .map(|base| (base, Some(*value)))
+        })
+        .unwrap_or((id, None))
+}
+
+/// The session must run exactly the requested model before any prompt.
+///
+/// Devin splits a model id such as `swe-2-1-max` into two selectors: `model`
+/// (the family plus a level suffix, e.g. `swe-2-1-medium`) and `thought_level`
+/// (e.g. `max`). A trailing `-<level>` counts as a level only when it is one of
+/// the session's `thought_level` values, so the family must match exactly and a
+/// requested level must be the session's current level. A speed selector must
+/// stay on its first (slowest) value. Missing, ambiguous, or conflicting
+/// settings fail closed.
 fn check_model(options: &Value, requested: &str) -> std::result::Result<(), String> {
-    let Some(option) = options
+    let options = options
         .as_array()
-        .and_then(|options| options.iter().find(|option| option["id"] == "model"))
-    else {
-        return Ok(());
+        .ok_or_else(|| capability_missing("session config options reporting the model"))?;
+    let model = selector(options, "model")?
+        .ok_or_else(|| capability_missing("a `model` session config option"))?;
+    let level = selector(options, "thought_level")?;
+    let levels = level
+        .as_ref()
+        .map_or(&[][..], |level| level.values.as_slice());
+    let (wanted_family, wanted_level) = split_level(requested, levels);
+    let (family, _) = split_level(model.current, levels);
+    let level_matches = match (wanted_level, &level) {
+        (None, _) => true,
+        (Some(wanted), Some(level)) => level.current == wanted,
+        (Some(_), None) => false,
     };
-    let Some(current) = option["currentValue"].as_str() else {
-        return Ok(());
-    };
-    let normalize = |value: &str| {
-        value
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect::<String>()
-    };
-    let needle = normalize(requested);
-    let mut names = vec![current.to_owned()];
-    if let Some(entry) = option["options"]
-        .as_array()
-        .and_then(|values| values.iter().find(|value| value["value"] == current))
-        && let Some(name) = entry["name"].as_str()
+    let speed_standard = match options
+        .iter()
+        .find(|option| option["id"] == "speed" || option["category"] == "speed")
     {
-        names.push(name.to_owned());
+        None => true,
+        Some(option) if option["type"] == "boolean" => option["currentValue"] == false,
+        Some(_) => selector(options, "speed")?
+            .is_some_and(|speed| speed.values.first() == Some(&speed.current)),
+    };
+    if wanted_family == family && level_matches && speed_standard {
+        return Ok(());
     }
-    if needle.is_empty() || names.iter().any(|name| normalize(name).contains(&needle)) {
-        Ok(())
-    } else {
-        Err(format!(
-            "requested Devin model '{requested}' is not available for this session (session model: '{current}')"
-        ))
-    }
+    let level = level.map_or("<none>", |level| level.current);
+    Err(format!(
+        "requested Devin model '{requested}' does not match this session (model '{}', thought level '{level}'){}",
+        model.current,
+        if speed_standard {
+            ""
+        } else {
+            " and a faster speed is selected"
+        }
+    ))
 }
 
 fn usage_round(

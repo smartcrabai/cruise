@@ -10,7 +10,9 @@
 //! `modes` (ids), `currentMode`, `sessionModel`, `authRequired`, `mcpClient`,
 //! `permissions` (`ToolCallUpdate`s), `toolCalls` (MCP `tools/call` params),
 //! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`, `modeEscape`,
-//! `hang`, `ignoreCancel`, `exitMidPrompt`.
+//! `hang`, `ignoreCancel`, `exitMidPrompt`, `configOptions` (returned verbatim
+//! from session setup), `configUpdate` (sent as `config_option_update` while
+//! answering `session/set_mode`). The agent records `{"pid": <id>}` first.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -38,6 +40,45 @@ pub fn write_devin_stub(dir: &Path, test_exe: &Path, test_name: &str) -> PathBuf
         ),
     );
     path
+}
+
+/// The process id the agent recorded, if it started.
+#[must_use]
+pub fn agent_pid(log: &Path) -> Option<u64> {
+    frames(log).iter().find_map(|frame| frame["pid"].as_u64())
+}
+
+/// Whether a process with `pid` still exists.
+#[must_use]
+pub fn process_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Session config options shaped like a real `devin acp` 3000.17.16 session
+/// started with `--model swe-2-1-max`: the model selector keeps the family with
+/// its default level suffix, while the reasoning level is a separate selector.
+#[must_use]
+pub fn observed_config_options(model: &str, thought_level: &str, speed: &str) -> Value {
+    let values = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| json!({"value": value, "name": value}))
+            .collect::<Vec<_>>()
+    };
+    json!([
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "accept-edits",
+         "options": values(&["accept-edits", "smart", "ask", "plan", "bypass"])},
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+         "options": values(&["swe-2-1-medium", "swe-2-1-ultrafast-medium", "fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium", "claude-opus-5-5-medium"])},
+        {"id": "thought_level", "name": "Thought level", "category": "thought_level", "type": "select", "currentValue": thought_level,
+         "options": values(&["low", "medium", "high", "xhigh", "max"])},
+        {"id": "speed", "name": "Speed", "category": "model_config", "type": "select", "currentValue": speed,
+         "options": values(&["standard", "fast"])}
+    ])
 }
 
 /// Read the frames recorded by the agent.
@@ -243,7 +284,9 @@ impl Agent {
         if let Some(id) = id {
             result["sessionId"] = json!(id);
         }
-        if let Some(model) = self.scenario["sessionModel"].as_str() {
+        if let Some(options) = self.scenario.get("configOptions") {
+            result["configOptions"] = options.clone();
+        } else if let Some(model) = self.scenario["sessionModel"].as_str() {
             result["configOptions"] = json!([{
                 "id": "model", "name": "Model", "type": "select", "currentValue": model,
                 "options": [{"value": model, "name": model}]
@@ -337,6 +380,7 @@ impl Agent {
     }
 
     fn serve(&mut self, connect: &McpConnector) {
+        self.record(&json!({"pid": std::process::id()}));
         while let Some(frame) = self.next_frame() {
             let id = frame["id"].clone();
             let method = frame["method"].as_str().unwrap_or_default().to_owned();
@@ -372,7 +416,13 @@ impl Agent {
                     let result = self.session_result(created);
                     self.reply(&id, &result);
                 }
-                "session/set_mode" | "session/close" => self.reply(&id, &json!({})),
+                "session/set_mode" => {
+                    if let Some(options) = self.scenario.get("configUpdate").cloned() {
+                        self.update(&json!({"sessionUpdate": "config_option_update", "configOptions": options}));
+                    }
+                    self.reply(&id, &json!({}));
+                }
+                "session/close" => self.reply(&id, &json!({})),
                 "session/prompt" => self.prompt(&id),
                 _ if !id.is_null() => {
                     self.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "nope"}}));
