@@ -15,6 +15,7 @@ use std::time::Duration;
 use futures::FutureExt as MapFutureExt;
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 
+use crate::backend::devin::{self, DevinRunnerConfig, stream_agent as stream_devin_agent};
 use crate::backend::effort::split_thinking_suffix;
 use crate::backend::jcode::{self, JcodeRunnerConfig, stream_agent as stream_jcode_agent};
 use crate::backend::stream::{ChunkOutcome, ChunkReducer, Folded, LineBuffer, StreamChunk};
@@ -83,6 +84,9 @@ pub struct PromptRun<'a> {
     pub computer_use: bool,
     /// Agent permission mode for this run.
     pub permission: crate::config::PermissionMode,
+    /// `resume` must continue the exact conversation: a backend that cannot
+    /// resume it fails instead of starting a fresh session.
+    pub strict_resume: bool,
     /// Jcode SDK tool restrictions. Command mode rejects explicit restrictions and
     /// ignores implicit `allow_commit` rules, retaining the commit guard.
     pub tool_policy: crate::tool_policy::ToolPolicy,
@@ -164,7 +168,7 @@ impl<'a> CommandAlternative<'a> {
 
 fn no_isolatable_candidate_error() -> CruiseError {
     CruiseError::InvalidStepConfig(
-        "no isolatable candidate available: require_bubblewrap removes command candidates from a mixed candidate chain".to_owned(),
+        "no isolatable candidate available: require_bubblewrap removes command and devin candidates from a mixed candidate chain".to_owned(),
     )
 }
 
@@ -181,7 +185,7 @@ fn isolatable_candidates(candidates: ModelCandidates, strict: bool) -> Result<Mo
     }
     let isolatable = candidates
         .into_iter()
-        .filter(|candidate| !candidate.backend.is_command())
+        .filter(|candidate| candidate.backend.supports_bubblewrap())
         .collect::<ModelCandidates>();
     if isolatable.is_empty() {
         return Err(no_isolatable_candidate_error());
@@ -257,10 +261,16 @@ fn runnable_candidates(
                         index + 1,
                     )))?;
             }
-            PromptBackend::Sdk(_) => {
+            PromptBackend::Sdk(Sdk::Jcode) => {
                 let (_, model, _) = jcode::parse_model_ref(candidate.model.as_deref())?;
                 if model.is_none_or(|model| model.trim().is_empty()) {
                     return Err(crate::workflow_defaults::missing_jcode_model_error());
+                }
+            }
+            PromptBackend::Sdk(Sdk::Devin) => {
+                validate_devin_request(req, index)?;
+                if let Some(model) = candidate.model.as_deref() {
+                    devin::validate_model(model)?;
                 }
             }
         }
@@ -304,6 +314,8 @@ pub enum Executor {
     Command { command: Vec<String> },
     /// Drive prompts through the official jcode Rust SDK (`sdk: jcode`).
     Jcode,
+    /// Drive prompts through the Devin CLI over ACP (`sdk: devin`).
+    Devin,
     /// An unsupported `sdk:` value. [`Executor::run`] reports it without
     /// executing a prompt.
     Unsupported { sdk: String },
@@ -334,6 +346,7 @@ impl Executor {
     pub fn new(sdk: Option<&str>, command: &[String]) -> Self {
         match sdk {
             Some("jcode") => Executor::Jcode,
+            Some("devin") => Executor::Devin,
             Some(other) => Executor::Unsupported {
                 sdk: other.to_string(),
             },
@@ -344,17 +357,32 @@ impl Executor {
         }
     }
 
-    /// Whether this executor drives prompts through the jcode SDK.
+    /// Whether this executor drives prompts through an SDK backend.
     #[must_use]
     pub fn is_sdk(&self) -> bool {
-        matches!(self, Executor::Jcode)
+        matches!(self, Executor::Jcode | Executor::Devin)
     }
 
     pub(crate) fn default_backend(&self) -> PromptBackend {
         match self {
             Self::Command { command } => PromptBackend::Command(Arc::from(command.as_slice())),
-            _ => Sdk::Jcode.into(),
+            Self::Devin => Sdk::Devin.into(),
+            Self::Jcode | Self::Unsupported { .. } => Sdk::Jcode.into(),
         }
+    }
+
+    /// Whether any effective candidate of `model` (after an optional step
+    /// override) runs on `sdk: devin`.
+    pub(crate) fn step_includes_devin(
+        &self,
+        step: Option<&str>,
+        model: Option<&ModelSpec>,
+    ) -> bool {
+        let base = self.default_backend();
+        let spec = crate::model_selection::step_model_spec(model, step, base.clone());
+        resolve_candidates(spec.as_ref().or(model), base)
+            .iter()
+            .any(|candidate| candidate.backend == Sdk::Devin.into())
     }
 
     pub(crate) fn uses_candidate_backends(&self, model: Option<&ModelSpec>) -> bool {
@@ -488,6 +516,10 @@ impl Executor {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "backend validation, isolation, and the read-only guard share one preflight"
+    )]
     async fn run_inner(
         &self,
         req: PromptRun<'_>,
@@ -528,6 +560,12 @@ impl Executor {
             ));
         }
 
+        if !has_candidate_backends && matches!(self, Self::Devin) {
+            validate_devin_request(&req, 0)?;
+            if let Some(model) = req.model.and_then(ModelSpec::primary) {
+                devin::validate_model(model)?;
+            }
+        }
         if let Some(entry) = req.subagent_model {
             if !has_candidate_backends && matches!(self, Self::Command { .. }) {
                 return Err(CruiseError::InvalidStepConfig(
@@ -544,6 +582,7 @@ impl Executor {
         });
         if has_sdk {
             if !has_candidate_backends
+                && matches!(self, Self::Jcode)
                 && let Ok((_, model, _)) =
                     jcode::parse_model_ref(req.model.and_then(ModelSpec::primary))
                 && model.is_none()
@@ -552,14 +591,28 @@ impl Executor {
             }
             validate_candidate(&req)?;
         }
+        let has_jcode = candidates
+            .as_ref()
+            .map_or(matches!(self, Self::Jcode), |candidates| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.backend.supports_bubblewrap())
+            });
         let isolated_jcode = if strict_isolation {
             require_isolation(bubblewrap_probe)?
         } else {
+            let unconfined = if has_sdk {
+                Some(Unconfined::Devin)
+            } else if self.includes_command(req.model) {
+                Some(Unconfined::Command)
+            } else {
+                None
+            };
             resolve_run_isolation(
                 isolation_requested,
-                has_sdk,
+                has_jcode,
                 bubblewrap_probe,
-                self.includes_command(req.model),
+                unconfined,
                 req.on_notice,
             )
         };
@@ -629,8 +682,11 @@ impl Executor {
             Executor::Jcode => {
                 run_sdk(req, sandbox_access, Sdk::Jcode.into(), None, None, false).await
             }
+            Executor::Devin => {
+                run_sdk(req, sandbox_access, Sdk::Devin.into(), None, None, false).await
+            }
             Executor::Unsupported { sdk } => Err(CruiseError::InvalidStepConfig(format!(
-                "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
+                "unsupported SDK \"{sdk}\"; only \"jcode\" and \"devin\" are supported"
             ))),
         }
     }
@@ -665,48 +721,63 @@ fn emit_bubblewrap_warning(on_notice: Option<&(dyn Fn(&str) + Send + Sync)>, mes
     }
 }
 
+/// A backend that cannot run inside Cruise's Bubblewrap sandbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unconfined {
+    Command,
+    Devin,
+}
+
 fn resolve_bubblewrap_isolation(
     requested: bool,
     available: bool,
-    command_backend: bool,
+    unconfined: Option<Unconfined>,
     on_notice: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> bool {
     if !requested {
         return false;
     }
-    if command_backend {
-        emit_bubblewrap_warning(
-            on_notice,
-            "Bubblewrap isolation unavailable; running command backend without isolation",
-        );
-        return false;
-    }
-    if available {
-        true
-    } else {
-        emit_bubblewrap_warning(
-            on_notice,
-            "Bubblewrap isolation unavailable; running without isolation",
-        );
-        false
+    match unconfined {
+        Some(Unconfined::Command) => {
+            emit_bubblewrap_warning(
+                on_notice,
+                "Bubblewrap isolation unavailable; running command backend without isolation",
+            );
+            false
+        }
+        Some(Unconfined::Devin) => {
+            emit_bubblewrap_warning(
+                on_notice,
+                "Bubblewrap isolation unavailable; running devin backend without isolation",
+            );
+            false
+        }
+        None if available => true,
+        None => {
+            emit_bubblewrap_warning(
+                on_notice,
+                "Bubblewrap isolation unavailable; running without isolation",
+            );
+            false
+        }
     }
 }
 
-/// Decides Bubblewrap isolation for one run. An SDK candidate in a mixed chain
-/// keeps isolation; only a run with no SDK candidate takes the command path.
-/// The availability probe runs only when an SDK attempt could use it.
+/// Decides Bubblewrap isolation for one run. A jcode candidate in a mixed
+/// chain keeps isolation; a run without one takes the unconfined backend's
+/// path. The availability probe runs only when a jcode attempt could use it.
 fn resolve_run_isolation(
     requested: bool,
-    has_sdk: bool,
+    has_jcode: bool,
     bubblewrap_present: impl FnOnce() -> bool,
-    includes_command: bool,
+    unconfined: Option<Unconfined>,
     on_notice: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> bool {
-    let available = requested && has_sdk && bubblewrap_present();
+    let available = requested && has_jcode && bubblewrap_present();
     resolve_bubblewrap_isolation(
         requested,
         available,
-        includes_command && !has_sdk,
+        unconfined.filter(|_| !has_jcode),
         on_notice,
     )
 }
@@ -1000,9 +1071,11 @@ async fn run_with_candidates_inner(
     let availability = crate::model_selection::availability(req.model, base.clone())?;
     let on_delta = req.stream.and_then(|s| s.on_stdout);
     let candidates = candidates.unwrap_or_else(|| resolve_candidates(req.model, base.clone()));
+    // Mixed chains (a command or Devin candidate) switch only on positive
+    // evidence that the previous attempt never sent its prompt.
     let typed_replay = candidates
         .iter()
-        .any(|candidate| candidate.backend.is_command());
+        .any(|candidate| candidate.backend != Sdk::Jcode.into());
     let primary = &candidates[0];
     if explicit_backends && let Some(policy) = &policy {
         policy.validate_candidates(&candidates)?;
@@ -1363,13 +1436,27 @@ async fn run_sdk(
         candidates,
         command_prompt,
         strict_isolation,
-        |_, model_ref| {
+        |sdk, model_ref| {
             if sandbox_access.require_bubblewrap
                 && req
                     .cancel_token
                     .is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(PromptAttemptError::Stop(CruiseError::Interrupted));
+            }
+            if req.strict_resume
+                && let Some(saved) = req.resume.as_ref().filter(|saved| saved.sdk != sdk)
+            {
+                return Err(PromptAttemptError::Stop(CruiseError::InvalidStepConfig(format!(
+                    "cannot continue a {} conversation on {sdk}; verification needs the saved conversation",
+                    saved.sdk
+                ))));
+            }
+            if sdk == Sdk::Devin {
+                return stream_devin_agent(
+                    build_devin_config(&req, model_ref)?,
+                    req.prompt.to_string(),
+                );
             }
             let subagent_model = subagent
                 .as_ref()
@@ -1388,6 +1475,82 @@ async fn run_sdk(
         },
     )
     .await
+}
+
+/// Reject requests `sdk: devin` cannot honor before any process starts.
+fn validate_devin_request(req: &PromptRun<'_>, index: usize) -> Result<()> {
+    let unsupported = if req.computer_use {
+        Some("computer_use (desktop control is a jcode tool)")
+    } else if req.subagent_model.is_some() {
+        Some("subagent_model")
+    } else {
+        None
+    };
+    match unsupported {
+        Some(feature) => Err(CruiseError::InvalidStepConfig(format!(
+            "model candidate #{} uses `sdk: devin`, which cannot honor {feature}",
+            index + 1
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A missing Devin CLI proves no prompt was sent, so a mixed chain may fall
+/// back; every other setup error stops the request.
+fn build_devin_config(
+    req: &PromptRun<'_>,
+    model_ref: Option<&str>,
+) -> std::result::Result<DevinRunnerConfig, PromptAttemptError> {
+    let stop = PromptAttemptError::Stop;
+    let path = req
+        .env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let current_dir = || std::env::current_dir().map_err(|error| stop(error.into()));
+    let cwd = match req.working_dir {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => current_dir()?.join(dir),
+        None => current_dir()?,
+    };
+    let model = model_ref
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    if let Some(model) = &model {
+        devin::validate_model(model).map_err(stop)?;
+    }
+    Ok(DevinRunnerConfig {
+        binary: devin::resolve_binary(path.as_deref(), Some(&cwd)).map_err(
+            |error| match error {
+                devin::ResolveError::NotFound(error) => PromptAttemptError::Safe(error),
+                devin::ResolveError::Invalid(error) => stop(error),
+            },
+        )?,
+        model,
+        cwd,
+        env: req.env.clone(),
+        permission: req.permission,
+        tool_policy: req.tool_policy.clone(),
+        tools: req.tools.clone(),
+        mcp_servers: req.mcp_servers.clone(),
+        resume_session_id: resume_for(req, Sdk::Devin),
+        strict_resume: req.strict_resume,
+        keep_session: keeps_conversation(req),
+        cancel: req.cancel_token.cloned(),
+    })
+}
+
+/// Whether the caller may continue this conversation in a later turn.
+fn keeps_conversation(req: &PromptRun<'_>) -> bool {
+    req.resume.is_some()
+        || req.on_session_id.is_some()
+        || req.tools.iter().any(|tool| {
+            matches!(
+                tool.name.as_str(),
+                crate::sdk_tools::SUBMIT_PLAN_TOOL | crate::sdk_tools::UPDATE_PLAN_TOOL
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1458,14 +1621,7 @@ fn build_jcode_config_with_access(
         permission: req.permission,
         tool_policy: req.tool_policy.clone(),
         cancel: req.cancel_token.cloned(),
-        keep_session_home: req.resume.is_some()
-            || req.on_session_id.is_some()
-            || req.tools.iter().any(|tool| {
-                matches!(
-                    tool.name.as_str(),
-                    crate::sdk_tools::SUBMIT_PLAN_TOOL | crate::sdk_tools::UPDATE_PLAN_TOOL
-                )
-            }),
+        keep_session_home: keeps_conversation(req),
     })
 }
 
@@ -1563,13 +1719,13 @@ mod tests {
         assert!(!super::resolve_bubblewrap_isolation(
             true,
             false,
-            false,
+            None,
             Some(&notice)
         ));
         assert!(super::resolve_bubblewrap_isolation(
             true,
             true,
-            false,
+            None,
             Some(&notice)
         ));
         assert_eq!(
@@ -1594,7 +1750,7 @@ mod tests {
             true,
             true,
             || true,
-            true,
+            Some(super::Unconfined::Command),
             Some(&notice)
         ));
         assert!(
@@ -1608,7 +1764,15 @@ mod tests {
             true,
             false,
             || true,
+            Some(super::Unconfined::Command),
+            Some(&notice)
+        ));
+        // Devin never runs inside Cruise's Bubblewrap sandbox.
+        assert!(!super::resolve_run_isolation(
             true,
+            false,
+            || true,
+            Some(super::Unconfined::Devin),
             Some(&notice)
         ));
         assert_eq!(
@@ -1616,7 +1780,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             [
-                "Warning: Fallback: Bubblewrap isolation unavailable; running command backend without isolation"
+                "Warning: Fallback: Bubblewrap isolation unavailable; running command backend without isolation",
+                "Warning: Fallback: Bubblewrap isolation unavailable; running devin backend without isolation"
             ]
         );
     }
@@ -1818,6 +1983,7 @@ mod tests {
                 resume: None,
                 computer_use: false,
                 permission: crate::config::PermissionMode::Full,
+                strict_resume: false,
                 tool_policy: crate::tool_policy::ToolPolicy::default(),
             })
             .await;
@@ -2101,6 +2267,7 @@ mod tests {
             resume: None,
             computer_use: false,
             permission: crate::config::PermissionMode::Full,
+            strict_resume: false,
             tool_policy: crate::tool_policy::ToolPolicy::default(),
         }
     }
@@ -2770,6 +2937,7 @@ mod tests {
                     resume: None,
                     computer_use: false,
                     permission: crate::config::PermissionMode::Full,
+                    strict_resume: false,
                     tool_policy: crate::tool_policy::ToolPolicy::default(),
                 })
                 .await
@@ -3817,6 +3985,7 @@ mod tests {
                 resume: None,
                 computer_use: false,
                 permission,
+                strict_resume: false,
                 tool_policy: crate::tool_policy::ToolPolicy::default(),
             })
             .await

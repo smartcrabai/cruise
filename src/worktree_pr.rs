@@ -624,6 +624,7 @@ async fn generate_pr_metadata_via_executor(
                     resume: None,
                     computer_use: false,
                     permission: crate::config::PermissionMode::Full,
+                    strict_resume: false,
                     tool_policy: crate::tool_policy::ToolPolicy::default(),
                 },
                 access,

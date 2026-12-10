@@ -7,17 +7,25 @@ use std::sync::Arc;
 #[serde(rename_all = "lowercase")]
 pub enum Sdk {
     Jcode,
+    Devin,
 }
 
 impl Sdk {
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        "jcode"
+        match self {
+            Self::Jcode => "jcode",
+            Self::Devin => "devin",
+        }
     }
 
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        (name == "jcode").then_some(Self::Jcode)
+        match name {
+            "jcode" => Some(Self::Jcode),
+            "devin" => Some(Self::Devin),
+            _ => None,
+        }
     }
 }
 impl std::fmt::Display for Sdk {
@@ -33,6 +41,7 @@ pub enum PromptBackend {
 }
 
 impl PromptBackend {
+    #[cfg(test)]
     pub(crate) fn from_config(command: &[String]) -> Self {
         if command.is_empty() {
             Sdk::Jcode.into()
@@ -52,10 +61,15 @@ impl PromptBackend {
         matches!(self, Self::Command(_))
     }
 
+    /// Only jcode runs inside Cruise's Bubblewrap sandbox.
+    pub(crate) fn supports_bubblewrap(&self) -> bool {
+        matches!(self, Self::Sdk(Sdk::Jcode))
+    }
+
     pub(crate) fn identity<'a>(&self, model: &'a str) -> &'a str {
         match self {
-            Self::Sdk(_) => crate::backend::effort::split_thinking_suffix(model).0,
-            Self::Command(_) => model,
+            Self::Sdk(Sdk::Jcode) => crate::backend::effort::split_thinking_suffix(model).0,
+            Self::Sdk(Sdk::Devin) | Self::Command(_) => model,
         }
     }
 }
@@ -84,8 +98,8 @@ fn entry_backend(entry: &ModelEntry, base: &PromptBackend) -> PromptBackend {
         if let Some(command) = &object.command {
             return PromptBackend::Command(Arc::from(command.as_slice()));
         }
-        if object.sdk.is_some() {
-            return Sdk::Jcode.into();
+        if let Some(sdk) = object.sdk.as_deref() {
+            return Sdk::from_name(sdk).unwrap_or(Sdk::Jcode).into();
         }
     }
     base.clone()

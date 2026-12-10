@@ -24,6 +24,14 @@ pub fn entry() {
     ) {
         std::process::exit(tool_policy::run_jcode_pre_tool_gate());
     }
+    if matches!(
+        &cli.command,
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::AcpTools,
+        }))
+    ) {
+        std::process::exit(crate::backend::devin::bridge::run_acp_tools_stdio());
+    }
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     if let Some(cli::Commands::Internal(cli::InternalArgs {
         command:
@@ -80,6 +88,8 @@ async fn runtime_main(cli: cli::Cli) {
         }
     };
     let result = Box::pin(run(cli)).await;
+    // Close Devin sessions kept for follow-up turns, with their private config.
+    backend::devin::release_all();
     telemetry.shutdown();
     if let Err(e) = result {
         eprintln!(
@@ -404,6 +414,9 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::JcodePreTool,
         })) => unreachable!("jcode pre-tool gate exits before runtime initialization"),
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::AcpTools,
+        })) => unreachable!("acp tools server exits before runtime initialization"),
         #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::JcodeRelay { .. },

@@ -439,6 +439,8 @@ pub struct InternalArgs {
 pub enum InternalCommand {
     /// Enforce this prompt's jcode pre-tool shell policy.
     JcodePreTool,
+    /// Serve Cruise tools to a Devin session over stdio MCP.
+    AcpTools,
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     JcodeRelay {
         #[arg(long)]
@@ -987,6 +989,20 @@ mod tests {
     #[test]
     fn internal_sync_base_requires_pr_number() {
         assert!(Cli::try_parse_from(["cruise", "internal", "sync-base"]).is_err());
+    }
+
+    #[test]
+    fn internal_acp_tools_parses() {
+        let cli = Cli::try_parse_from(["cruise", "internal", "acp-tools"])
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        match cli.command {
+            Some(Commands::Internal(InternalArgs {
+                command: InternalCommand::AcpTools,
+            })) => {}
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+        // It takes no arguments.
+        assert!(Cli::try_parse_from(["cruise", "internal", "acp-tools", "extra"]).is_err());
     }
 
     #[test]

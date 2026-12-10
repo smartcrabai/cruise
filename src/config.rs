@@ -2334,7 +2334,8 @@ pub(crate) fn validate_retry(config: &WorkflowConfig) -> crate::error::Result<()
             }
         }
     }
-    let backend = crate::model_selection::PromptBackend::from_config(&config.command);
+    let backend =
+        crate::executor::Executor::new(config.sdk.as_deref(), &config.command).default_backend();
     for spec in [config.model.as_ref(), config.plan_model.as_ref()]
         .into_iter()
         .flatten()
@@ -2361,7 +2362,7 @@ fn is_model_pattern(value: &str) -> bool {
 }
 
 /// SDK values accepted by [`validate_sdk`].
-const SUPPORTED_SDKS: &[&str] = &["jcode"];
+const SUPPORTED_SDKS: &[&str] = &["jcode", "devin"];
 
 /// Validate the top-level execution backend selection.
 ///
@@ -2392,21 +2393,44 @@ pub fn validate_sdk(config: &WorkflowConfig) -> crate::error::Result<()> {
         (true, Some(_)) => Err(CruiseError::InvalidStepConfig(
             "`sdk` and `command` are mutually exclusive; specify only one".to_string(),
         )),
-        (_, None) => Ok(()),
-        (false, Some(sdk)) => validate_sdk_name(sdk, "sdk"),
+        (_, None) => validate_devin_models(config),
+        (false, Some(sdk)) => {
+            validate_sdk_name(sdk, "sdk")?;
+            validate_devin_models(config)
+        }
     }
 }
 
-/// Validate an SDK name. Only `jcode` is supported.
+/// Devin chooses reasoning effort itself, so a `:effort` suffix on a Devin
+/// candidate is rejected rather than silently dropped.
+fn validate_devin_models(config: &WorkflowConfig) -> crate::error::Result<()> {
+    let base =
+        crate::executor::Executor::new(config.sdk.as_deref(), &config.command).default_backend();
+    for spec in [config.model.as_ref(), config.plan_model.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for candidate in crate::model_selection::resolve_candidates(Some(spec), base.clone()) {
+            if candidate.backend == crate::model_selection::Sdk::Devin.into()
+                && let Some(model) = candidate.model.as_deref()
+            {
+                crate::backend::devin::validate_model(model)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate an SDK name: `jcode` or `devin`.
 ///
 /// # Errors
 ///
-/// Returns an error when `sdk` is not `jcode`.
+/// Returns an error when `sdk` is neither `jcode` nor `devin`.
 pub fn validate_sdk_name(sdk: &str, _field: &str) -> crate::error::Result<()> {
     use crate::error::CruiseError;
     if !SUPPORTED_SDKS.contains(&sdk) {
         return Err(CruiseError::InvalidStepConfig(format!(
-            "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
+            "unsupported SDK \"{sdk}\"; only \"jcode\" and \"devin\" are supported"
         )));
     }
     Ok(())
@@ -2435,6 +2459,26 @@ fn prompt_steps(config: &WorkflowConfig) -> impl Iterator<Item = &StepConfig> {
         .filter(|step| {
             step.prompt.is_some() || step.prompt_file.is_some() || step.github_review.is_some()
         })
+}
+
+fn step_includes_devin(
+    config: &WorkflowConfig,
+    executor: &crate::executor::Executor,
+    step: &StepConfig,
+) -> bool {
+    executor.step_includes_devin(step.model.as_deref(), step_role_model(config, step))
+}
+
+fn step_role_model<'a>(config: &'a WorkflowConfig, step: &StepConfig) -> Option<&'a ModelSpec> {
+    if step.advisor {
+        crate::model_selection::advisor_spec(
+            config.advisor_model.as_ref(),
+            config.plan_model.as_ref(),
+            config.model.as_ref(),
+        )
+    } else {
+        config.model.as_ref()
+    }
 }
 
 fn step_includes_command(
@@ -2478,11 +2522,10 @@ fn step_is_command_only(
 /// the jcode backend or is configured on a non-prompt step.
 pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()> {
     let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
+    let planning =
+        crate::model_selection::planning_spec(config.plan_model.as_ref(), config.model.as_ref());
     if config.computer_use()
-        && executor.includes_command(crate::model_selection::planning_spec(
-            config.plan_model.as_ref(),
-            config.model.as_ref(),
-        ))
+        && (executor.includes_command(planning) || executor.step_includes_devin(None, planning))
     {
         return Err(computer_use_backend_error(None));
     }
@@ -2494,7 +2537,8 @@ pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()
         .chain(config.groups.values().flat_map(|group| &group.steps))
     {
         if step.computer_use.unwrap_or(config.computer_use())
-            && step_includes_command(config, &executor, step)
+            && (step_includes_command(config, &executor, step)
+                || step_includes_devin(config, &executor, step))
         {
             return Err(computer_use_backend_error(Some(name)));
         }
@@ -2503,7 +2547,8 @@ pub fn validate_computer_use(config: &WorkflowConfig) -> crate::error::Result<()
             for (child_name, child) in children {
                 let path = format!("{name}/{child_name}");
                 if child.computer_use.unwrap_or(config.computer_use())
-                    && step_includes_command(config, &executor, child)
+                    && (step_includes_command(config, &executor, child)
+                        || step_includes_devin(config, &executor, child))
                 {
                     return Err(computer_use_backend_error(Some(&path)));
                 }
@@ -2522,7 +2567,7 @@ pub(crate) fn planning_model_candidates(
     effective_auth_candidates(
         config,
         crate::model_selection::planning_spec(config.plan_model.as_ref(), config.model.as_ref()),
-        &crate::model_selection::PromptBackend::from_config(&config.command),
+        &crate::executor::Executor::new(config.sdk.as_deref(), &config.command).default_backend(),
     )
 }
 
@@ -2575,7 +2620,8 @@ pub(crate) fn execution_model_candidates(
         }
     }
 
-    let backend = PromptBackend::from_config(&config.command);
+    let backend: PromptBackend =
+        crate::executor::Executor::new(config.sdk.as_deref(), &config.command).default_backend();
     let mut candidates = effective_auth_candidates(config, config.model.as_ref(), &backend);
     for step in config
         .steps
@@ -2729,7 +2775,7 @@ fn computer_use_backend_error(step_name: Option<&str>) -> crate::error::CruiseEr
         |name| format!("step '{name}' computer_use"),
     );
     crate::error::CruiseError::InvalidStepConfig(format!(
-        "{subject} is unsupported: computer_use requires the jcode backend and cannot be used with the command backend"
+        "{subject} is unsupported: computer_use requires the jcode backend and cannot be used with the command or devin backend"
     ))
 }
 
@@ -2774,20 +2820,28 @@ fn validate_subagent_model(config: &WorkflowConfig) -> crate::error::Result<()> 
     use crate::model_selection::Sdk;
     let sdk = Sdk::Jcode;
     let executor = crate::executor::Executor::new(config.sdk.as_deref(), &config.command);
-    let validate_entry = |entry: &ModelEntry, field: &str, command: bool| {
+    let validate_entry = |entry: &ModelEntry, field: &str, command: bool, devin: bool| {
         if command {
             return Err(CruiseError::InvalidStepConfig(format!(
                 "{field} is not supported on the command backend"
             )));
         }
+        if devin {
+            return Err(CruiseError::InvalidStepConfig(format!(
+                "{field} is not supported on the devin backend"
+            )));
+        }
         validate_subagent_model_entry(entry, sdk, field)
     };
-    let workflow_command = executor.includes_command(crate::model_selection::planning_spec(
-        config.plan_model.as_ref(),
-        config.model.as_ref(),
-    ));
+    let planning =
+        crate::model_selection::planning_spec(config.plan_model.as_ref(), config.model.as_ref());
     if let Some(entry) = &config.subagent_model {
-        validate_entry(entry, "subagent_model", workflow_command)?;
+        validate_entry(
+            entry,
+            "subagent_model",
+            executor.includes_command(planning),
+            executor.step_includes_devin(None, planning),
+        )?;
     }
     for (name, step) in config
         .steps
@@ -2800,7 +2854,12 @@ fn validate_subagent_model(config: &WorkflowConfig) -> crate::error::Result<()> 
             step,
             config.subagent_model.as_ref(),
             &|entry, field, step| {
-                validate_entry(entry, field, step_includes_command(config, &executor, step))
+                validate_entry(
+                    entry,
+                    field,
+                    step_includes_command(config, &executor, step),
+                    step_includes_devin(config, &executor, step),
+                )
             },
         )?;
     }
@@ -5755,7 +5814,7 @@ steps:
         );
         assert_eq!(
             schema["properties"]["sdk"]["enum"],
-            serde_json::json!(["jcode"])
+            serde_json::json!(["jcode", "devin"])
         );
     }
 
@@ -6511,7 +6570,7 @@ steps:
                 "error must name the unsupported SDK, got: {message}"
             );
             assert!(
-                message.contains("only \"jcode\" is supported"),
+                message.contains("only \"jcode\" and \"devin\" are supported"),
                 "error must give the supported SDK, got: {message}"
             );
         }
@@ -7282,7 +7341,10 @@ steps:
             .unwrap_or_else(|error| panic!("{error:?}"));
         let message = err_string(validate_sdk(&config));
         assert!(message.contains("unsupported SDK \"claude\""), "{message}");
-        assert!(message.contains("only \"jcode\" is supported"), "{message}");
+        assert!(
+            message.contains("only \"jcode\" and \"devin\" are supported"),
+            "{message}"
+        );
     }
 
     // --- top-level `max_retries` field ---

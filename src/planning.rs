@@ -109,12 +109,7 @@ pub fn sdk_plan_tools_enabled(config: &WorkflowConfig) -> bool {
 fn selected_plan_candidates(config: &WorkflowConfig) -> crate::model_selection::ModelCandidates {
     let executor = Executor::new(config.sdk.as_deref(), &config.command);
     let model = Executor::plan_model(config.plan_model.as_ref(), config.model.as_ref());
-    let base: crate::model_selection::PromptBackend = if executor.is_sdk() {
-        crate::model_selection::Sdk::Jcode.into()
-    } else {
-        crate::model_selection::PromptBackend::from_config(&config.command)
-    };
-    crate::model_selection::resolve_candidates(model.as_ref(), base)
+    crate::model_selection::resolve_candidates(model.as_ref(), executor.default_backend())
 }
 
 /// Whether the planning chain mixes a command-capable candidate into per-candidate backends.
@@ -136,7 +131,16 @@ pub(crate) fn planning_has_sdk_candidate(config: &WorkflowConfig) -> bool {
     })
 }
 
-/// Whether every planning candidate runs on the jcode SDK, so SDK-only planning
+/// Whether every planning candidate runs on jcode (Manager conversations rely on
+/// jcode's durable session store).
+pub(crate) fn planning_chain_is_jcode_only(config: &WorkflowConfig) -> bool {
+    planning_chain_is_sdk_only(config)
+        && selected_plan_candidates(config)
+            .iter()
+            .all(|candidate| candidate.backend == crate::model_selection::Sdk::Jcode.into())
+}
+
+/// Whether every planning candidate runs on an SDK backend, so SDK-only planning
 /// features (tools, conversation retention, resume) may be used.
 pub(crate) fn planning_chain_is_sdk_only(config: &WorkflowConfig) -> bool {
     let executor = Executor::new(config.sdk.as_deref(), &config.command);
@@ -494,6 +498,7 @@ async fn run_plan_prompt_template_with_conversation(
                 resume: conversation_enabled.then(|| resume.clone()).flatten(),
                 computer_use: ctx.config.computer_use(),
                 permission: crate::config::PermissionMode::Full,
+                strict_resume: retain_turn_conversation,
                 tool_policy: crate::tool_policy::ToolPolicy::default(),
             },
             sandbox_access,
@@ -659,10 +664,11 @@ pub fn plan_conversation_key(config: &WorkflowConfig, config_identity: &str) -> 
     let mut hasher = Sha256::new();
     hasher.update(config_identity.as_bytes());
     hasher.update([0]);
-    let backend = if Executor::new(config.sdk.as_deref(), &config.command).is_sdk() {
-        "sdk"
-    } else {
-        "command"
+    // Jcode keeps the historical "sdk" marker so saved conversations stay resumable.
+    let backend = match Executor::new(config.sdk.as_deref(), &config.command) {
+        Executor::Devin => "sdk:devin",
+        executor if executor.is_sdk() => "sdk",
+        _ => "command",
     };
     hasher.update(backend.as_bytes());
     hasher.update([0]);

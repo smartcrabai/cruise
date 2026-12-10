@@ -1,4 +1,4 @@
-//! Configuration contracts for the sole supported SDK.
+//! Configuration contracts for the supported SDKs.
 use cruise::config::{WorkflowConfig, validate_config};
 
 fn config_error(yaml: &str) -> String {
@@ -20,7 +20,7 @@ fn removed_sdk_values_report_the_supported_sdk() {
         let error = config_error(&yaml);
         assert!(
             error.contains(&format!(
-                "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
+                "unsupported SDK \"{sdk}\"; only \"jcode\" and \"devin\" are supported"
             )),
             "{error}"
         );
@@ -203,4 +203,43 @@ fn jcode_rejects_remote_mcp_transports_but_keeps_stdio() {
     )
     .unwrap_or_else(|error| panic!("parse stdio config: {error}"));
     validate_config(&config).unwrap_or_else(|error| panic!("validate stdio config: {error}"));
+}
+
+#[test]
+fn devin_is_a_supported_sdk_for_workflows_and_candidates() {
+    for yaml in [
+        "sdk: devin\nmodel: opus\nsteps:\n  main:\n    prompt: inspect\n",
+        "sdk: devin\nsteps:\n  main:\n    prompt: inspect\n",
+        "sdk: jcode\nmodel:\n  - claude/claude-opus-4-6\n  - {model: opus, sdk: devin}\nplan_model:\n  - {model: opus, sdk: devin}\nsteps:\n  main:\n    prompt: inspect\n",
+        "sdk: devin\npermission: read-only\nmcp_servers:\n  docs:\n    command: docs-mcp\nsteps:\n  main:\n    prompt: inspect\n",
+    ] {
+        let config =
+            WorkflowConfig::from_yaml(yaml).unwrap_or_else(|error| panic!("parse {yaml}: {error}"));
+        validate_config(&config).unwrap_or_else(|error| panic!("validate {yaml}: {error}"));
+    }
+}
+
+#[test]
+fn devin_rejects_features_it_cannot_honor() {
+    for (yaml, expected) in [
+        (
+            "sdk: devin\nmodel: opus:high\nsteps:\n  main:\n    prompt: inspect\n",
+            "must not carry an `:effort` suffix",
+        ),
+        (
+            "model: [{model: 'opus:high', sdk: devin}]\nsteps:\n  main:\n    prompt: inspect\n",
+            "must not carry an `:effort` suffix",
+        ),
+        (
+            "sdk: devin\nmodel: opus\ncomputer_use: true\nsteps:\n  main:\n    prompt: inspect\n",
+            "computer_use requires the jcode backend",
+        ),
+        (
+            "sdk: devin\nmodel: opus\nsubagent_model: claude/sonnet\nsteps:\n  main:\n    prompt: inspect\n",
+            "not supported on the devin backend",
+        ),
+    ] {
+        let error = config_error(yaml);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
 }

@@ -95,6 +95,12 @@ pub(crate) fn cleanup(
                 CruiseError::Other(format!("could not clean jcode session home: {error}"))
             })
         }
+        // A Devin conversation lives only in a process held by this Cruise
+        // process (or in Devin's own store); nothing on disk belongs to Cruise.
+        Some("devin") => {
+            super::devin::release_session(session_id);
+            Ok(())
+        }
         Some(owner) => Err(CruiseError::Other(format!(
             "cannot clean conversation owned by unknown backend '{owner}'"
         ))),

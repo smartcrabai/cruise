@@ -207,7 +207,7 @@ fn removed_sdk_environment_values_report_only_jcode_is_supported() {
         assert!(!output.status.success(), "{diagnostic}");
         assert!(
             diagnostic.contains(&format!(
-                "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
+                "unsupported SDK \"{sdk}\"; only \"jcode\" and \"devin\" are supported"
             )),
             "{diagnostic}"
         );
