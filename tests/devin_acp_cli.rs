@@ -190,6 +190,39 @@ fn skip_step_reaches_cruise_through_the_real_tool_bridge() {
     );
 }
 
+/// Observed on Devin 3000.17.16 in `ask` mode: the bridge became ready and
+/// `skip_step` was listed, but no `tools/call` arrived. The optional step still
+/// finishes through the text marker, which is not a tool result, and the
+/// session stays in `ask`.
+#[test]
+fn read_only_skip_only_step_uses_the_marker_when_listed_tools_are_not_called() {
+    let fixture = Fixture::new();
+    let (ok, output) = fixture.run(
+        "sdk: devin\npermission: read-only\nsteps:\n  inspect:\n    prompt: '{input}'\n    if:\n      no-file-changes: failed\n",
+        &json!({
+            "mcpClient": true,
+            "mcpSequence": ["discover", "initialize", "initialized", "list"],
+            "chunks": ["NO_CHANGES_INTENTIONAL: nothing to change in a read-only look"]
+        }),
+    );
+    assert!(ok, "{output}");
+    assert!(
+        output.contains("intentional no-changes declared: nothing to change in a read-only look"),
+        "{output}"
+    );
+    let frames = fixture.frames();
+    assert!(
+        !frames.iter().any(|frame| frame.get("toolResult").is_some()),
+        "{frames:?}"
+    );
+    let modes: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/set_mode")
+        .map(|frame| frame["params"]["modeId"].clone())
+        .collect();
+    assert_eq!(modes, [json!("ask")], "{output}");
+}
+
 #[test]
 fn capability_errors_stop_before_any_prompt() {
     let fixture = Fixture::new();
