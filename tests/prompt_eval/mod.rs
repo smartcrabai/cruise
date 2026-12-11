@@ -347,6 +347,7 @@ async fn execute(
         on_session_id: None,
         resume: None,
         permission,
+        strict_resume: false,
         tool_policy: policy,
         computer_use: false,
         usage: None,
@@ -682,7 +683,7 @@ pub async fn run() -> Result<()> {
     let sdk = std::env::var("CRUISE_PROMPT_EVAL_SDK").unwrap_or_else(|_| "jcode".into());
     if sdk != "jcode" {
         return Err(format!(
-            "unsupported SDK \"{sdk}\"; only \"jcode\" is supported"
+            "unsupported SDK \"{sdk}\"; only \"jcode\" and \"devin\" are supported"
         ));
     }
     let candidate = required("CRUISE_PROMPT_EVAL_MODEL")?;

@@ -449,7 +449,9 @@ async fn strict_fallback_chain_naming_only_command_is_an_explicit_error() {
     };
 
     assert!(
-        error.to_string().contains("names only command candidates"),
+        error
+            .to_string()
+            .contains("names only command or devin candidates"),
         "{error}"
     );
     assert!(!temp.path().join("invoked").exists());
@@ -684,4 +686,115 @@ async fn strict_isolation_init_failure_stops_without_switching_candidates() {
         "{error}"
     );
     assert_eq!(starts, 1, "init failure must not switch candidates");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_isolation_removes_devin_candidates_like_commands() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": "cli", "command": ["/bin/sh", "-c", "touch invoked"]},
+        {"model": "opus", "sdk": "devin"}
+    ]));
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+
+    let Err(error) = Executor::Jcode
+        .run_with_candidate_origin(
+            req,
+            crate::backend::jcode::SandboxAccess {
+                require_bubblewrap: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+    else {
+        panic!("Devin cannot run inside Cruise's Bubblewrap sandbox");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("no isolatable candidate available"),
+        "{error}"
+    );
+    assert!(!temp.path().join("invoked").exists());
+}
+
+#[tokio::test]
+async fn devin_candidates_reject_unsupported_requests_before_launch() {
+    let spec = disabled_window_spec(json!([{"model": "opus", "sdk": "devin"}]));
+    let subagent = crate::config::ModelEntry::String("claude/sonnet".to_owned());
+    let effort = disabled_window_spec(json!([{"model": "opus:high", "sdk": "devin"}]));
+    let env = HashMap::new();
+    for (case, expected) in [
+        ("computer_use", "cannot honor computer_use"),
+        ("subagent_model", "cannot honor subagent_model"),
+        ("effort", "must not carry an `:effort` suffix"),
+    ] {
+        let mut req = base_req(&env);
+        req.model = Some(&spec);
+        match case {
+            "computer_use" => req.computer_use = true,
+            "subagent_model" => req.subagent_model = Some(&subagent),
+            _ => req.model = Some(&effort),
+        }
+        let Err(error) = Executor::Jcode.run(req).await else {
+            panic!("{case} must be rejected");
+        };
+        assert!(error.to_string().contains(expected), "{case}: {error}");
+    }
+}
+
+#[test]
+fn devin_is_selected_by_name_and_owns_its_default_backend() {
+    let executor = Executor::new(Some("devin"), &[]);
+    assert!(executor.is_sdk());
+    assert_eq!(executor.default_backend(), Sdk::Devin.into());
+    let spec = disabled_window_spec(json!(["opus"]));
+    assert!(executor.step_includes_devin(None, Some(&spec)));
+    assert!(!Executor::Jcode.step_includes_devin(None, Some(&spec)));
+}
+
+#[test]
+fn a_missing_devin_cli_is_safe_to_fall_back_but_bad_models_stop() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let env = HashMap::from([(
+        "PATH".to_owned(),
+        temp.path().to_string_lossy().into_owned(),
+    )]);
+    let mut req = base_req(&env);
+    req.working_dir = Some(temp.path());
+    assert!(matches!(
+        build_devin_config(&req, Some("opus")),
+        Err(PromptAttemptError::Safe(_))
+    ));
+    assert!(matches!(
+        build_devin_config(&req, Some("opus:high")),
+        Err(PromptAttemptError::Stop(_))
+    ));
+}
+
+#[tokio::test]
+async fn strict_resume_never_continues_another_sdk_conversation() {
+    let env = HashMap::new();
+    let spec = disabled_window_spec(json!(["opus"]));
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.resume = Some(SdkSessionId {
+        sdk: Sdk::Jcode,
+        id: "plan-conversation".to_owned(),
+    });
+    req.strict_resume = true;
+    let Err(error) = Executor::Devin.run(req).await else {
+        panic!("verification must not start a fresh Devin session");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("cannot continue a jcode conversation on devin"),
+        "{error}"
+    );
 }

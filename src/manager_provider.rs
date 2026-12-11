@@ -148,8 +148,8 @@ async fn prompt(
     )?;
     crate::config::validate_config(&config)?;
     let executor = Executor::new(config.sdk.as_deref(), &config.command);
-    if !executor.is_sdk() || !crate::planning::planning_chain_is_sdk_only(&config) {
-        return Err(CruiseError::Other("Manager conversation requires an interactive jcode SDK backend, not command. Configure `sdk: jcode` and a planning model in project or user workflow defaults.".into()));
+    if !executor.is_sdk() || !crate::planning::planning_chain_is_jcode_only(&config) {
+        return Err(CruiseError::Other("Manager conversation requires an interactive jcode SDK backend, not command or devin. Configure `sdk: jcode` and a planning model in project or user workflow defaults.".into()));
     }
     let scratch = Scratch::new()?;
     // Resolved workflow configuration may contain credentials. It is human review
@@ -216,6 +216,7 @@ async fn prompt(
             on_session_id: None,
             resume: None,
             permission: crate::config::PermissionMode::ReadOnly,
+            strict_resume: false,
             tool_policy: policy,
             computer_use: false,
         })

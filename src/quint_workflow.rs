@@ -337,6 +337,7 @@ impl Agent<'_> {
                     resume: None,
                     computer_use: !read_only && workflow.computer_use,
                     permission,
+                    strict_resume: false,
                     tool_policy,
                 },
                 crate::backend::jcode::SandboxAccess {

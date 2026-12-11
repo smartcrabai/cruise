@@ -5,7 +5,7 @@
 <a id="sdk-mode"></a>
 ## SDK 模式
 
-提示步骤可以通过设置顶层 `sdk` 字段，使用 jcode SDK 驱动，而不必通过 `command` 启动外部 CLI。`command` 和 `sdk` 互斥；只有在应用适用的 `default.yaml` 层后，两者都未设置时，才会使用默认的 `jcode` 后端。唯一受支持的 SDK 值是 `jcode`；其他值都会导致配置验证错误。
+提示步骤可以通过设置顶层 `sdk` 字段，使用 SDK 后端驱动，而不必通过 `command` 启动外部 CLI。`command` 和 `sdk` 互斥；只有在应用适用的 `default.yaml` 层后，两者都未设置时，才会使用默认的 `jcode` 后端。受支持的 SDK 值为 `jcode` 和 `devin`（参阅 [`sdk: devin`](#sdk-devin)）；其他值都会导致配置验证错误。
 
 <a id="startup-oauth-expiration-checks"></a>
 ### 启动时的 OAuth 过期检查
@@ -28,12 +28,12 @@ sdk: jcode        # Explicitly select jcode. If omitted, it is the fallback only
 
 在 jcode 模式下，`model`、`plan_model` 和每步的 `model` 都是模型引用，其覆盖优先级与命令模式相同（步骤 `model` > 顶层 `model` / `plan_model`）。可使用 `provider/model[:effort]`（例如 `claude/claude-opus-4-6`）或裸模型。可选的 `:effort` 后缀用于选择推理强度级别：`low` / `medium` / `high` / `xhigh` / `max`，以及别名 `minimal` / `min` / `med` 和数字写法 `1`..`4`。`off` / `none` / `0` / `5` 会被解析但不设置推理强度；其他后缀（例如 OpenRouter 的 `:free`）仍是模型 ID 的一部分。提供商或模型不支持某个推理强度时，该设置会被忽略。
 
-工作流级别的 `model` 和 `plan_model` 可以是字符串，也可以是混合字符串与候选对象的有序数组。Jcode 数组回退及显式字符串型 `retry.fallback_chains` 优先级保持不变。对象选择后端的语法与安全要求请参阅下文[混合后端候选项](#mixed-backend-candidates)。
+工作流级别的 `model` 和 `plan_model` 可以是字符串，也可以是混合字符串与候选对象的有序数组。Jcode 数组回退及显式字符串型 `retry.fallback_chains` 优先级保持不变。候选对象可选择 `sdk: jcode`、`sdk: devin` 或 `command`；语法与安全要求请参阅下文[混合后端候选项](#mixed-backend-candidates)。
 
 <a id="mixed-backend-candidates"></a>
 ### 混合后端候选项
 
-`model` / `plan_model` 数组可为每个候选项选择 jcode 或外部 command。对象只能出现在数组中，必须包含非空白 `model`。还可设置 `sdk: jcode`、`command` 和 `disabled_during`；`sdk` 与 `command` 不能同时出现。未知键、`null` 和无效值均会被拒绝。`command` 必须是非空 argv，执行文件名不能只有空白或包含 NUL（参数允许空字符串）。若设置 `disabled_during`，必须是符合现有语法的非空窗口列表。未设置后端字段的对象和字符串会继承生效的顶层后端，不会从前一候选项继承。
+`model` / `plan_model` 数组可为每个候选项选择 jcode、Devin 或外部 command。对象只能出现在数组中，必须包含非空白 `model`。还可设置 `sdk: jcode` 或 `sdk: devin`、`command` 和 `disabled_during`；`sdk` 与 `command` 不能同时出现。未知键、`null` 和无效值均会被拒绝。`command` 必须是非空 argv，执行文件名不能只有空白或包含 NUL（参数允许空字符串）。若设置 `disabled_during`，必须是符合现有语法的非空窗口列表。未设置后端字段的对象和字符串会继承生效的顶层后端，不会从前一候选项继承。
 
 ```yaml
 sdk: jcode
@@ -49,16 +49,16 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 
 保留传统兼容性：标量、单个字符串以及顶层 `command` 下仅含字符串的模型列表继续使用原有行为。字符串列表只使用第一项，并执行既有的同模型限流重试。包含候选对象的数组会按顺序选择候选项。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` 会替换整个字段；`CRUISE_SDK` / `CRUISE_COMMAND` 仅选择候选项继承的后端。workflow > project `default.yaml` > user `default.yaml` > app config 的优先级仍作用于整个字段。File-backed session 会重新读取配置；snapshot 保存已解析配置，且仅在内存中应用允许的请求环境覆盖，不会改写 snapshot。
 
-未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
+未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；Devin identity 使用精确的模型字符串；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
 
-启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表中存在 command 候选项时，仍会拒绝显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及除 `skip_step` 以外必需 SDK tools 的组合。`read-only` / `edit` 提示会跳过 command 候选项，并按顺序尝试剩余的 jcode 候选项；如果没有剩余候选项，则不会启动后端并会失败。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。
+启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表中存在 command 候选项时，仍会拒绝显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及除 `skip_step` 以外必需 SDK tools 的组合。`read-only` / `edit` 提示会跳过 command 候选项，并按顺序尝试剩余的 jcode 或 Devin 候选项；如果没有剩余候选项，则不会启动后端并会失败。Devin 候选项支持权限模式、`disallowed_tools`、advisor 步骤、工作流 `mcp_servers` 和交互式规划，但不支持 `computer_use` 或 `subagent_model`。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。
 
-启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
+启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 或 devin 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 
 混合模式下，只有在重试预算允许，且有证据表明前一次尝试已结束、未发送 prompt 也未产生副作用时才能切换。Jcode 可在 SDK worker 启动前发生 `WouldBlock`，或创建新会话时超时或断开连接且清理成功时切换。发送 prompt 后的错误（包括 `429`）不能证明可以安全重放。Command 只有在 spawn 错误证明子进程未启动时（Unix 上的 `WouldBlock`）才能切换。非零退出后的空 stdout 或 stderr 中的 `429` 不能作为证据。身份验证或权限错误、取消、输出、已观察到的效果，或发送或清理状态不确定时，都会返回原始错误而不启动下一次尝试。
 传统 SDK-only 和纯 command 路径保留原有重试行为；但恢复中的 SDK 尝试不会重放或切换。
 
-恢复仅对 SDK-only 候选链使用现有 SDK session ID 和 attach 路径；恢复中的尝试不会切换候选项。Ask、planning tools 和 SDK ID 不会传给 command。新的普通混合后端 `plan` / fix planning 仅支持 `interactive_planning: false`。交互式规划、Ask、`--grill`、resume、保持 SDK conversation 的 Verify 和 Manager conversation 仍仅支持 SDK。既有 command-only planning 保持不变。`advisor_model` 和 `subagent_model` 不增加候选对象语法。`retry.fallback_chains` 仍为字符串 DSL；若适用于含 command 候选项的列表，会报错而不是默默丢弃其中一条链。
+恢复仅对 SDK-only 候选链使用现有 SDK session ID 和 attach 路径；恢复中的尝试不会切换候选项。Ask、planning tools 和 SDK ID 不会传给 command。新的普通混合后端 `plan` / fix planning 仅支持 `interactive_planning: false`。交互式规划、Ask、`--grill`、resume 和保持 SDK conversation 的 Verify 仍仅支持 SDK；Manager conversation 则要求 jcode 后端。既有 command-only planning 保持不变。`advisor_model` 和 `subagent_model` 不增加候选对象语法。`retry.fallback_chains` 仍为字符串 DSL；若适用于含 command 候选项的列表，会报错而不是默默丢弃其中一条链。
 
 非交互规划使用计划内容生成 approval title，不会额外发送模型请求。PR metadata 和 `workflow generate` / `workflow make` 会按候选项选择对应后端和输出解析器，并保留原有输出格式与 workspace 边界。
 
@@ -68,7 +68,7 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 <a id="subagent-model"></a>
 ### 子智能体模型
 
-在工作流级别或提示步骤上设置 `subagent_model`，可为其启动的智能体选择模型。步骤值会覆盖工作流值。只接受单个非空白模型字符串，不接受对象、数组或回退链。该设置用于 jcode 提示步骤，`command:` 后端不支持。
+在工作流级别或提示步骤上设置 `subagent_model`，可为其启动的智能体选择模型。步骤值会覆盖工作流值。只接受单个非空白模型字符串，不接受对象、数组或回退链。该设置用于 jcode 提示步骤，`command:` 和 devin 后端不支持。
 
 ```yaml
 sdk: jcode
@@ -89,7 +89,7 @@ jcode 子智能体模型必须解析为有效的非空模型。
 
 模型按步骤 `model` → `advisor_model` → `plan_model` → 工作流 `model` 的顺序选择，空数组视为未设置。与 `plan_model` 一样，`advisor_model` 接受模型字符串，或包含可选 `disabled_during` 项的回退数组。可在工作流或用户／项目的 `default.yaml` 中设置，也可用 `CRUISE_ADVISOR_MODEL`（字符串或 JSON 数组）覆盖。`command:` 工作流会忽略从 `default.yaml` 继承的 `advisor_model`。它不是 `cruise config` 的设置项，也不影响其他提示。
 
-启用的顾问步骤需要 jcode。执行前检查（包括试运行）会豁免因标志关闭或被用户明确跳过的顾问步骤。`cruise workflow doctor` 只应用基于标志的跳过。顾问不会消耗 `cruise tell` 排队的指令。
+启用的顾问步骤需要 SDK 后端（jcode 或 devin）。执行前检查（包括试运行）会豁免因标志关闭或被用户明确跳过的顾问步骤。`cruise workflow doctor` 只应用基于标志的跳过。顾问不会消耗 `cruise tell` 排队的指令。
 
 执行前，Cruise 会生成会话产物 `<output_file>.diff`，可通过 `{file:<output_file>.diff}` 读取。文件先列出变更统计，再列出相对于 `HEAD` 的未提交补丁，包括未跟踪且未被忽略的文件，但排除 `.worktreeinclude` 中列出的路径。超过 256 KiB 时会在行边界截断并加上提示。每次尝试前或跳过步骤时，Cruise 都会清除旧建议，仅在成功后写入新建议。如果没有新建议，通过 `{file:<output_file>}` 读取时会报错，不会使用旧内容。
 
@@ -100,17 +100,54 @@ jcode 子智能体模型必须解析为有效的非空模型。
 
 `sdk: jcode` 使用官方 jcode Rust SDK，要求 jcode v0.88.0 或更高版本。启动时，Cruise 会验证 SDK 握手和所需能力（`sessions`，以及在注册了自定义工具时所需的 `session_tools`）；不会探测 CLI 版本。如果缺少所需能力，请升级 jcode。`model`、`plan_model` 和步骤级 `model` 字段接受 `provider/model[:effort]` 或裸模型。每次实际执行的 jcode 提示都必须解析出模型：普通提示先使用步骤 `model`，然后回退到工作流/默认 `model`；规划调用先使用 `plan_model`，然后回退到 `model`。已配置的 jcode 默认值、`JCODE_MODEL` 或恢复的会话都不能替代缺失的 Cruise 模型。缺少模型时，会创建或保留用户的 `default.yaml` 模板，并停止该请求。推理强度后缀通过 SDK 应用。
 
+<a id="sdk-devin"></a>
+### `sdk: devin` — 通过 ACP 使用 Devin CLI
+
+`sdk: devin` 通过 Agent Client Protocol（ACP）调用 [Devin CLI](https://docs.devin.ai/cli) 执行提示。可在顶层设置 `sdk: devin`，在 `model` / `plan_model` 数组的候选对象中设置 `{model: <name>, sdk: devin}`，或使用 `CRUISE_SDK=devin`、`cruise exec --instant --sdk devin`。
+
+**模型。** `model` 可省略；若指定，会原样传给 `devin acp --model <model>`。请使用 `devin models list` 中的模型 ID，例如 `swe-2-1-max`；不解析 `provider/`，识别出的 `:effort` 后缀会被拒绝。省略时使用 Devin 或企业的默认模型。冷却、`disabled_during` 和 `retry.fallback_chains` 匹配使用精确的模型字符串。会话建立后，Cruise 会在发送提示前读取最新的会话配置选项。Devin 会把带级别后缀的 ID 拆成两个选择器，例如 `swe-2-1-max` 对应 `model: swe-2-1-medium` 和 `thought_level: max`。模型系列必须完全一致，所请求的级别必须等于当前 `thought_level`，速度选择器必须是 `standard`（实测会话的常规速度 ID；ACP 的顺序只是 SHOULD，位置不构成依据）。模糊名称、其他系列、更快的变体以及缺失或重复的选择器都会在提示前以 `requested Devin model '<x>' does not match this session` 或能力错误失败。失败前已创建的会话在 Devin 支持 `session/close` 时会关闭一次。
+
+**启动与身份验证。** Cruise 从步骤的 `PATH` 中查找 `devin`（Windows 上为 `devin.exe` / `devin.cmd`），也可通过 `CRUISE_DEVIN_CLI_PATH` 指定 binary（绝对路径或相对于 cwd 的文件）。请按 Devin CLI 文档安装；Cruise 不会安装它。命令为 `devin --config <generated file> --respect-workspace-trust false acp [--model M]`，在步骤工作目录下运行，环境为进程环境加工作流/步骤的 `env`。身份验证由 Devin 管理：使用启动 Cruise 的环境（daemon 环境）中的 `WINDSURF_API_KEY`，或使用 `devin auth login` 凭据。不要把密钥写入工作流 YAML。Cruise 不会调用 ACP `authenticate`，也不会打开浏览器；收到 `auth_required` 时会失败，并提示运行 `devin auth login` 或在启动 Cruise 的环境中设置 `WINDSURF_API_KEY`。启动时的 OAuth 过期检查会跳过 Devin 候选项。Devin 在本地运行，但推理由 Cognition 托管；提示和仓库上下文会发送给 Devin，费用由 Devin 计费（企业版按 ACU 计）。
+
+生成的配置文件位于权限为 0600 的私有临时目录中，Cruise 关闭 Devin 会话时删除。它基于用户 Devin 配置（默认 `~/.config/devin/config.json`；Windows 为 `%APPDATA%\\devin\\config.json`；支持 JSON 或 JSONC），移除 `permission_mode` 并追加 Cruise 规则。项目 `.devin/` 配置和组织策略仍适用；Devin 的拒绝规则始终优先。
+
+**能力检查。** ACP 握手（协议版本必须为 1）及会话设置后，Cruise 会检查请求所需能力，包括固定会话模式、所需的 Cruise 工具桥，以及保持对话的 Verify 所需的会话恢复/加载能力；若缺失，会在发送提示前以 `Devin capability missing: <feature>` 停止。能力、身份验证和协议错误属于配置错误，不会触发模型回退。启动失败（找不到 `devin`）视为尚未启动，可回退到混合链的下一候选项。
+
+**权限。** Devin 不会以 bypass 模式运行。Cruise 用 `session/set_mode` 固定会话模式：`permission: read-only` 对应 `ask`；`edit` 和 `full` 对应 `accept-edits`。如果 Devin 在轮次中切换模式，Cruise 会取消该轮并以策略违规失败。生成配置中的规则允许 Cruise 工具桥 `mcp__cruise__*`；read-only 还会拒绝 `exec`、`edit`、`Write(**)` 及所有工作流 MCP 服务器工具；edit 拒绝 `exec`；full 会对每条 Cruise shell 规则拒绝 `Exec(<prefix>)`（显式 `shell:` 规则和隐式 Git 拒绝，除非设置 `allow_commit: true`）。`disallowed_tools` 会转换为 Devin 规则：`web` 拒绝 `Fetch(**)`；`mcp` / `mcp:<name>` 不传递相应服务器并拒绝其工具；`subagent` 设置 `subagents_enabled: false`。
+
+Cruise 决定每个 `session/request_permission` 请求，只回答 `allow_once` 或 `reject_once`，绝不选择会写入 Devin 配置的 `always`：
+
+| 权限请求 | read-only | edit | full |
+|--------------------|-----------|------|------|
+| read / search / think | allow | allow | allow |
+| edit / delete / move | reject | 仅允许步骤工作目录内的路径 | allow |
+| execute | reject | reject | 除非匹配 Cruise shell 拒绝规则，否则 allow |
+| fetch | 除非禁用 `web`，否则 allow | 除非禁用 `web`，否则 allow | 除非禁用 `web`，否则 allow |
+| Cruise 工具（`mcp__cruise__*`） | allow | allow | allow |
+| 工作流 MCP 工具 | reject | 除非被禁用，否则 allow | 除非被禁用，否则 allow |
+| `switch_mode` / 其他 / 未知 | reject | reject | reject |
+
+存在 shell 规则时，无法识别的命令会被拒绝。read-only 步骤还保留 Cruise 的工作区变更检测（`ReadOnlyWorkspaceChanged`）；edit 模式的 shell 禁令依赖 Devin 强制执行规则和模式。
+
+**Cruise 工具桥。** 当轮次需要 Cruise 工具（`skip_step`、`submit_plan`、`update_plan`、`ask_user`、`generate_title`、`submit_pr_metadata`）时，Cruise 会在 `session/new` 中传入名为 `cruise` 的私有、逐会话 stdio MCP 服务器，将调用转发到由随机令牌保护的 loopback listener。它不会写入用户配置，仅供该 Devin 会话使用；模型看到的是 `mcp__cruise__skip_step` 等 MCP 工具。交互式规划、`--grill`、`ask_user`、计划提交/修订、PR metadata、标题和 `skip_step` 均可像 jcode 一样使用。当 Devin 的 MCP 客户端在该会话的已认证连接上完成 `initialize` 应答并随后发送 `notifications/initialized` 时，工具桥即就绪；Cruise 不等待 `tools/list`。如果工具桥在 30 秒内未就绪，必需工具会导致能力错误；若该轮唯一需要的工具是 `skip_step`，则继续并可使用 `NO_CHANGES_INTENTIONAL:` 标记。在 `permission: read-only`（Devin 的 `ask` 模式）下，实测 Devin 3000.17.16 会列出 `skip_step` 但不调用；该模式下 Cruise 工具的实际调用尚未确认，因此只读步骤依赖该标记，Cruise 不会把标记计为工具结果。
+
+**对话。** Ask、计划修订、交互式规划和 Verify 通过在轮次间将 Devin 进程及 ACP 会话保留在 Cruise 进程中来继续；闲置的保留会话在 30 分钟后关闭。会话丢失（例如 daemon 重启）或轮次设置不同时，若 Devin 公布 `sessionCapabilities.resume`，则使用 `session/resume`；否则若公布 `loadSession`，使用 `session/load`（重放的历史不会作为输出显示）。如果两者都不支持，规划和 Ask 会启动新会话，并在提示中包含 Cruise 自身的产物；保持对话的 Verify 则以能力错误失败。Manager 对话仍要求 jcode。
+
+**不支持的功能。** `computer_use` 仅支持 jcode，使用 Devin 时会报错 `computer_use requires the jcode backend and cannot be used with the command or devin backend`；devin 后端不支持 `subagent_model`。在 `require_bubblewrap: true` 的严格混合链规则下，Devin 候选项与 command 候选项一样会被移除；只命名 command 或 devin 候选项的 `retry.fallback_chains` 会报错。非严格隔离请求会显示警告并在未隔离的情况下运行。
+
+**流式输出、取消与用量。** assistant 文本像 jcode 一样逐行流式输出；不会打印工具或思考更新。取消时发送 `session/cancel`，最多等待 5 秒，然后终止 Devin 进程组（包括 MCP 子进程）。除了步骤的 `timeout` 外，没有单次提示超时。提示一旦发送即成为重试屏障，不会再次发送。若 ACP prompt 响应中的 draft 字段 `usage` 提供 token 数，则记录该数据；若 `usage_update` 提供累计美元费用，则记录该轮的费用增量；否则用量为 `not_reported`。以 `end_turn` 以外的 stop reason 结束会使轮次失败；Devin 错误中的限流措辞会归为限流重试类别。
+
 <a id="computer-use"></a>
 #### 计算机使用
 
-工作流级 `computer_use` 默认为 `false`。将其设为 `true`，可允许提示轮次在 macOS 上使用 jcode 的 `macos_computer_use` 桌面控制工具；提示步骤可以覆盖工作流默认值。内置的 plan、fix-plan 和 ask-plan 轮次遵循工作流值；标题和 PR 描述生成始终关闭计算机使用功能。该工具仅支持 macOS，在 Linux 上无效。所有适用的模型候选项都必须使用 jcode，且不得设置 `command:` 后端。用户必须授予 macOS 辅助功能和屏幕录制权限。
+工作流级 `computer_use` 默认为 `false`。将其设为 `true`，可允许提示轮次在 macOS 上使用 jcode 的 `macos_computer_use` 桌面控制工具；提示步骤可以覆盖工作流默认值。内置的 plan、fix-plan 和 ask-plan 轮次遵循工作流值；标题和 PR 描述生成始终关闭计算机使用功能。该工具仅支持 macOS，在 Linux 上无效，且要求使用 jcode 后端。用户必须授予 macOS 辅助功能和屏幕录制权限。
 
 <a id="permission-modes"></a>
 ### 权限模式
 
 工作流级的 `permission` 默认为 `full`。提示步骤可以设置 `permission: read-only | edit | full` 来覆盖此默认值。`edit` 禁用 shell 执行，但保留直接编辑、写入和打补丁的工具。`read-only` 还会禁用文件修改工具。受限模式会强制关闭 `macos_computer_use`，即使设置了 `computer_use: true` 也是如此；jcode 按模式禁用的工具会合并到选定的 `JCODE_DISABLED_TOOLS` 列表中。
 
-- 仅含 command 后端/候选项的配置会因 `read-only` 和 `edit` 而被拒绝；混合列表中的这些提示会跳过 command 候选项，并按顺序使用剩余的 jcode 候选项。若无剩余候选项，则不会启动后端并会失败。
+- 仅含 command 后端/候选项的配置会因 `read-only` 和 `edit` 而被拒绝；混合列表中的这些提示会跳过 command 候选项，并按顺序使用剩余的 jcode 或 Devin 候选项。若无剩余候选项，则不会启动后端并会失败。`sdk: jcode` 和 `sdk: devin` 都会强制执行这两种模式。
 - 将 `read-only` 与 `allow_commit: true` 组合使用属于配置错误。`allow_commit: true` 仅移除 HEAD/ref 提交防护和隐式 Git 禁止规则，不会移除显式限制，也绝不会放宽权限模式。
 - 分组调用、`workflow_call` 或 `parallel` 包装层均不能设置 `permission`。请在内部提示步骤或并行提示子步骤上设置它。含有任何只读子步骤的并行块都只能包含只读提示子步骤。
 - `workflow_call` 被调用方的顶层 `permission` 会被忽略（采用调用方的默认值），但会保留被调用方内部的逐步骤覆盖设置。
@@ -182,7 +219,7 @@ interactive_planning: false   # tool-less, file-based planning
 <a id="mcp-servers-mcp_servers"></a>
 ### MCP 服务器（`mcp_servers`）
 
-可选的顶层 `mcp_servers` 映射使 MCP 服务器可用于每一次 jcode 提示执行：工作流提示步骤（包括并行子步骤）、`after-pr` 步骤、规划轮次、会话标题生成和 PR 描述生成。不支持逐步骤覆盖，但提示中的 `disallowed_tools: [mcp]` 或 `["mcp:<name>"]` 可以为某个步骤排除工作流条目；用户级 MCP 配置不受影响。被调用工作流的顶层 `mcp_servers` 会被忽略；调用方的设置继续生效。
+可选的顶层 `mcp_servers` 映射使 MCP 服务器可用于每一次 jcode 或 devin 提示执行：工作流提示步骤（包括并行子步骤）、`after-pr` 步骤、规划轮次、会话标题生成和 PR 描述生成。不支持逐步骤覆盖，但提示中的 `disallowed_tools: [mcp]` 或 `["mcp:<name>"]` 可以为某个步骤排除工作流条目；用户级 MCP 配置不受影响。被调用工作流的顶层 `mcp_servers` 会被忽略；调用方的设置继续生效。
 
 条目使用 MCP 服务器格式。对于本地服务器，可省略 `type`，或设置 `type: stdio`。HTTP 和 SSE 传输方式不受支持，会导致配置验证错误。`command` 后端无法接收 MCP 服务器：
 

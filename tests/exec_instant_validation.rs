@@ -129,7 +129,7 @@ fn sdk_validation_rejects_removed_backends() -> TestResult {
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("only \"jcode\" is supported"),
+            diagnostic.contains("only \"jcode\" and \"devin\" are supported"),
             "{diagnostic}"
         );
     }

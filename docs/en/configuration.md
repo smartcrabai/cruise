@@ -126,7 +126,7 @@ command:                   # LLM invocation command (mutually exclusive with `sd
 # sdk: jcode              # Use jcode-sdk (the fallback only when neither
                           # `command` nor `sdk` remains set after applicable
                           # `default.yaml` layers; see SDK Mode)
-# sdk: jcode is the only supported SDK value.
+# SDK values are `jcode` and `devin`; see [Devin CLI over ACP](sdk.md#sdk-devin).
 
 description: |             # one-line summary shown next to the filename in selectors (optional)
   Team-shared review-heavy flow with auto-PR.
@@ -145,7 +145,7 @@ languages:                # prompt languages (optional; defaults to English)
 # force_exec: false       # execute direct plan entry points in place (use --no-force-exec to opt out)
 # permission: full        # prompt permission: read-only | edit | full (default full)
 # disallowed_tools: [web, subagent, "shell:npm publish"] # SDK prompt deny list
-# computer_use: false     # jcode only, macOS: let prompts control the desktop (macos_computer_use)
+# computer_use: false     # jcode backend only, macOS: let prompts control the desktop (macos_computer_use)
 # Deprecated compatibility fields: pr_language and plan_language
 
 env:                      # environment variables applied to all steps (optional)
@@ -227,7 +227,7 @@ steps:
 
 ### Ordered mixed-backend candidates
 
-`model` and `plan_model` arrays may mix strings with candidate objects that select `sdk: jcode` or a `command` argv. Objects are array-only, require a nonblank `model`, accept optional `disabled_during`, and cannot set both backend fields. Without either selector, the candidate inherits the effective top-level backend. Strings inherit that backend as well.
+`model` and `plan_model` arrays may mix strings with candidate objects that select `sdk: jcode`, `sdk: devin`, or a `command` argv. Objects are array-only, require a nonblank `model`, accept optional `disabled_during`, and cannot set both backend fields. Without either selector, the candidate inherits the effective top-level backend. Strings inherit that backend as well. See [Devin CLI over ACP](sdk.md#sdk-devin).
 
 ```yaml
 sdk: jcode
@@ -238,7 +238,7 @@ model:
   - {model: provider-b/spare, sdk: jcode}
 ```
 
-Legacy scalar models and plain-string model lists under a top-level `command` keep their previous behavior: only the first entry is used, with the existing same-model rate-limit retry. An array containing candidate objects instead uses ordered candidate selection. Model resolution and environment overrides still replace or inherit the whole field as before; `plan_model` unset or empty inherits `model`. Mixed execution preflights the whole candidate chain and switches only when typed backend evidence proves retrying is safe. See [SDK mode](sdk.md#sdk-mode) for the strict capability and replay-safety contract.
+Legacy scalar models and plain-string model lists under a top-level `command` keep their previous behavior: only the first entry is used, with the existing same-model rate-limit retry. An array containing candidate objects instead uses ordered candidate selection. Model resolution and environment overrides still replace or inherit the whole field as before; `plan_model` unset or empty inherits `model`. Mixed execution preflights the whole candidate chain and switches only when typed backend evidence proves retrying is safe. See [SDK mode](sdk.md#sdk-mode) for the capability and replay-safety contract, and [Devin CLI over ACP](sdk.md#sdk-devin) for Devin's support and limitations.
 
 <a id="prompt-languages"></a>
 ### Prompt Languages
@@ -298,7 +298,7 @@ Process-level configuration overrides apply after workflow and defaults resoluti
 | `CRUISE_PLAN_MODEL` | `plan_model` | model |
 | `CRUISE_ADVISOR_MODEL` | `advisor_model` | model |
 | `CRUISE_SUBAGENT_MODEL` | `subagent_model` | model entry |
-| `CRUISE_SDK` | `sdk` | text (`jcode` only) |
+| `CRUISE_SDK` | `sdk` | text (`jcode` or `devin`) |
 | `CRUISE_COMMAND` | `command` | JSON array |
 | `CRUISE_MAX_RETRIES` | `max_retries` | integer |
 | `CRUISE_INTERACTIVE_PLANNING` | `interactive_planning` | boolean |

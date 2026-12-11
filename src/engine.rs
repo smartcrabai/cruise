@@ -2025,6 +2025,7 @@ pub(crate) async fn run_prompt_step(
                 resume: None,
                 computer_use,
                 permission,
+                strict_resume: false,
                 tool_policy,
             },
             sandbox_access,

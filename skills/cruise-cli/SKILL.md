@@ -3,7 +3,7 @@ name: cruise-cli
 description: Use when running, operating, or troubleshooting Cruise's CLI and resident daemon — the YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary, default backend. Covers command selection (plan / --plan / draft / run / exec / list / manager / clean / config / ssh / daemon / webui / update), GitHub issue input, planning variants, workflow catalog and flags, bounded run-all execution, session lifecycle, the experimental Goal-driven `cruise manager` (proposals, approval, goals, child sessions, prompts), workspace modes, config resolution, daemon environment and runtime file layout. Trigger whenever the user asks how to operate Cruise sessions, Manager goals, its CLI, daemon, or WebUI.
 ---
 
-cruise is a YAML-driven coding-agent workflow orchestrator with the jcode SDK as its primary and only SDK backend (`sdk: jcode`); custom CLI commands remain available through `command:`, including as ordered per-model candidates in mixed backend arrays. Workflows follow **plan → approve → run (write tests → implement → test → review) → usually open a PR → after-pr automation when a PR is created**. This skill is the operator's manual — how to *drive* cruise. For writing the workflow YAML itself, see the **cruise-config** skill.
+cruise is a YAML-driven coding-agent workflow orchestrator with jcode as its primary SDK backend and Devin CLI over ACP as an additional SDK backend; custom CLI commands remain available through `command:`, including as ordered per-model candidates in mixed backend arrays. Workflows follow **plan → approve → run (write tests → implement → test → review) → usually open a PR → after-pr automation when a PR is created**. This skill is the operator's manual — how to *drive* cruise. For writing the workflow YAML itself, see the **cruise-config** skill.
 
 ## Forges
 
@@ -169,7 +169,7 @@ For managed-only jcode authentication, read `relative_path` from `providers/jcod
 
 `cruise exec --instant --review --review-rounds 2 --verify 'cargo test' --verify 'cargo clippy' "task"` runs implement, optional review, then verification commands in order. The task must be nonblank. Review repeats only when its pass changes files, up to the positive pass limit (default 2); changes in the final pass are not reviewed again. A failed verification command fails the run rather than triggering a repair loop. Blank verification commands and commands containing braces are rejected.
 
-Use `--sdk jcode` and `--model <MODEL>` to select the SDK backend and model. The only supported SDK is `jcode`; `CRUISE_SDK` accepts no other value and takes precedence over these options. `CRUISE_MODEL` also takes precedence over `--model`. Instant bypasses workflow config discovery, including `CRUISE_CONFIG`, but uses the existing inline session snapshot, not a generated repository file. `--instant` conflicts with `-c/--config` and `-f/--flag`; the other instant options require it, and `--review-rounds` requires `--review`. Existing `--dry-run`, `--max-retries`, and `--rate-limit-retries` work; the retry budget cannot be lower than the review limit. Like other exec runs, it requires a git repository on an attached branch, allows existing changes, and retains paused/interrupted sessions for explicit resume. Remote example: `cruise ssh <host> -- exec --instant "task"`.
+Use `--sdk jcode` or `--sdk devin` and `--model <MODEL>` to select the SDK backend and model. `CRUISE_SDK` accepts `jcode` or `devin` and takes precedence over `--sdk`; see [Devin CLI over ACP](../../docs/en/sdk.md#sdk-devin). `CRUISE_MODEL` also takes precedence over `--model`. Instant bypasses workflow config discovery, including `CRUISE_CONFIG`, but uses the existing inline session snapshot, not a generated repository file. `--instant` conflicts with `-c/--config` and `-f/--flag`; the other instant options require it, and `--review-rounds` requires `--review`. Existing `--dry-run`, `--max-retries`, and `--rate-limit-retries` work; the retry budget cannot be lower than the review limit. Like other exec runs, it requires a git repository on an attached branch, allows existing changes, and retains paused/interrupted sessions for explicit resume. Remote example: `cruise ssh <host> -- exec --instant "task"`.
 
 ### Updating Cruise
 
@@ -272,7 +272,7 @@ The remote host owns its XDG session/config/state directories, jcode authenticat
 
 ### Built-in workflow flags
 
-`builtin:tdd` supports `cruise run <id> -f advisor` for one read-only second opinion after implementation, off by default and jcode-only. On success, the normal model evaluates fresh advice once and applies only confirmed in-scope defects. It does not request another review.
+`builtin:tdd` supports `cruise run <id> -f advisor` for one read-only second opinion after implementation, off by default and available with jcode or devin. On success, the normal model evaluates fresh advice once and applies only confirmed in-scope defects. It does not request another review.
 
 `builtin:tdd` also supports `-f interrogate` (off by default): after consolidate, a read-only `reproduce` step runs each REV/PLAN/WIRE worklist item's `repro:` command, and the host keeps only reproduced items (plus SIMP/DOC items) for apply. Not-reproduced items are dropped, blocked items stay `persists`, and a workspace change during reproduction stops the run.
 

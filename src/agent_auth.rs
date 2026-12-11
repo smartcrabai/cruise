@@ -158,7 +158,8 @@ pub(crate) fn ensure_agents_authenticated(
     };
     let mut targets = Vec::new();
     for candidate in candidates {
-        if candidate.backend.is_command() {
+        // Only jcode candidates use the jcode OAuth stores; Devin authenticates itself.
+        if candidate.backend != Sdk::Jcode.into() {
             continue;
         }
         let target = crate::backend::jcode::parse_model_ref(candidate.model.as_deref())

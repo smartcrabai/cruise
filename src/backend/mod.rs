@@ -5,6 +5,7 @@
 //! is a custom tool Cruise injects into a run.
 
 pub(crate) mod conversation;
+pub(crate) mod devin;
 pub mod effort;
 pub mod jcode;
 pub mod stream;

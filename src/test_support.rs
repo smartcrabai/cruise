@@ -4,6 +4,9 @@ use std::process::Command;
 use crate::session::{SessionPhase, SessionState};
 use crate::session_config::SessionConfigRef;
 
+#[cfg(unix)]
+pub mod fake_acp;
+
 /// Shared command-backend fixtures for workflow authoring tests.
 #[cfg(all(test, unix))]
 #[expect(clippy::unwrap_used)]

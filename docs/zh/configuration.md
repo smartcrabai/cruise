@@ -116,7 +116,7 @@ command:                   # LLM invocation command (mutually exclusive with `sd
 # sdk: jcode              # Use jcode-sdk (the fallback only when neither
                           # `command` nor `sdk` remains set after applicable
                           # `default.yaml` layers; see SDK Mode)
-# sdk: jcode is the only supported SDK value.
+# SDK 值为 `jcode` 和 `devin`；参阅 [通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)。
 
 description: |             # one-line summary shown next to the filename in selectors (optional)
   Team-shared review-heavy flow with auto-PR.
@@ -135,7 +135,7 @@ languages:                # prompt languages (optional; defaults to English)
 # force_exec: false       # execute direct plan entry points in place (use --no-force-exec to opt out)
 # permission: full        # prompt permission: read-only | edit | full (default full)
 # disallowed_tools: [web, subagent, "shell:npm publish"] # SDK prompt deny list
-# computer_use: false     # jcode only, macOS: let prompts control the desktop (macos_computer_use)
+# computer_use: false     # jcode backend only, macOS: let prompts control the desktop (macos_computer_use)
 # Deprecated compatibility fields: pr_language and plan_language
 
 env:                      # environment variables applied to all steps (optional)
@@ -203,7 +203,7 @@ steps:
 
 ### 有序混合后端候选项
 
-`model` / `plan_model` 数组除了字符串外，还可包含选择后端的候选对象（`sdk: jcode` 或 `command` argv）。对象只能出现在数组中，必须包含非空白的 `model`，可选 `disabled_during`，且不能同时设置两个后端字段。未指定后端的候选项和字符串会继承生效的顶层后端。
+`model` / `plan_model` 数组除了字符串外，还可包含选择后端的候选对象（`sdk: jcode`、`sdk: devin` 或 `command` argv）。对象只能出现在数组中，必须包含非空白的 `model`，可选 `disabled_during`，且不能同时设置两个后端字段。未指定后端的候选项和字符串会继承生效的顶层后端。另请参阅[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)。
 
 ```yaml
 sdk: jcode
@@ -214,7 +214,7 @@ model:
   - {model: provider-b/spare, sdk: jcode}
 ```
 
-传统标量以及顶层 `command` 下仅含字符串的模型列表保持原有行为：后者仅使用第一项，并保留同模型限流重试。包含候选对象的数组则按顺序选择候选项。模型解析和环境覆盖继续按原有方式替换或继承整个字段；未设置或为空的 `plan_model` 会继承 `model`。混合执行会预先检查整个候选链，并且只有后端类型化证据确认重试安全时才会切换。严格能力限制和重放安全条件请参阅 [SDK 模式](sdk.md#sdk-mode)。
+传统标量以及顶层 `command` 下仅含字符串的模型列表保持原有行为：后者仅使用第一项，并保留同模型限流重试。包含候选对象的数组则按顺序选择候选项。模型解析和环境覆盖继续按原有方式替换或继承整个字段；未设置或为空的 `plan_model` 会继承 `model`。混合执行会预先检查整个候选链，并且只有后端类型化证据确认重试安全时才会切换。严格能力限制和重放安全条件请参阅 [SDK 模式](sdk.md#sdk-mode)，Devin 的支持范围请参阅[通过 ACP 使用 Devin CLI](sdk.md#sdk-devin)。
 
 <a id="prompt-languages"></a>
 ### 提示词语言
@@ -274,7 +274,7 @@ pr_body_template: |
 | `CRUISE_PLAN_MODEL` | `plan_model` | 模型 |
 | `CRUISE_ADVISOR_MODEL` | `advisor_model` | 模型 |
 | `CRUISE_SUBAGENT_MODEL` | `subagent_model` | 模型条目 |
-| `CRUISE_SDK` | `sdk` | 文本（仅 `jcode`） |
+| `CRUISE_SDK` | `sdk` | 文本（`jcode` 或 `devin`） |
 | `CRUISE_COMMAND` | `command` | JSON 数组 |
 | `CRUISE_MAX_RETRIES` | `max_retries` | 整数 |
 | `CRUISE_INTERACTIVE_PLANNING` | `interactive_planning` | 布尔值 |

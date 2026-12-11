@@ -1,0 +1,459 @@
+//! A scripted Agent Client Protocol agent standing in for `devin acp`.
+//!
+//! Tests install [`write_devin_stub`] as the Devin CLI. The stub records its
+//! argv and re-executes the calling test binary, whose ignored entry point calls
+//! [`serve`]. The scenario is a JSON object passed through [`SCENARIO_ENV`]; every
+//! frame the agent receives, every permission answer, and every Cruise tool
+//! result is appended as one JSON line to the file named by [`LOG_ENV`].
+//!
+//! Recognized scenario keys: `protocolVersion`, `load`, `resume`, `close`,
+//! `modes` (ids), `currentMode`, `sessionModel`, `authRequired`, `mcpClient`,
+//! `permissions` (`ToolCallUpdate`s), `toolCalls` (MCP `tools/call` params),
+//! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`, `modeEscape`,
+//! `hang`, `ignoreCancel`, `exitMidPrompt`, `configOptions` (returned verbatim
+//! from session setup), `configUpdate` (sent as `config_option_update` while
+//! answering `session/set_mode`), `mcpSequence` (MCP client steps run on
+//! connect: `discover`, `initialize`, `initialized`, `list`; default
+//! `["initialize", "initialized", "list"]`). The agent records
+//! `{"pid": <id>}` first.
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+pub const SCENARIO_ENV: &str = "CRUISE_FAKE_ACP";
+pub const LOG_ENV: &str = "CRUISE_FAKE_ACP_LOG";
+
+/// Connects the fake agent, as an MCP client, to one `mcpServers` entry.
+pub type McpConnector = dyn Fn(&Value) -> (Box<dyn Write + Send>, Box<dyn BufRead + Send>);
+
+/// Install an executable `devin` stub in `dir` that runs `test_name` from
+/// `test_exe` as the agent.
+///
+/// # Panics
+/// Panics if the stub cannot be written.
+#[must_use]
+pub fn write_devin_stub(dir: &Path, test_exe: &Path, test_name: &str) -> PathBuf {
+    let path = dir.join("devin");
+    super::write_executable_script(
+        &path,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${LOG_ENV}.argv\"\nexec '{}' --ignored --exact {test_name} --nocapture -q\n",
+            test_exe.display()
+        ),
+    );
+    path
+}
+
+/// The process id the agent recorded, if it started.
+#[must_use]
+pub fn agent_pid(log: &Path) -> Option<u64> {
+    frames(log).iter().find_map(|frame| frame["pid"].as_u64())
+}
+
+/// Whether a process with `pid` still exists.
+#[must_use]
+pub fn process_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Session config options shaped like a real `devin acp` 3000.17.16 session
+/// started with `--model swe-2-1-max`: the model selector keeps the family with
+/// its default level suffix, while the reasoning level is a separate selector.
+#[must_use]
+pub fn observed_config_options(model: &str, thought_level: &str, speed: &str) -> Value {
+    let values = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| json!({"value": value, "name": value}))
+            .collect::<Vec<_>>()
+    };
+    json!([
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "accept-edits",
+         "options": values(&["accept-edits", "smart", "ask", "plan", "bypass"])},
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+         "options": values(&["swe-2-1-medium", "swe-2-1-ultrafast-medium", "fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium", "claude-opus-5-5-medium"])},
+        {"id": "thought_level", "name": "Thought level", "category": "thought_level", "type": "select", "currentValue": thought_level,
+         "options": values(&["low", "medium", "high", "xhigh", "max"])},
+        {"id": "speed", "name": "Speed", "category": "model_config", "type": "select", "currentValue": speed,
+         "options": values(&["standard", "fast"])}
+    ])
+}
+
+/// Read the frames recorded by the agent.
+#[must_use]
+pub fn frames(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The methods of every recorded request and notification, in order.
+#[must_use]
+pub fn methods(log: &Path) -> Vec<String> {
+    frames(log)
+        .iter()
+        .filter_map(|frame| frame["method"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The argv the stub received.
+#[must_use]
+pub fn argv(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(format!("{}.argv", log.display()))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Run the agent on stdin/stdout when the scenario environment is present.
+///
+/// # Panics
+/// Panics on malformed scenarios or I/O failures.
+pub fn serve(connect: &McpConnector) {
+    let (Ok(scenario), Ok(log)) = (std::env::var(SCENARIO_ENV), std::env::var(LOG_ENV)) else {
+        return;
+    };
+    let scenario: Value = serde_json::from_str(&scenario).unwrap_or_else(|error| panic!("{error}"));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut agent = Agent {
+        scenario,
+        log,
+        out: std::io::stdout(),
+        input: BufReader::new(std::io::stdin()).lines(),
+        mcp: None,
+        next_request: 0,
+        cancelled: false,
+    };
+    agent.serve(connect);
+}
+
+/// Spawn the `mcpServers` entry as a child process and talk to its stdio.
+///
+/// # Panics
+/// Panics if the server cannot be started.
+#[must_use]
+pub fn spawn_connector(server: &Value) -> (Box<dyn Write + Send>, Box<dyn BufRead + Send>) {
+    let mut command = std::process::Command::new(server["command"].as_str().unwrap_or_default());
+    for arg in server["args"].as_array().into_iter().flatten() {
+        command.arg(arg.as_str().unwrap_or_default());
+    }
+    for entry in server["env"].as_array().into_iter().flatten() {
+        command.env(
+            entry["name"].as_str().unwrap_or_default(),
+            entry["value"].as_str().unwrap_or_default(),
+        );
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn MCP server: {error}"));
+    let stdin = child.stdin.take().unwrap_or_else(|| panic!("stdin"));
+    let stdout = child.stdout.take().unwrap_or_else(|| panic!("stdout"));
+    std::mem::forget(child);
+    (Box::new(stdin), Box::new(BufReader::new(stdout)))
+}
+
+struct McpClient {
+    writer: Box<dyn Write + Send>,
+    reader: Box<dyn BufRead + Send>,
+    next: u64,
+}
+
+impl McpClient {
+    fn connect(server: &Value, connect: &McpConnector, sequence: &[Value]) -> Self {
+        let (writer, reader) = connect(server);
+        let mut client = Self {
+            writer,
+            reader,
+            next: 0,
+        };
+        for step in sequence {
+            match step.as_str().unwrap_or_default() {
+                // Devin 3000.17.16 opens with this method; the bridge rejects it.
+                "discover" => {
+                    client.call("server/discover", &json!({}));
+                }
+                "initialize" => {
+                    client.call(
+                        "initialize",
+                        &json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "0"}}),
+                    );
+                }
+                "initialized" => {
+                    writeln!(
+                        client.writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    )
+                    .and_then(|()| client.writer.flush())
+                    .unwrap_or_else(|error| panic!("{error}"));
+                }
+                "list" => {
+                    client.call("tools/list", &json!({}));
+                }
+                other => panic!("unknown mcpSequence step `{other}`"),
+            }
+        }
+        client
+    }
+
+    fn call(&mut self, method: &str, params: &Value) -> Value {
+        self.next += 1;
+        writeln!(
+            self.writer,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params})
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        self.writer
+            .flush()
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = self
+                .reader
+                .read_line(&mut line)
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert!(read > 0, "MCP server closed");
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame["id"] == self.next {
+                return frame["result"].clone();
+            }
+        }
+    }
+}
+
+struct Agent {
+    scenario: Value,
+    log: std::fs::File,
+    out: std::io::Stdout,
+    input: std::io::Lines<BufReader<std::io::Stdin>>,
+    mcp: Option<McpClient>,
+    next_request: u64,
+    cancelled: bool,
+}
+
+impl Agent {
+    fn record(&mut self, frame: &Value) {
+        writeln!(self.log, "{frame}").unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn send(&mut self, frame: &Value) {
+        let mut out = self.out.lock();
+        writeln!(out, "{frame}").unwrap_or_else(|error| panic!("{error}"));
+        out.flush().unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn reply(&mut self, id: &Value, result: &Value) {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    fn update(&mut self, update: &Value) {
+        self.send(&json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-1", "update": update}}));
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.scenario[name].as_bool().unwrap_or(false)
+    }
+
+    /// Read the next frame, recording it; `None` at EOF.
+    fn next_frame(&mut self) -> Option<Value> {
+        loop {
+            let line = self.input.next()?.ok()?;
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            self.record(&frame);
+            if frame["method"] == "session/cancel" {
+                self.cancelled = true;
+            }
+            return Some(frame);
+        }
+    }
+
+    fn modes(&self) -> Value {
+        let ids = self.scenario["modes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![json!("ask"), json!("accept-edits"), json!("bypass")]);
+        json!({
+            "currentModeId": self.scenario["currentMode"].as_str().unwrap_or("accept-edits"),
+            "availableModes": ids.iter().map(|id| json!({"id": id, "name": id})).collect::<Vec<_>>(),
+        })
+    }
+
+    fn session_result(&self, id: Option<&str>) -> Value {
+        let mut result = json!({"modes": self.modes()});
+        if let Some(id) = id {
+            result["sessionId"] = json!(id);
+        }
+        if let Some(options) = self.scenario.get("configOptions") {
+            result["configOptions"] = options.clone();
+        } else if let Some(model) = self.scenario["sessionModel"].as_str() {
+            result["configOptions"] = json!([{
+                "id": "model", "name": "Model", "type": "select", "currentValue": model,
+                "options": [{"value": model, "name": model}]
+            }]);
+        }
+        result
+    }
+
+    fn permission(&mut self, tool_call: &Value) {
+        self.next_request += 1;
+        let id = format!("perm-{}", self.next_request);
+        self.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {"sessionId": "sess-1", "toolCall": tool_call, "options": [
+                {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+            ]}
+        }));
+        while let Some(frame) = self.next_frame() {
+            if frame["id"] == id.as_str() {
+                let answer = json!({"permissionAnswer": frame["result"]["outcome"]});
+                self.record(&answer);
+                return;
+            }
+        }
+    }
+
+    fn prompt(&mut self, id: &Value) {
+        if let Some(error) = self.scenario.get("promptError") {
+            let error = error.clone();
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
+            return;
+        }
+        for tool_call in self.scenario["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.permission(&tool_call);
+        }
+        for call in self.scenario["toolCalls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let result = self
+                .mcp
+                .as_mut()
+                .unwrap_or_else(|| panic!("no MCP client"))
+                .call("tools/call", &call);
+            self.record(&json!({"toolResult": result}));
+        }
+        for chunk in self.scenario["chunks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
+        }
+        if self.flag("exitMidPrompt") {
+            std::process::exit(0);
+        }
+        if self.flag("modeEscape") {
+            self.update(
+                &json!({"sessionUpdate": "current_mode_update", "currentModeId": "bypass"}),
+            );
+        }
+        if self.flag("modeEscape") || self.flag("hang") {
+            while !self.cancelled {
+                if self.next_frame().is_none() {
+                    return;
+                }
+            }
+            if self.flag("ignoreCancel") {
+                while self.next_frame().is_some() {}
+                return;
+            }
+            self.reply(id, &json!({"stopReason": "cancelled"}));
+            return;
+        }
+        if let Some(cost) = self.scenario["costUsd"].as_f64() {
+            self.update(&json!({"sessionUpdate": "usage_update", "size": 1000, "used": 10, "cost": {"amount": cost, "currency": "USD"}}));
+        }
+        let mut result =
+            json!({"stopReason": self.scenario["stopReason"].as_str().unwrap_or("end_turn")});
+        if let Some(usage) = self.scenario.get("usage") {
+            result["usage"] = usage.clone();
+        }
+        self.reply(id, &result);
+    }
+
+    fn serve(&mut self, connect: &McpConnector) {
+        self.record(&json!({"pid": std::process::id()}));
+        while let Some(frame) = self.next_frame() {
+            let id = frame["id"].clone();
+            let method = frame["method"].as_str().unwrap_or_default().to_owned();
+            match method.as_str() {
+                "initialize" => {
+                    let session = |enabled: bool| if enabled { json!({}) } else { Value::Null };
+                    self.reply(&id, &json!({
+                            "protocolVersion": self.scenario["protocolVersion"].as_u64().unwrap_or(1),
+                            "agentCapabilities": {
+                                "loadSession": self.flag("load"),
+                                "sessionCapabilities": {"resume": session(self.flag("resume")), "close": session(self.flag("close"))}
+                            },
+                            "authMethods": []
+                        }),
+                    );
+                }
+                "session/new" | "session/resume" | "session/load" => {
+                    if self.flag("authRequired") {
+                        self.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Authentication required"}}));
+                        continue;
+                    }
+                    if self.flag("mcpClient")
+                        && let Some(server) = frame["params"]["mcpServers"]
+                            .as_array()
+                            .and_then(|servers| servers.iter().find(|s| s["name"] == "cruise"))
+                    {
+                        let sequence = self.scenario["mcpSequence"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                vec![json!("initialize"), json!("initialized"), json!("list")]
+                            });
+                        self.mcp = Some(McpClient::connect(server, connect, &sequence));
+                    }
+                    if method == "session/load" {
+                        self.update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}}));
+                    }
+                    let created = (method == "session/new").then_some("sess-1");
+                    let result = self.session_result(created);
+                    self.reply(&id, &result);
+                }
+                "session/set_mode" => {
+                    if let Some(options) = self.scenario.get("configUpdate").cloned() {
+                        self.update(&json!({"sessionUpdate": "config_option_update", "configOptions": options}));
+                    }
+                    self.reply(&id, &json!({}));
+                }
+                "session/close" => self.reply(&id, &json!({})),
+                "session/prompt" => self.prompt(&id),
+                _ if !id.is_null() => {
+                    self.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "nope"}}));
+                }
+                _ => {}
+            }
+        }
+    }
+}

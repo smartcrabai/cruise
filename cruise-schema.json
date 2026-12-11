@@ -32,8 +32,8 @@
     },
     "sdk": {
       "type": "string",
-      "enum": ["jcode"],
-      "description": "The only supported SDK backend; mutually exclusive with `command`. When omitted, applicable defaults select the backend, falling back to `jcode`. The jcode SDK uses the official Rust SDK and requires jcode CLI v0.88.0 or newer. Jcode prompts require an effective model reference."
+      "enum": ["jcode", "devin"],
+      "description": "SDK backend; mutually exclusive with `command`. Supported values: `jcode` and `devin`. When omitted, applicable defaults select the backend, falling back to `jcode`. The jcode SDK uses the official Rust SDK and requires jcode CLI v0.88.0 or newer; jcode prompts require an effective model reference. Devin uses the Devin CLI over ACP; see the SDK reference for authentication, permissions, capabilities, and limitations."
     },
     "mcp_servers": {
       "type": "object",
@@ -44,7 +44,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/McpServerConfig"
       },
-      "description": "Workflow-level stdio MCP servers for jcode prompt runs. Rejected with the command backend; HTTP and SSE transports are unsupported."
+      "description": "Workflow-level stdio MCP servers for jcode and devin prompt runs. Rejected with the command backend; HTTP and SSE transports are unsupported."
     },
     "model": {
       "oneOf": [
@@ -58,7 +58,7 @@
           }
         }
       ],
-      "description": "Default model for prompt steps. Every jcode prompt must resolve to an effective model. References use `provider/model[:effort]` or a bare model; recognized effort suffixes are reserved, while embedded slashes and unknown colon suffixes remain part of the model ID. Candidate objects may select `sdk: jcode` or a non-empty argv `command`; omitted backends inherit the effective workflow backend. Legacy command-only lists of strings use only their first entry, while candidate objects enable ordered candidate selection."
+      "description": "Default model for prompt steps. Every jcode prompt must resolve to an effective model; Devin models are optional and passed verbatim without `provider/` parsing, and recognized `:effort` suffixes are rejected. Jcode references use `provider/model[:effort]` or a bare model; recognized effort suffixes are reserved, while embedded slashes and unknown colon suffixes remain part of the model ID. Candidate objects may select `sdk: jcode`, `sdk: devin`, or a non-empty argv `command`; omitted backends inherit the effective workflow backend. Legacy command-only lists of strings use only their first entry, while candidate objects enable ordered candidate selection."
     },
     "plan_model": {
       "oneOf": [
@@ -72,19 +72,19 @@
           }
         }
       ],
-      "description": "Model or candidate list for plan-generation prompts; falls back to `model`. Candidate objects may select `sdk: jcode` or a non-empty argv `command`; omitted backends inherit the effective workflow backend."
+      "description": "Model or candidate list for plan-generation prompts; falls back to `model`. Candidate objects may select `sdk: jcode`, `sdk: devin`, or a non-empty argv `command`; omitted backends inherit the effective workflow backend. Devin models are passed verbatim and are optional."
     },
     "subagent_model": {
       "$ref": "#/$defs/SubagentModelEntry",
-      "description": "Default subagent model for jcode workflow prompt steps and planning. Plain model strings only; step values override it. One nonblank model with no arrays, fallback chain, or recognized `:effort` suffix."
+      "description": "Default subagent model for jcode workflow prompt steps and planning. Plain model strings only; step values override it. One nonblank model with no arrays, fallback chain, or recognized `:effort` suffix. Unsupported with command and devin backends."
     },
     "advisor_model": {
       "$ref": "#/$defs/AdvisorModelSpec",
-      "description": "SDK-only model or scheduled candidate list for advisor prompts, falling back to plan_model and model. Candidate backend overrides are not supported."
+      "description": "SDK-only model or scheduled candidate list for advisor prompts, falling back to plan_model and model. Supported by jcode and devin; candidate backend overrides are not supported."
     },
     "interactive_planning": {
       "type": "boolean",
-      "description": "Whether jcode planning uses session tools to ask questions and submit or revise the plan instead of writing `plan.md` directly. Default: true. Has no effect with a top-level `command` backend, which always uses file-based planning. A planning chain that includes candidate-level `command` entries in `model` or `plan_model` requires `false`."
+      "description": "Whether SDK planning uses session tools to ask questions and submit or revise the plan instead of writing `plan.md` directly. Default: true. Has no effect with a top-level `command` backend, which always uses file-based planning. A planning chain that includes candidate-level `command` entries in `model` or `plan_model` requires `false`."
     },
     "pr_language": {
       "type": "string",
@@ -163,11 +163,11 @@
     },
     "permission": {
       "$ref": "#/$defs/PermissionMode",
-      "description": "Default agent permission mode for prompt steps. Default: full. read-only and edit are unsupported with command: backends; read-only cannot be combined with allow_commit. Not a sandbox: read-only is enforced by tool restrictions plus a workspace snapshot diff."
+      "description": "Default agent permission mode for prompt steps. Default: full. read-only and edit are unsupported with command: backends; jcode and devin SDK backends support these modes. read-only cannot be combined with allow_commit. Not a sandbox: read-only is enforced by tool restrictions plus a workspace snapshot diff."
     },
     "computer_use": {
       "type": "boolean",
-      "description": "Allow jcode prompt turns to use the macOS desktop-control tool. Default: false; no effect on Linux. Unsupported with the command backend."
+      "description": "Allow jcode prompt turns to use the macOS desktop-control tool. Default: false; no effect on Linux. Unsupported with command and devin backends."
     },
     "flags": {
       "type": "object",
@@ -196,7 +196,7 @@
             "model": { "type": "string", "minLength": 1, "pattern": "\\S" },
             "sdk": {
               "type": "string",
-              "enum": ["jcode"],
+              "enum": ["jcode", "devin"],
               "description": "Candidate backend; omitted values inherit the effective workflow backend."
             },
             "command": {
@@ -276,7 +276,7 @@
         },
         "subagent_model": {
           "$ref": "#/$defs/SubagentModelEntry",
-          "description": "Plain Jcode subagent model string override for this prompt step; recognized `:effort` suffixes are rejected."
+          "description": "Plain jcode subagent model string override for this prompt step; command and devin backends do not support subagent models. Recognized `:effort` suffixes are rejected."
         },
         "prompt": {
           "type": "string",
@@ -289,7 +289,7 @@
         "advisor": {
           "type": "boolean",
           "default": false,
-          "description": "Run this ordinary top-level prompt as a read-only jcode advisor. Requires output_file and cannot allow commits."
+          "description": "Run this ordinary top-level prompt as a read-only jcode or devin advisor. Requires output_file and cannot allow commits."
         },
         "disallowed_tools": {
           "type": "array",
@@ -307,7 +307,7 @@
         "require_bubblewrap": {
           "type": "boolean",
           "default": false,
-          "description": "Request Linux jcode Bubblewrap isolation for an ordinary prompt or github-review step when available. If unavailable, the step runs without isolation with a warning; the command backend also runs without isolation with a warning. A launch failure after a successful availability probe fails the attempt."
+          "description": "Request Linux jcode Bubblewrap isolation for an ordinary prompt or github-review step when available. With `require_bubblewrap: true`, the strict mixed-chain rule removes command and devin candidates. If unavailable outside that rule, the step runs without isolation with a warning; command and devin backends also run without isolation with a warning. A launch failure after a successful availability probe fails the attempt."
         },
         "instruction": {
           "type": "string",

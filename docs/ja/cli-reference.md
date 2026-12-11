@@ -214,7 +214,7 @@ Git 管理されていないディレクトリでは警告を出してその場�
 
 `--skip-planning` を指定すると LLM を呼び出さず、入力をそのまま `plan.md` に書き込みます。対話型 TTY 上のフォアグラウンド `cruise plan --skip-planning` では引き続き承認メニューが開きます。stdin が非 TTY の場合と、バックグラウンド root `cruise --plan --skip-planning` の場合は Planned に自動承認されます（`force_exec: true` なら、issue input または他の opt-out がない限り workflow が直接実行されます。明示的に外すには `--no-force-exec` を指定します）。空または空白だけの入力は拒否されます。計画を自分で用意し、Cruise にはその実行だけを任せる場合に使います。
 
-`--grill` を使うと、SDK 計画が interview 形式になり、`plan.md` を書く前に agent が 1 つずつ質問し、回答を提案します。既定の `jcode` を含む SDK backend、対話型 terminal、`interactive_planning: true` が必要です。`--skip-planning` とは併用できず、初回計画にのみ適用されます。
+`--grill` を使うと、SDK 計画が interview 形式になり、`plan.md` を書く前に agent が 1 つずつ質問し、回答を提案します。既定の `jcode` を含む SDK backend が必要です。Devin CLI については [ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。対話型 terminal と `interactive_planning: true` も必要です。`--skip-planning` とは併用できず、初回計画にのみ適用されます。
 
 `--no-interactive-planning` を指定すると、workflow config が `interactive_planning: true` でも SDK 計画は直接ファイルに書き込む方式を使います。`--grill` とは併用できません。
 
@@ -224,7 +224,7 @@ Git 管理されていないディレクトリでは警告を出してその場�
 - `after_pr` は merge なしで after-PR 自動処理を有効にします。
 - `merge` は同じ after-PR 前処理に加えて、最後にネイティブの同期 squash merge を有効にします。GitHub では base から遅れている PR や競合している PR を、merge 前に自動で同期・復旧します。GitLab ではこの復旧は行いません。auto-merge を有効化せず、policy を回避せず、merge queue も使いません。
 - `formal_methods` は plan 承認後、`pre/*` や実装の前に Quint モデルだけを作成します。WebUI のセッション内パネル、または CLI で PNG を確認します。CLI は Kitty・iTerm2 の対応端末ではインラインに表示し、メニュー表示中に手動で開けるパスも出します。承認・却下（停止）・修正依頼（新版を確認）を選びます。[Quint のセットアップ](configuration.md#quint-workflow-review)。off の挙動は変わりません。
-- `advisor` は `builtin:tdd` の実装後に[読み取り専用のアドバイザー確認](sdk.md#advisor-steps)を一度だけ実行します（jcode 専用、既定はオフ）。通常の失敗時は `apply-advice` を飛ばし、成功時は `NO FINDINGS` の場合も通常モデルが助言を一度確認します。
+- `advisor` は `builtin:tdd` の実装後に[読み取り専用のアドバイザー確認](sdk.md#advisor-steps)を一度だけ実行します（jcode または devin、既定はオフ）。通常の失敗時は `apply-advice` を飛ばし、成功時は `NO FINDINGS` の場合も通常モデルが助言を一度確認します。
 - `interrogate` は `builtin:tdd` のレビューループに再現の門を足します（既定はオフ）。consolidate の後、読み取り専用の `reproduce` step が REV/PLAN/WIRE の各 worklist 項目の `repro:` コマンドを実行し、ホストは再現できた項目（と SIMP/DOC の項目）だけを apply に渡します。再現しない項目は `not reproduced` として落とし、blocked の項目は編集せず `persists` のままにします。再現中にワークスペースが変わると実行を止めます。
 - `evidence` は、レビューループの後に、変更が触る機能をリポジトリの検証 skill（`.agents/skills/verify-*/`。各 feature ファイルの `Covers:` のパスで対応付け）で動かし、PR/MR の `## Implementation evidence` に `### Feature journeys` を追加します（既定はオフ）。GitHub では、スクリーンショット・端末の画面・録画を `cruise-evidence` ブランチに push し、commit 単位でリンクします。skill がない、機能の失敗や blocked、資格情報らしい文字列、skill 外の編集のいずれかがあれば PR の前で止めます。PR の後にワークスペースが進んだ場合（CI 修正や base 同期）は、その節を stale と表示し、merge の前に証跡を取り直します。
 
@@ -295,7 +295,7 @@ Arguments:
 Options:
   -c, --config <PATH>              Path to the workflow config file; use __builtin__ or builtin:<name> for a built-in workflow (see Config File Resolution)
       --instant                    Build a single-agent workflow without a workflow YAML (requires INPUT; conflicts with --config and --flag)
-      --sdk <NAME>                 Instant SDK backend: jcode only (requires --instant)
+      --sdk <NAME>                 Instant SDK backend: jcode or devin (requires --instant; see sdk.md#sdk-devin)
       --model <MODEL>              Instant model (requires --instant)
       --review                     Add a bounded review loop (requires --instant)
       --review-rounds <N>          Maximum review passes, at least 1 (requires --review; default: 2)
@@ -314,7 +314,7 @@ workflow のステップを現在の directory で直接実行します。plan �
 
 再開時は、`cruise run <id> --max-retries <N>` で上書きしない限り、最初に明示した `--max-retries` が使われます。どちらも指定しない場合はワークフローの既定値が使われます。`--rate-limit-retries` は実行ごとに適用されます。
 
-`--instant` は workflow YAML を解決せず、単一の implement step を持つ workflow をその場で組み立てて使います。指定しない場合、`cruise exec` は通常の設定解決を維持します。config file がない対話型 terminal では分類済み selector に組み込み workflow が表示され、非対話実行では `tdd` を自動選択します。instant には空白でない task が必要です。workflow 既定値で command の pre-step を先頭に追加できます。workflow 既定値と環境 override は引き続き適用され、`CRUISE_SDK`（受け付ける値は `jcode` のみ）と `CRUISE_MODEL` は `--sdk` / `--model` より優先されます。
+`--instant` は workflow YAML を解決せず、単一の implement step を持つ workflow をその場で組み立てて使います。指定しない場合、`cruise exec` は通常の設定解決を維持します。config file がない対話型 terminal では分類済み selector に組み込み workflow が表示され、非対話実行では `tdd` を自動選択します。instant には空白でない task が必要です。workflow 既定値で command の pre-step を先頭に追加できます。workflow 既定値と環境 override は引き続き適用され、`CRUISE_SDK`（`jcode` と `devin` を受け付けます。[ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照）と `CRUISE_MODEL` は `--sdk` / `--model` より優先されます。
 
 ```sh
 cruise exec --instant --sdk jcode --model my-model --review --review-rounds 2 \
@@ -514,7 +514,7 @@ model:
 
 JSON も同じ list shape を使います。object は配列内のみで、空でない `model` が必須です。任意 field は `sdk: jcode`、`command`、`disabled_during` で、`sdk` と `command` は相互排他です。`null` と未知の key は拒否されます。backend を指定しない object は実効 top-level backend を継承し、直前の candidate の backend は継承しません。文字列も top-level backend を継承し、top-level `sdk` / `command` がない場合は jcode です。`openai/` や `openrouter/` は SDK 名ではなく model provider です。
 
-従来の scalar model と文字列のみの command array は既存動作を維持します。後者は先頭 entry のみを使い、従来の同一 model rate-limit retry を使います。candidate object を含む配列は command 候補を含め順序付き選択を行います。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は list 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend だけを変更します。該当する `retry.fallback_chains` は引き続き文字列 DSL であり、command 候補を含む list に適用される場合はエラーになります。厳格な capability 検証、安全な切替、identity、resume の規則は [SDK mode](sdk.md#sdk-mode) を参照してください。computer use には jcode が必要です。`mcp_servers` は stdio のみ対応し、HTTP/SSE entry は validation error です。
+従来の scalar model と文字列のみの command array は既存動作を維持します。後者は先頭 entry のみを使い、従来の同一 model rate-limit retry を使います。candidate object を含む配列は command と SDK 候補を含め順序付き選択を行います。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は list 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend だけを変更します。該当する `retry.fallback_chains` は引き続き文字列 DSL であり、command 候補を含む list に適用される場合はエラーになります。厳格な capability 検証、安全な切替、identity、resume の規則は [SDK mode](sdk.md#sdk-mode) を参照してください。Devin の対応範囲は [ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。
 
 <a id="candidate-unavailable-windows-disabled_during"></a>
 ## 候補を利用できない時間帯（`disabled_during`）

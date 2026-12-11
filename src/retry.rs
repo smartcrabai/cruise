@@ -33,9 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::effort::split_thinking_suffix;
 use crate::config::RetryConfig;
-#[cfg(test)]
-use crate::model_selection::Sdk;
-use crate::model_selection::{ModelAvailability, ModelCandidate, ModelCandidates, PromptBackend};
+use crate::model_selection::{
+    ModelAvailability, ModelCandidate, ModelCandidates, PromptBackend, Sdk,
+};
 
 /// Fallback-chain key used when no model-specific chain matches.
 pub(crate) const DEFAULT_CHAIN_KEY: &str = "default";
@@ -58,10 +58,10 @@ pub(crate) enum ModelSuffix<'a> {
 
 impl ModelReferenceFormat {
     fn for_backend(backend: &PromptBackend) -> Self {
-        if backend.is_command() {
-            Self::Exact
-        } else {
+        if *backend == Sdk::Jcode.into() {
             Self::LegacyEffort
+        } else {
+            Self::Exact
         }
     }
 
@@ -265,15 +265,15 @@ impl RetryPolicy {
                 if !chain_key_matches(key, &candidate.backend, model) {
                     continue;
                 }
-                if candidate.backend.is_command() {
-                    matches_command = true;
-                } else {
+                if candidate.backend.supports_bubblewrap() {
                     matches_sdk = true;
+                } else {
+                    matches_command = true;
                 }
             }
             if matches_command && !matches_sdk {
                 return Err(crate::error::CruiseError::InvalidStepConfig(format!(
-                    "`retry.fallback_chains` key `{key}` names only command candidates, which strict isolation removes"
+                    "`retry.fallback_chains` key `{key}` names only command or devin candidates, which strict isolation removes"
                 )));
             }
         }
@@ -2854,7 +2854,9 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.to_string().contains("names only command candidates"),
+            error
+                .to_string()
+                .contains("names only command or devin candidates"),
             "{error}"
         );
     }
