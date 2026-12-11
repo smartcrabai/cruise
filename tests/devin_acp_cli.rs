@@ -164,6 +164,8 @@ fn skip_step_reaches_cruise_through_the_real_tool_bridge() {
         "sdk: devin\nsteps:\n  inspect:\n    prompt: '{input}'\n    if:\n      no-file-changes: failed\n",
         &json!({
             "mcpClient": true,
+            // The order Devin 3000.17.16 used: no tools/list before the prompt.
+            "mcpSequence": ["discover", "initialize", "initialized"],
             "toolCalls": [{"name": "skip_step", "arguments": {"reason": "fixture says nothing to change"}}],
             "chunks": ["inspected"]
         }),

@@ -46,7 +46,13 @@ use crate::tool_policy::ToolPolicy;
 pub(crate) const BINARY_ENV: &str = "CRUISE_DEVIN_CLI_PATH";
 const PROTOCOL_VERSION: u64 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the launch gate waits for the tool bridge child to complete the
+/// MCP lifecycle. Unit tests shorten it so the failing paths stay quick.
+const BRIDGE_READY_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(5)
+} else {
+    Duration::from_secs(30)
+};
 /// Same settle window as the jcode backend.
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -499,19 +505,20 @@ impl Host {
             check_model(&self.config_options, model).map_err(Launch::Failed)?;
         }
         if let Some(bridge) = &self.bridge
-            && !bridge.wait_probe(BRIDGE_PROBE_TIMEOUT, cancel)
+            && !bridge.wait_ready(BRIDGE_READY_TIMEOUT, cancel)
         {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(Launch::Interrupted);
             }
-            // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback.
+            // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback;
+            // the bridge is stopped, so the turn runs without it, not ready.
             if config
                 .tools
                 .iter()
                 .any(|tool| tool.name != crate::sdk_tools::SKIP_STEP_TOOL)
             {
                 return Err(Launch::Failed(capability_missing(
-                    "Cruise tools: Devin did not connect to the Cruise tool bridge passed in `mcpServers`",
+                    "Cruise tools: Devin did not complete the MCP lifecycle (`initialize`, then `notifications/initialized`) with the Cruise tool bridge passed in `mcpServers`",
                 )));
             }
             if let Some(bridge) = self.bridge.take() {

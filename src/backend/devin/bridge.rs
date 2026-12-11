@@ -20,6 +20,8 @@
 //!
 //! Host↔child wire format: newline-delimited JSON, one object per line. The
 //! child opens with `{"token": "..."}`; afterwards each request is
+//! `{"id": n, "method": "ready"}` (sent once, after the MCP client answered
+//! `initialize` and then sent `notifications/initialized`),
 //! `{"id": n, "method": "tools/list"}` or
 //! `{"id": n, "method": "tools/call", "name": s, "arguments": obj}` and each
 //! reply carries the same `id`.
@@ -57,8 +59,9 @@ struct Shared {
     tools: ToolSet,
     token: String,
     shutdown: AtomicBool,
-    /// Set once an authenticated connection completed a `tools/list` exchange.
-    probed: AtomicBool,
+    /// Set once an authenticated connection reported the MCP lifecycle
+    /// complete: `initialize` answered, then `notifications/initialized`.
+    ready: AtomicBool,
     /// Clones of every live connection stream so [`ToolBridge::stop`] can
     /// unblock their reads.
     connections: Mutex<Vec<TcpStream>>,
@@ -98,7 +101,7 @@ impl ToolBridge {
             tools,
             token: token.clone(),
             shutdown: AtomicBool::new(false),
-            probed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             connections: Mutex::new(Vec::new()),
             handlers: Mutex::new(Vec::new()),
         });
@@ -128,14 +131,18 @@ impl ToolBridge {
         })
     }
 
-    /// `true` once an authenticated connection completed a `tools/list`.
+    /// `true` once the bridge child reported the MCP lifecycle complete
+    /// (`initialize` answered, then `notifications/initialized`) on an
+    /// authenticated connection. A `tools/list` exchange is not required:
+    /// the lifecycle specification does not have the client list tools
+    /// before using the server.
     ///
     /// Polls every few milliseconds until then, until `timeout` elapses, or
     /// until `cancel` (when given) is cancelled.
-    pub(crate) fn wait_probe(&self, timeout: Duration, cancel: Option<&CancellationToken>) -> bool {
+    pub(crate) fn wait_ready(&self, timeout: Duration, cancel: Option<&CancellationToken>) -> bool {
         let start = Instant::now();
         loop {
-            if self.shared.probed.load(Ordering::SeqCst) {
+            if self.shared.ready.load(Ordering::SeqCst) {
                 return true;
             }
             if start.elapsed() >= timeout {
@@ -277,7 +284,7 @@ fn run_connection(
         if frame.is_empty() {
             continue;
         }
-        let Some((response, listed_tools)) = answer_request(frame, shared) else {
+        let Some(response) = answer_request(frame, shared) else {
             continue;
         };
         if writer
@@ -288,14 +295,11 @@ fn run_connection(
         {
             return;
         }
-        if listed_tools {
-            shared.probed.store(true, Ordering::SeqCst);
-        }
     }
 }
 
 /// Answer one host-wire request frame; `None` for unparseable frames.
-fn answer_request(frame: &str, shared: &Arc<Shared>) -> Option<(String, bool)> {
+fn answer_request(frame: &str, shared: &Arc<Shared>) -> Option<String> {
     let request: serde_json::Value = serde_json::from_str(frame).ok()?;
     let id = request
         .get("id")
@@ -316,10 +320,15 @@ fn answer_request(frame: &str, shared: &Arc<Shared>) -> Option<(String, bool)> {
                     })
                 })
                 .collect::<Vec<_>>();
-            Some((
-                serde_json::json!({"id": id, "tools": tools}).to_string(),
-                true,
-            ))
+            Some(serde_json::json!({"id": id, "tools": tools}).to_string())
+        }
+        // The bridge child reports the completed MCP lifecycle here. Only an
+        // authenticated connection reaches this handler, and the flag is read
+        // once by the launch gate, so a late or repeated report cannot reopen
+        // a decided gate.
+        Some("ready") => {
+            shared.ready.store(true, Ordering::SeqCst);
+            Some(serde_json::json!({"id": id}).to_string())
         }
         Some("tools/call") => {
             let name = request
@@ -347,10 +356,7 @@ fn answer_request(frame: &str, shared: &Arc<Shared>) -> Option<(String, bool)> {
                 },
                 None => (format!("tool `{name}` is not available in this turn"), true),
             };
-            Some((
-                serde_json::json!({"id": id, "text": text, "isError": is_error}).to_string(),
-                false,
-            ))
+            Some(serde_json::json!({"id": id, "text": text, "isError": is_error}).to_string())
         }
         _ => None,
     }
@@ -381,7 +387,9 @@ pub(crate) fn run_acp_tools_stdio() -> i32 {
 }
 
 /// Serve newline-delimited MCP JSON-RPC 2.0 on `reader`/`writer`, forwarding
-/// `tools/list` and `tools/call` to the parent bridge at `addr`.
+/// `tools/list` and `tools/call` to the parent bridge at `addr` and reporting
+/// the completed lifecycle (`initialize` answered, then
+/// `notifications/initialized`) to it once as `ready`.
 ///
 /// Connects and authenticates to the host at start; a connection failure is an
 /// immediate error. Authentication failure cannot be detected until the first
@@ -401,6 +409,11 @@ pub(crate) fn serve_mcp(
 ) -> std::io::Result<()> {
     let mut host = HostConn::connect(addr, token)?;
     let mut next_host_id: u64 = 1;
+    // Readiness of this server, reported to the parent bridge exactly once:
+    // the `initialize` response must be written before `notifications/initialized`
+    // counts, matching the MCP lifecycle ordering.
+    let mut initialize_answered = false;
+    let mut ready_reported = false;
     let mut reader = reader;
     let mut line = String::new();
     loop {
@@ -426,12 +439,29 @@ pub(crate) fn serve_mcp(
                 continue;
             }
         };
+        let method = request
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         let Some(id) = request.get("id") else {
-            // Notifications (no id) are never answered.
+            // Notifications (no id) are never answered. The completion
+            // notification is the one lifecycle signal the parent bridge
+            // needs; anything earlier or repeated is ignored.
+            if method == "notifications/initialized" && initialize_answered && !ready_reported {
+                forward(
+                    &mut host,
+                    &mut next_host_id,
+                    serde_json::json!({"method": "ready"}),
+                )?;
+                ready_reported = true;
+            }
             continue;
         };
         let response = dispatch_mcp_request(&request, id, &mut host, &mut next_host_id)?;
         write_line(&mut writer, &response)?;
+        if method == "initialize" {
+            initialize_answered = true;
+        }
     }
 }
 
@@ -676,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_echo_failing_missing_and_probe() {
+    fn end_to_end_echo_failing_missing_and_ready() {
         let tools: ToolSet = Arc::new(RwLock::new(vec![echo_tool(), failing_tool()]));
         let bridge = ToolBridge::start(Arc::clone(&tools)).unwrap_or_else(|e| panic!("start: {e}"));
         let token = bridge.token.clone();
@@ -711,10 +741,6 @@ mod tests {
             )
         });
 
-        assert!(
-            bridge.wait_probe(Duration::from_secs(10), None),
-            "probe should complete once tools/list is served"
-        );
         server
             .join()
             .unwrap_or_else(|e| panic!("join: {e:?}"))
@@ -791,11 +817,13 @@ mod tests {
 
         // exactly seven responses: the notification got none.
         assert_eq!(frames.len(), 7, "frames: {frames:?}");
+        // The child reported the lifecycle synchronously before it exited.
+        assert!(bridge.shared.ready.load(Ordering::SeqCst));
         bridge.stop();
     }
 
     #[test]
-    fn wrong_token_is_rejected_and_probe_stays_false() {
+    fn wrong_token_is_rejected_and_ready_stays_false() {
         let tools: ToolSet = Arc::new(RwLock::new(vec![echo_tool()]));
         let bridge = ToolBridge::start(tools).unwrap_or_else(|e| panic!("start: {e}"));
 
@@ -804,7 +832,7 @@ mod tests {
         conn.write_all(br#"{"token":"wrong"}"#)
             .and_then(|()| conn.write_all(b"\n"))
             .unwrap_or_else(|e| panic!("write: {e}"));
-        conn.write_all(br#"{"id":1,"method":"tools/list"}"#)
+        conn.write_all(br#"{"id":1,"method":"ready"}"#)
             .and_then(|()| conn.write_all(b"\n"))
             .unwrap_or_else(|e| panic!("write: {e}"));
         let mut reader = BufReader::new(conn);
@@ -818,10 +846,112 @@ mod tests {
         );
 
         assert!(
-            !bridge.wait_probe(Duration::from_millis(200), None),
-            "probe must stay false without an authenticated tools/list"
+            !bridge.shared.ready.load(Ordering::SeqCst),
+            "a ready report on an unauthenticated connection must be ignored"
         );
         bridge.stop();
+    }
+
+    /// Run `serve_mcp` over `script` against a recording host stub and return
+    /// every host-wire frame the child sent after its token, in order. The
+    /// server reads to EOF and every forward is synchronous, so the result is
+    /// final once it returns: no timer decides the outcome.
+    fn host_frames(script: &[&str]) -> Vec<serde_json::Value> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("addr: {e}"))
+            .to_string();
+        let host = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap_or_else(|e| panic!("accept: {e}"));
+            let mut reader = BufReader::new(&stream);
+            let mut writer = &stream;
+            let mut frames = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let frame: serde_json::Value =
+                    serde_json::from_str(line.trim_end()).unwrap_or_else(|e| panic!("{e}"));
+                if frame.get("id").is_some() {
+                    let reply = serde_json::json!({"id": frame["id"], "tools": []});
+                    writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .unwrap_or_else(|e| panic!("reply: {e}"));
+                }
+                frames.push(frame);
+                line.clear();
+            }
+            frames
+        });
+        let input = script
+            .iter()
+            .flat_map(|frame| [frame, "\n"])
+            .collect::<String>();
+        serve_mcp(
+            Cursor::new(input.into_bytes()),
+            SharedWriter(Arc::new(Mutex::new(Vec::new()))),
+            &addr,
+            "token",
+        )
+        .unwrap_or_else(|e| panic!("serve: {e}"));
+        let frames = host.join().unwrap_or_else(|e| panic!("join: {e:?}"));
+        frames.into_iter().skip(1).collect()
+    }
+
+    const DISCOVER: &str = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#;
+    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#;
+    const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+
+    fn methods(frames: &[serde_json::Value]) -> Vec<&str> {
+        frames
+            .iter()
+            .filter_map(|frame| frame["method"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn ready_is_reported_once_after_initialize_then_initialized_without_a_tool_list() {
+        // The order Devin 3000.17.16 used: no tools/list before the prompt.
+        let frames = host_frames(&[DISCOVER, INITIALIZE, INITIALIZED, INITIALIZED]);
+        assert_eq!(methods(&frames), ["ready"]);
+        // tools/list stays informational and does not report anything extra.
+        let frames = host_frames(&[INITIALIZE, INITIALIZED, LIST, INITIALIZED]);
+        assert_eq!(methods(&frames), ["ready", "tools/list"]);
+    }
+
+    #[test]
+    fn ready_is_not_reported_without_the_ordered_lifecycle() {
+        for script in [
+            &[][..],
+            &[DISCOVER][..],
+            &[LIST][..],
+            &[INITIALIZE][..],
+            &[INITIALIZED, INITIALIZE][..],
+            &[DISCOVER, LIST, INITIALIZE][..],
+        ] {
+            let frames = host_frames(script);
+            assert!(
+                !methods(&frames).contains(&"ready"),
+                "{script:?}: {frames:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_bridge_accepts_no_late_ready_report() {
+        let tools: ToolSet = Arc::new(RwLock::new(vec![echo_tool()]));
+        let bridge = ToolBridge::start(tools).unwrap_or_else(|e| panic!("start: {e}"));
+        let (addr, token) = (bridge.addr, bridge.token.clone());
+        let shared = Arc::clone(&bridge.shared);
+        bridge.stop();
+        if let Ok(mut conn) = TcpStream::connect(addr) {
+            let _ = conn.write_all(format!("{{\"token\":\"{token}\"}}\n").as_bytes());
+            let _ = conn.write_all(b"{\"id\":1,\"method\":\"ready\"}\n");
+            let mut line = String::new();
+            let read = BufReader::new(conn).read_line(&mut line).unwrap_or(0);
+            assert_eq!(read, 0, "a stopped bridge must not answer: {line}");
+        }
+        assert!(!shared.ready.load(Ordering::SeqCst));
     }
 
     #[test]

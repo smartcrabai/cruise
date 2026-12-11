@@ -139,9 +139,10 @@ and run `bash scripts/check_sdk_model_specs.sh`. The suite includes Quint,
 Alloy, production Cucumber, CLI configuration and fallback contracts.
 
 For the `sdk: devin` ACP host lifecycle (capability gate, permission-mode
-enforcement, bridge probe, cross-process resume), see `DEVIN_ACP.md`; the same
+enforcement, bridge readiness, cross-process resume), see `DEVIN_ACP.md`; the same
 `bash scripts/check_sdk_model_specs.sh` run typechecks, tests, simulates and
-verifies `devin_acp_host.qnt` with the pinned toolchain.
+verifies `devin_acp_host.qnt` and `devin_bridge_readiness.qnt` with the pinned
+toolchain.
 
 For the opt-in advisor pass, see `ADVISOR.md` and run `bash scripts/check_advisor_specs.sh`.
 The bounded models check artifact freshness, fatal guard outcomes, model precedence,

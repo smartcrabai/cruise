@@ -36,6 +36,7 @@ MODEL=tests/formal/sdk_models.qnt
 MIXED_MODEL=tests/formal/mixed_model_backends.qnt
 ISOLATION_MODEL=tests/formal/mixed_isolation_selection.qnt
 DEVIN_ACP_MODEL=tests/formal/devin_acp_host.qnt
+DEVIN_READY_MODEL=tests/formal/devin_bridge_readiness.qnt
 # shellcheck disable=SC2016
 run_check versions bash -c '[[ $(node --version) == v26.14.0 ]] && node --version && java -version && java -XshowSettings:properties -version 2>&1 | grep -E "java.runtime.version = 25\\.0\\.5\\+8-LTS"'
 # Keep precise tool versions separate so each failure is visible in the receipt.
@@ -61,6 +62,10 @@ run_check devin-acp-quint-typecheck "$Q" typecheck "$DEVIN_ACP_MODEL"
 run_check devin-acp-quint-test "$Q" test "$DEVIN_ACP_MODEL" --backend typescript --seed 136 --out-itf "$RUN/devin_acp_test_{test}_{seq}.itf.json"
 run_check devin-acp-quint-simulation "$Q" run --seed 136 --max-samples 1000 --max-steps 16 --invariant safety --backend typescript --out-itf "$RUN/devin_acp_simulation_{seq}.itf.json" "$DEVIN_ACP_MODEL"
 run_check devin-acp-quint-verify node scripts/formal/verify_quint.cjs "$Q" "$DEVIN_ACP_MODEL" devin_acp_host 10 "$RUN/devin_acp_counterexample.itf.json"
+run_check devin-ready-quint-typecheck "$Q" typecheck "$DEVIN_READY_MODEL"
+run_check devin-ready-quint-test "$Q" test "$DEVIN_READY_MODEL" --backend typescript --seed 7485 --out-itf "$RUN/devin_ready_test_{test}_{seq}.itf.json"
+run_check devin-ready-quint-simulation "$Q" run --seed 7485 --max-samples 3000 --max-steps 14 --invariant safety --backend typescript --out-itf "$RUN/devin_ready_simulation_{seq}.itf.json" "$DEVIN_READY_MODEL"
+run_check devin-ready-quint-verify node scripts/formal/verify_quint.cjs "$Q" "$DEVIN_READY_MODEL" devin_bridge_readiness 10 "$RUN/devin_ready_counterexample.itf.json"
 # Alloy 6.2.0 has NO --expect option. Its documented equivalent is expect 0/1
 # on each model command. Validate every selected result, never trust exit 0 alone.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/sdk_models.als

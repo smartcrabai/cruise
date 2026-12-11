@@ -568,10 +568,12 @@ fn usage_and_cost_are_reported_per_turn() {
 }
 
 #[test]
-fn cruise_tools_are_served_over_the_bridge_after_a_probe() {
+fn cruise_tools_are_served_over_the_bridge_once_it_is_ready() {
     let fixture = Fixture::new();
     let mut config = fixture.config(&json!({
         "mcpClient": true,
+        // The observed Devin order: no tools/list before the prompt.
+        "mcpSequence": ["discover", "initialize", "initialized"],
         "toolCalls": [{"name": "echo", "arguments": {"text": "hi"}}],
         "permissions": [{"toolCallId": "t", "kind": "other", "name": "mcp__cruise__echo"}],
         "chunks": ["done"]
@@ -601,19 +603,107 @@ fn cruise_tools_are_served_over_the_bridge_after_a_probe() {
 }
 
 #[test]
-fn an_agent_that_ignores_mcp_servers_fails_the_tool_gate() {
+fn required_tools_without_a_ready_bridge_stop_before_any_prompt() {
+    // No connection, connection only, list/discover only, and the lifecycle
+    // out of order are all "not ready".
+    for sequence in [
+        None,
+        Some(json!([])),
+        Some(json!(["discover", "list"])),
+        Some(json!(["initialize"])),
+        Some(json!(["initialized", "initialize", "list"])),
+    ] {
+        let fixture = Fixture::new();
+        let mut scenario = json!({"chunks": ["x"], "close": true});
+        if let Some(sequence) = &sequence {
+            scenario["mcpClient"] = json!(true);
+            scenario["mcpSequence"] = sequence.clone();
+        }
+        let mut config = fixture.config(&scenario);
+        config.tools = vec![echo_tool()];
+        let collected = run(config, "x");
+        let message = collected.terminal.unwrap_or_default();
+        assert!(
+            message.contains("Devin capability missing: Cruise tools"),
+            "{sequence:?}: {message}"
+        );
+        assert!(!collected.barrier, "{sequence:?}");
+        let methods = fixture.methods();
+        assert!(
+            !methods.contains(&"session/prompt".to_owned()),
+            "{sequence:?}"
+        );
+        assert_eq!(
+            methods.iter().filter(|m| *m == "session/close").count(),
+            1,
+            "{sequence:?}: {methods:?}"
+        );
+        let pid = fake_acp::agent_pid(&fixture.log()).unwrap_or_else(|| panic!("agent pid"));
+        assert!(!fake_acp::process_alive(pid), "{sequence:?}");
+    }
+}
+
+#[test]
+fn a_skip_only_turn_without_a_ready_bridge_keeps_the_marker_fallback() {
     let fixture = Fixture::new();
-    let mut config = fixture.config(&json!({"chunks": ["x"]}));
-    config.tools = vec![echo_tool()];
-    let started = Instant::now();
+    let mut config = fixture.config(&json!({
+        "mcpClient": true,
+        "mcpSequence": ["initialize"],
+        "chunks": ["NO_CHANGES_INTENTIONAL: nothing to do"]
+    }));
+    let reason = Arc::new(std::sync::Mutex::new(None));
+    config.tools = vec![crate::sdk_tools::skip_step_tool(Arc::clone(&reason))];
     let collected = run(config, "x");
-    let message = collected.terminal.unwrap_or_default();
-    assert!(
-        message.contains("Devin capability missing: Cruise tools"),
-        "{message}"
+    assert!(collected.done, "{collected:?}");
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|m| *m == "session/prompt")
+            .count(),
+        1
     );
-    assert!(!collected.barrier);
-    assert!(started.elapsed() >= BRIDGE_PROBE_TIMEOUT);
+    assert!(
+        reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_ready_bridge_counts_only_a_successful_plan_tool_result() {
+    let submit = json!({"name": "submit_plan", "arguments": {"content": "# Plan"}});
+    let invalid = json!({"name": "submit_plan", "arguments": {}});
+    for (calls, persisted) in [
+        (json!([]), false),
+        (json!([invalid]), false),
+        (json!([submit]), true),
+    ] {
+        let fixture = Fixture::new();
+        let plan = fixture.dir.path().join("plan.md");
+        let flag: crate::sdk_tools::PlanPersistFlag =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut config = fixture.config(&json!({
+            "mcpClient": true,
+            "mcpSequence": ["initialize", "initialized"],
+            "toolCalls": calls,
+            "chunks": ["planned"]
+        }));
+        config.tools = vec![crate::sdk_tools::submit_plan_tool(
+            plan.clone(),
+            Arc::clone(&flag),
+        )];
+        let collected = run(config, "x");
+        assert!(collected.done, "{calls}: {collected:?}");
+        // Readiness and a finished turn never stand in for the plan result.
+        assert_eq!(
+            flag.load(std::sync::atomic::Ordering::SeqCst),
+            persisted,
+            "{calls}"
+        );
+        assert_eq!(plan.exists(), persisted, "{calls}");
+    }
 }
 
 #[test]

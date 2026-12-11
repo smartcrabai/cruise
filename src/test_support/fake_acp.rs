@@ -12,7 +12,10 @@
 //! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`, `modeEscape`,
 //! `hang`, `ignoreCancel`, `exitMidPrompt`, `configOptions` (returned verbatim
 //! from session setup), `configUpdate` (sent as `config_option_update` while
-//! answering `session/set_mode`). The agent records `{"pid": <id>}` first.
+//! answering `session/set_mode`), `mcpSequence` (MCP client steps run on
+//! connect: `discover`, `initialize`, `initialized`, `list`; default
+//! `["initialize", "initialized", "list"]`). The agent records
+//! `{"pid": <id>}` first.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -170,24 +173,40 @@ struct McpClient {
 }
 
 impl McpClient {
-    fn connect(server: &Value, connect: &McpConnector) -> Self {
+    fn connect(server: &Value, connect: &McpConnector, sequence: &[Value]) -> Self {
         let (writer, reader) = connect(server);
         let mut client = Self {
             writer,
             reader,
             next: 0,
         };
-        client.call(
-            "initialize",
-            &json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "0"}}),
-        );
-        writeln!(
-            client.writer,
-            "{}",
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        )
-        .unwrap_or_else(|error| panic!("{error}"));
-        client.call("tools/list", &json!({}));
+        for step in sequence {
+            match step.as_str().unwrap_or_default() {
+                // Devin 3000.17.16 opens with this method; the bridge rejects it.
+                "discover" => {
+                    client.call("server/discover", &json!({}));
+                }
+                "initialize" => {
+                    client.call(
+                        "initialize",
+                        &json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "0"}}),
+                    );
+                }
+                "initialized" => {
+                    writeln!(
+                        client.writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    )
+                    .and_then(|()| client.writer.flush())
+                    .unwrap_or_else(|error| panic!("{error}"));
+                }
+                "list" => {
+                    client.call("tools/list", &json!({}));
+                }
+                other => panic!("unknown mcpSequence step `{other}`"),
+            }
+        }
         client
     }
 
@@ -407,7 +426,13 @@ impl Agent {
                             .as_array()
                             .and_then(|servers| servers.iter().find(|s| s["name"] == "cruise"))
                     {
-                        self.mcp = Some(McpClient::connect(server, connect));
+                        let sequence = self.scenario["mcpSequence"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                vec![json!("initialize"), json!("initialized"), json!("list")]
+                            });
+                        self.mcp = Some(McpClient::connect(server, connect, &sequence));
                     }
                     if method == "session/load" {
                         self.update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}}));

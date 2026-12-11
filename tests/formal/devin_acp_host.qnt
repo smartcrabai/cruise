@@ -16,7 +16,8 @@ module devin_acp_host {
     phase: Phase,
     devinAlive: bool,
     bridgeListening: bool,   // Cruise-side socket for the private MCP bridge
-    bridgeProbed: bool,      // Devin spawned the bridge and completed initialize+tools/list
+    bridgeProbed: bool,      // same authenticated bridge connection: initialize answered, then notifications/initialized (tools/list not required)
+    requiredResult: bool,    // a required Cruise tool returned a result in the current turn
     needTools: bool,         // this Cruise session needs Cruise tools (skip_step, plan, ask_user, pr metadata)
     capsOk: bool,            // initialize/session/new advertise every capability the request needs
     modeSafe: bool,          // currentModeId is a prompting mode (never bypass)
@@ -38,6 +39,7 @@ module devin_acp_host {
     needTools: nt, capsOk: false, modeSafe: false, turns: 0, barrier: false,
     lastDecision: NoDecision, lastRequestDenied: false, allowAlwaysUsed: false, failed: false,
     crossProcess: xproc, strictResume: strict, resumeCap: false, freshRebuilt: false,
+    requiredResult: false,
   }
   pure def torn(st: State, isFailure: bool): State =
     { ...st, phase: Exited, devinAlive: false, bridgeListening: false, failed: isFailure }
@@ -121,9 +123,16 @@ module devin_acp_host {
   }
 
   // Turn finished with stopReason; session stays held for the next Cruise turn (if mode still safe).
+  action requiredToolResult = all {
+    s.phase == Prompting, s.needTools, s.bridgeProbed, s.bridgeListening,
+    s' = { ...s, requiredResult: true },
+  }
+
+  // A turn that needs Cruise tools completes only with a tool result; otherwise it fails.
   action turnDone = all {
     s.phase == Prompting,
-    s' = { ...s, phase: Idle, barrier: false },
+    if (s.needTools and not(s.requiredResult)) s' = torn(s, true)
+    else s' = { ...s, phase: Idle, barrier: false, requiredResult: false },
   }
 
   action cruiseCancel = all {
@@ -148,7 +157,7 @@ module devin_acp_host {
 
   action step = any {
     spawn, initialize, sessionNew, gate, sendPrompt, permissionRequest, modeEscape,
-    turnDone, cruiseCancel, cancelSettles, devinDies, release, closeDone, stutter,
+    requiredToolResult, turnDone, cruiseCancel, cancelSettles, devinDies, release, closeDone, stutter,
   }
 
   // Safety
@@ -177,8 +186,13 @@ module devin_acp_host {
 
   // Witness: a tool-enabled turn runs after a successful bridge probe.
   run toolTurnAfterProbeTest = bootWith(true, false, false, true, false)
-    .then(sendPrompt).then(permissionRequestWith(false)).then(turnDone)
+    .then(sendPrompt).then(permissionRequestWith(false)).then(requiredToolResult).then(turnDone)
     .expect(s.turns == 1 and s.needTools and s.bridgeProbed and s.lastDecision == Allow and safety)
+
+  // Witness: a tool-enabled turn without a tool result fails instead of completing.
+  run toolTurnWithoutResultFailsTest = bootWith(true, false, false, true, false)
+    .then(sendPrompt).then(turnDone)
+    .expect(s.phase == Exited and s.failed and s.turns == 1 and safety)
 
   // Witness: a denied permission request is rejected, never allowed.
   run deniedRejectedTest = bootWith(false, false, false, true, false)
