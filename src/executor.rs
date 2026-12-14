@@ -954,10 +954,27 @@ fn resolve_for_request(
 /// model reference the backend refused, to surface unchanged if no fallback
 /// remains.
 enum AttemptFailure {
-    Limited { message: String, streamed: bool },
-    Failed { message: String, streamed: bool },
-    Unusable { error: CruiseError, message: String },
-    Unstarted { error: CruiseError, message: String },
+    Limited {
+        message: String,
+        streamed: bool,
+    },
+    /// A sent Devin prompt refused for a usage limit; see [`Failure::PromptLimited`].
+    PromptLimited {
+        message: String,
+        streamed: bool,
+    },
+    Failed {
+        message: String,
+        streamed: bool,
+    },
+    Unusable {
+        error: CruiseError,
+        message: String,
+    },
+    Unstarted {
+        error: CruiseError,
+        message: String,
+    },
 }
 
 impl AttemptFailure {
@@ -966,6 +983,9 @@ impl AttemptFailure {
     fn failure(&self) -> (Failure<'_>, bool) {
         match self {
             AttemptFailure::Limited { message, streamed } => (Failure::Limited(message), *streamed),
+            AttemptFailure::PromptLimited { message, streamed } => {
+                (Failure::PromptLimited(message), *streamed)
+            }
             AttemptFailure::Failed { message, streamed } => (Failure::Failed(message), *streamed),
             // Nothing was sent, so nothing was streamed.
             AttemptFailure::Unusable { message, .. } => (Failure::Unusable(message), false),
@@ -977,6 +997,7 @@ impl AttemptFailure {
     fn message(&self) -> &str {
         match self {
             AttemptFailure::Limited { message, .. }
+            | AttemptFailure::PromptLimited { message, .. }
             | AttemptFailure::Failed { message, .. }
             | AttemptFailure::Unusable { message, .. }
             | AttemptFailure::Unstarted { message, .. } => message,
@@ -986,9 +1007,9 @@ impl AttemptFailure {
     /// The error to surface once the engine gives up.
     fn into_error(self) -> CruiseError {
         match self {
-            AttemptFailure::Limited { message, .. } | AttemptFailure::Failed { message, .. } => {
-                CruiseError::CommandError(message)
-            }
+            AttemptFailure::Limited { message, .. }
+            | AttemptFailure::PromptLimited { message, .. }
+            | AttemptFailure::Failed { message, .. } => CruiseError::CommandError(message),
             AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
                 error
             }
@@ -1001,7 +1022,9 @@ impl AttemptFailure {
             AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
                 error.telemetry_type()
             }
-            AttemptFailure::Limited { .. } | AttemptFailure::Failed { .. } => "command_error",
+            AttemptFailure::Limited { .. }
+            | AttemptFailure::PromptLimited { .. }
+            | AttemptFailure::Failed { .. } => "command_error",
         }
     }
 }
@@ -1117,6 +1140,10 @@ async fn run_with_candidates_inner(
     }
 
     let mut attempt_number = 0;
+    // Set once a sent Devin prompt was refused for a usage limit: its effects
+    // are uncertain, so every later terminal error of this run keeps the
+    // replay protection the barrier would have applied.
+    let mut sent_prompt_refused = false;
     loop {
         if req
             .cancel_token
@@ -1220,6 +1247,16 @@ async fn run_with_candidates_inner(
                         AttemptCompletion::Retry(failed)
                     })
                 }
+                ChunkOutcome::PromptLimited(message) => {
+                    let failed = AttemptFailure::PromptLimited { message, streamed };
+                    // Opt-in only: the prompt was sent, so this crosses the
+                    // replay barrier knowingly and never for a resumed turn.
+                    Ok(if engine.resends_after_prompt_limit() && req.resume.is_none() {
+                        AttemptCompletion::Retry(failed)
+                    } else {
+                        AttemptCompletion::Barrier(failed)
+                    })
+                }
                 ChunkOutcome::Unstarted(message)
                     if typed_replay && !folded.retry_barrier && req.resume.is_none() =>
                 {
@@ -1245,8 +1282,12 @@ async fn run_with_candidates_inner(
             Ok(AttemptCompletion::Done(_)) => Some("success"),
             Ok(AttemptCompletion::Retry(AttemptFailure::Unusable { .. })) => None,
             Ok(
-                AttemptCompletion::Retry(AttemptFailure::Limited { .. })
-                | AttemptCompletion::Barrier(AttemptFailure::Limited { .. }),
+                AttemptCompletion::Retry(
+                    AttemptFailure::Limited { .. } | AttemptFailure::PromptLimited { .. },
+                )
+                | AttemptCompletion::Barrier(
+                    AttemptFailure::Limited { .. } | AttemptFailure::PromptLimited { .. },
+                ),
             ) => Some("limited"),
             Err(CruiseError::Interrupted) => Some("interrupted"),
             Ok(_) | Err(_) => Some("error"),
@@ -1296,7 +1337,10 @@ async fn run_with_candidates_inner(
                     error
                 });
             }
-            Ok(AttemptCompletion::Retry(failed)) => failed,
+            Ok(AttemptCompletion::Retry(failed)) => {
+                sent_prompt_refused |= matches!(failed, AttemptFailure::PromptLimited { .. });
+                failed
+            }
         };
 
         let (failure, streamed) = failed.failure();
@@ -1340,6 +1384,10 @@ async fn run_with_candidates_inner(
         attempt.finish("error");
         let delay = match action {
             RetryAction::GiveUp => {
+                // A refused Devin prompt was already sent, so its error keeps
+                // the replay protection the barrier would have applied.
+                let prompt_sent =
+                    sent_prompt_refused || matches!(failed, AttemptFailure::PromptLimited { .. });
                 let error = failed.into_error();
                 if strict_isolation
                     && matches!(
@@ -1351,7 +1399,11 @@ async fn run_with_candidates_inner(
                 {
                     return Err(no_isolatable_candidate_error());
                 }
-                return Err(error);
+                return Err(if prompt_sent {
+                    error.forbid_prompt_replay()
+                } else {
+                    error
+                });
             }
             RetryAction::Switch {
                 from,
@@ -2690,6 +2742,7 @@ mod tests {
             base_delay_ms: 1,
             max_delay_ms: 300_000,
             model_fallback: true,
+            devin_prompt_limit_resend: false,
             fallback_chains: chains
                 .iter()
                 .map(|(key, entries)| {

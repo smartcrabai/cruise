@@ -443,6 +443,11 @@ pub(crate) enum Failure<'a> {
     /// unparseable `provider/model[:effort]`, an unknown effort suffix).
     Unusable(&'a str),
     Unstarted(&'a str),
+    /// Devin answered the sent `session/prompt` with a usage limit before any
+    /// observed turn activity, on a fresh session. The prompt was sent and may
+    /// have run; only an explicit `retry.devin_prompt_limit_resend` lets it reach
+    /// the next candidate, and never a same-model retry.
+    PromptLimited(&'a str),
 }
 impl<'a> Failure<'a> {
     /// The reported failure text.
@@ -451,7 +456,8 @@ impl<'a> Failure<'a> {
             Failure::Limited(message)
             | Failure::Failed(message)
             | Failure::Unusable(message)
-            | Failure::Unstarted(message) => message,
+            | Failure::Unstarted(message)
+            | Failure::PromptLimited(message) => message,
         }
     }
 }
@@ -1223,6 +1229,12 @@ impl FallbackEngine {
             return (action, Some(class));
         }
 
+        // The refused prompt was already sent: re-sending it to the same model
+        // is not part of the opt-in, so without a next candidate it stops here.
+        if matches!(failure, Failure::PromptLimited(_)) {
+            return (self.give_up(class), Some(class));
+        }
+
         // Failures reach this path only when no usable fallback can be
         // selected, or when the turn already streamed visible text. A refused
         // request and a missing model never do: the same request to the same
@@ -1246,13 +1258,26 @@ impl FallbackEngine {
             );
         }
 
+        (self.give_up(class), Some(class))
+    }
+
+    /// Stop retrying, cooling the current model down when `class` calls for it.
+    fn give_up(&self, class: RetryClass) -> RetryAction {
         if self.policy.is_some()
             && class.cools_down()
             && let Some(model) = self.model.as_deref()
         {
             RetryPolicy::start_backend_cooldown(&self.backend, model);
         }
-        (RetryAction::GiveUp, Some(class))
+        RetryAction::GiveUp
+    }
+
+    /// Whether the workflow opted into re-sending a Devin prompt refused for a
+    /// usage limit to the next candidate (`retry.devin_prompt_limit_resend`).
+    pub(crate) fn resends_after_prompt_limit(&self) -> bool {
+        self.policy
+            .as_deref()
+            .is_some_and(|policy| policy.config.devin_prompt_limit_resend)
     }
 
     /// Classify a failure without applying the retry decision, for the
@@ -1269,7 +1294,9 @@ impl FallbackEngine {
             // The backend tagged this as a limit; context/output exhaustion
             // must not inherit the retryable default. Otherwise classify the
             // provider wording so overloaded errors retain their server label.
-            Failure::Limited(message) => classify_limited_message(message),
+            Failure::Limited(message) | Failure::PromptLimited(message) => {
+                classify_limited_message(message)
+            }
             Failure::Failed(message) => self
                 .policy
                 .as_deref()
@@ -1538,6 +1565,7 @@ mod tests {
 
     fn policy(chains: &[(&str, &[&str])]) -> RetryConfig {
         RetryConfig {
+            devin_prompt_limit_resend: false,
             base_delay_ms: 500,
             max_delay_ms: 300_000,
             model_fallback: true,
@@ -2022,6 +2050,29 @@ mod tests {
             ModelReferenceFormat::LegacyEffort,
             "test-a/model-429"
         ));
+    }
+
+    #[test]
+    fn prompt_limit_switches_but_never_backs_off_on_the_same_model() {
+        let config = policy(&[("test-pl/primary", &["test-pl/spare"])]);
+        let mut chained = engine(config, "test-pl/primary", 3);
+        let limit = Failure::PromptLimited("Reached free model rate limit");
+        let (action, class) = chained.next_with_class(limit, false);
+        assert_eq!(class, Some(RetryClass::RateLimit));
+        assert!(
+            matches!(&action, RetryAction::Switch { to, .. } if to == "test-pl/spare"),
+            "unexpected action: {action:?}"
+        );
+        // The chain is exhausted: a same-model resend is never offered.
+        assert_eq!(chained.next_with_class(limit, false).0, RetryAction::GiveUp);
+
+        let mut config = policy(&[("test-pl-off/primary", &["test-pl-off/spare"])]);
+        config.model_fallback = false;
+        let mut disabled = engine(config, "test-pl-off/primary", 3);
+        assert_eq!(
+            disabled.next_with_class(limit, false).0,
+            RetryAction::GiveUp
+        );
     }
 
     #[test]

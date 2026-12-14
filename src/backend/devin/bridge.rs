@@ -29,7 +29,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ struct Shared {
     /// Set once an authenticated connection reported the MCP lifecycle
     /// complete: `initialize` answered, then `notifications/initialized`.
     ready: AtomicBool,
+    /// `tools/call` requests received, so a turn knows Devin used a tool.
+    tool_calls: AtomicUsize,
     /// Clones of every live connection stream so [`ToolBridge::stop`] can
     /// unblock their reads.
     connections: Mutex<Vec<TcpStream>>,
@@ -102,6 +104,7 @@ impl ToolBridge {
             token: token.clone(),
             shutdown: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            tool_calls: AtomicUsize::new(0),
             connections: Mutex::new(Vec::new()),
             handlers: Mutex::new(Vec::new()),
         });
@@ -155,6 +158,11 @@ impl ToolBridge {
                 Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())),
             );
         }
+    }
+
+    /// `tools/call` requests this bridge received so far.
+    pub(crate) fn tool_calls(&self) -> usize {
+        self.shared.tool_calls.load(Ordering::SeqCst)
     }
 
     /// Close the listener and all live connections and join the threads.
@@ -331,6 +339,7 @@ fn answer_request(frame: &str, shared: &Arc<Shared>) -> Option<String> {
             Some(serde_json::json!({"id": id}).to_string())
         }
         Some("tools/call") => {
+            shared.tool_calls.fetch_add(1, Ordering::SeqCst);
             let name = request
                 .get("name")
                 .and_then(serde_json::Value::as_str)

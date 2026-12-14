@@ -959,6 +959,14 @@ pub struct RetryConfig {
     #[serde(default = "default_true")]
     pub model_fallback: bool,
 
+    /// Devin ACP only, default off: when Devin answers the `session/prompt`
+    /// of a fresh session with a usage limit before any observed turn
+    /// activity, send the same prompt to the next fallback candidate. The
+    /// prompt was already sent and may have run without any notification, so
+    /// enabling this accepts that the request can execute twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub devin_prompt_limit_resend: bool,
+
     /// Fallback chains keyed by `provider/model`, `provider/*`, or `default`,
     /// each listing the model references to try next. A `provider/*` entry
     /// keeps the failing model id and swaps only the provider.
@@ -972,6 +980,7 @@ impl Default for RetryConfig {
             base_delay_ms: default_base_delay_ms(),
             max_delay_ms: default_max_delay_ms(),
             model_fallback: default_true(),
+            devin_prompt_limit_resend: false,
             fallback_chains: HashMap::new(),
         }
     }
@@ -4010,6 +4019,23 @@ steps:
                 .collect::<Vec<_>>(),
             vec![Some("anthropic/planning"), Some("openai/planning-fallback")]
         );
+    }
+
+    #[test]
+    fn devin_prompt_limit_resend_is_off_unless_declared() {
+        let parse = |retry: &str| {
+            let yaml = format!(
+                "sdk: jcode\nmodel: anthropic/primary\n{retry}steps:\n  s1:\n    prompt: hi\n"
+            );
+            let mut config = WorkflowConfig::from_yaml(&yaml).unwrap_or_else(|e| panic!("{e:?}"));
+            config.resolve_model_fallbacks();
+            config
+                .retry
+                .is_some_and(|retry| retry.devin_prompt_limit_resend)
+        };
+        assert!(!parse(""));
+        assert!(!parse("retry:\n  model_fallback: true\n"));
+        assert!(parse("retry:\n  devin_prompt_limit_resend: true\n"));
     }
 
     #[test]

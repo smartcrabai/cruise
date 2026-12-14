@@ -395,6 +395,7 @@ retry:
   base_delay_ms: 500        # default: 500
   max_delay_ms: 300000      # default: 300000
   model_fallback: true      # default: true
+  devin_prompt_limit_resend: false  # default: false
   fallback_chains:
     default:
       - provider-a/model-a
@@ -404,3 +405,5 @@ retry:
 ```
 
 jcode SDK retry policy があると、429・5xx・429 以外の 4xx・ネットワーク障害のとき、待たずに次の fallback model へ切り替えます。使える fallback が無い場合だけ同じ model で再試行します。`retry:` を宣言すると、`model_fallback: false` や空の chain でもこの分類と backoff が有効になります。従来の動作（limit エラーだけを同じ model で再試行）を保つには、`retry:` block を省き、model を scalar にしてください。fallback entry を持つ workflow-level model array は model fallback を有効にします。`command:` backend は `retry:` を無視します。
+
+`devin_prompt_limit_resend`（Devin ACP 専用、既定 off）は、二重実行の可能性を承知した workflow だけが明示する設定です。fresh な session の `session/prompt` が利用上限（例: `Reached free model rate limit`）で、観測済みの活動がないうちに拒否された場合だけ、同じ prompt が次の fallback 候補に送られます。prompt は既に送信済みで、通知なしに実行された可能性があるため、依頼が二度実行され得ます。出力の stream 済み、許可要求、tool 使用、resume 中の session、認証失敗・取消・一般の `unavailable`、および他の backend では、従来どおり barrier が維持されます。

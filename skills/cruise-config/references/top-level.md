@@ -497,6 +497,11 @@ retry:                    # Optional; accepted by validation for any backend, ho
                           # hinted delay above it moves to the next fallback model, or fails the step
                           # when there is no chain entry left
   model_fallback: true    # Allow switching models via fallback_chains (default true)
+  devin_prompt_limit_resend: false  # Devin ACP only, default off: a fresh session's session/prompt refused
+                                    # for a usage limit (e.g. "Reached free model rate limit") before any
+                                    # observed turn activity moves to the next fallback candidate. The
+                                    # prompt was already sent and may have run without any notification,
+                                    # so the request can execute twice; enable only when that is accepted.
   fallback_chains:        # Keys: "provider/model", "provider/*", a bare "model", or "default"
                           # (most specific wins)
     default:

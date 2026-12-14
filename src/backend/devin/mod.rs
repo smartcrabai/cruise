@@ -694,6 +694,13 @@ impl Host {
         let mut text = String::new();
         let mut violation: Option<String> = None;
         let mut cancel_deadline: Option<Instant> = None;
+        // Any turn activity Cruise observed: output, tool or permission
+        // requests, mode changes, other notifications, or a bridge tool call.
+        // Absence proves nothing about what Devin did; it only rules out a
+        // refusal after activity Cruise already saw. A cost increase proves
+        // the model spent tokens on this prompt, so it is never quiet either.
+        let mut activity = false;
+        let bridge_calls = self.bridge.as_ref().map(ToolBridge::tool_calls);
         loop {
             if cancel_deadline.is_none()
                 && (violation.is_some()
@@ -720,7 +727,14 @@ impl Host {
                     self.last_used = Instant::now();
                     let response = match result {
                         Ok(response) => response,
-                        Err(error) => return Ok((prompt_error(&error), false)),
+                        Err(error) => {
+                            let quiet = !activity
+                                && cancel_deadline.is_none()
+                                && config.resume_session_id.is_none()
+                                && self.cost_usd == cost_before
+                                && self.bridge.as_ref().map(ToolBridge::tool_calls) == bridge_calls;
+                            return Ok((prompt_error(&error, quiet), false));
+                        }
                     };
                     if let Some(round) = usage_round(
                         &response["usage"],
@@ -750,9 +764,16 @@ impl Host {
                 Incoming::Response { .. } => {}
                 Incoming::Notification { method, params } => {
                     if method != "session/update" {
+                        activity = true;
                         continue;
                     }
                     let update = &params["update"];
+                    if !matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("usage_update" | "config_option_update")
+                    ) {
+                        activity = true;
+                    }
                     match update["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") => {
                             if update["content"]["type"] == "text"
@@ -777,6 +798,7 @@ impl Host {
                     }
                 }
                 Incoming::Request { id, method, params } => {
+                    activity = true;
                     let reply = if method == "session/request_permission" {
                         let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
                         let decision = if violation.is_some() || cancel_deadline.is_some() {
@@ -931,16 +953,24 @@ fn launch_rpc_error(method: &str, error: &RpcError) -> Launch {
     Launch::Failed(format!("Devin rejected `{method}`: {error}"))
 }
 
-fn prompt_error(error: &RpcError) -> StreamChunk {
+/// `quiet`: a fresh session whose turn showed no activity before this
+/// response. A usage limit then becomes [`StreamChunk::PromptLimit`], which
+/// still records that the prompt was sent.
+fn prompt_error(error: &RpcError, quiet: bool) -> StreamChunk {
     if is_auth_error(error) {
         return StreamChunk::Error(AUTH_HINT.to_owned());
     }
     let detail = error.to_string();
     if crate::retry::classify_retryable(&detail) == Some(crate::retry::RetryClass::RateLimit) {
-        return StreamChunk::Limit(LimitError {
+        let limit = LimitError {
             provider: "devin".to_owned(),
             detail,
-        });
+        };
+        return if quiet {
+            StreamChunk::PromptLimit(limit)
+        } else {
+            StreamChunk::Limit(limit)
+        };
     }
     StreamChunk::Error(format!("Devin failed the turn: {detail}"))
 }

@@ -393,6 +393,7 @@ retry:
   base_delay_ms: 500        # default: 500
   max_delay_ms: 300000      # default: 300000
   model_fallback: true      # default: true
+  devin_prompt_limit_resend: false  # default: false
   fallback_chains:
     default:
       - provider-a/model-a
@@ -402,3 +403,5 @@ retry:
 ```
 
 启用 jcode SDK 重试策略后，遇到 429、5xx、除 429 以外的 4xx 或网络故障时，会立即切换到下一个回退模型；只有在没有可用回退项时才会在同一模型上重试。只要声明了 `retry:`，即使 `model_fallback: false` 或回退链为空，相关错误分类和退避仍然生效。要保留以往的行为，请省略 `retry:` 块并使用标量或未设置的模型字段。包含回退项的工作流级模型数组会启用模型回退。`command:` 后端始终使用以往的行为，并忽略 `retry:`。
+
+`devin_prompt_limit_resend`（仅限 Devin ACP，默认关闭）只应由明确接受可能重复执行的工作流开启：当全新会话的 `session/prompt` 在任何可观测的回合活动之前因用量上限（例如 `Reached free model rate limit`）被拒绝时，同一 prompt 会转交给下一个回退候选。prompt 已经发出，可能在没有任何通知的情况下执行过，因此该请求可能执行两次。已流式输出的回合、权限请求、工具使用、恢复的会话、认证失败、取消、一般的 `unavailable` 错误以及其他后端仍保持原有的 barrier 行为。
