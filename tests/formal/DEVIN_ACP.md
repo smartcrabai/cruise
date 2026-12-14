@@ -84,6 +84,18 @@ implementation or of Devin's actual behavior.
 
 ## Run
 
+`devin_prompt_limit_resend.qnt` covers the default-off
+`retry.devin_prompt_limit_resend` opt-in. It keeps what Devin did (truth) apart
+from what Cruise observes: a usage-limit answer to the `session/prompt` of a
+fresh session with no observed activity may still have run, so the prompt is
+never treated as unsent. Its `safety` checks that without the opt-in no sent
+prompt is re-sent, that a resend never follows observed activity or a bare
+`-32010` / `unavailable` error, that resumed sessions, a disabled fallback and a
+zero budget never switch, that no same-model resend occurs, that every failed
+stop keeps the replay block, and that only the caller's own session id is ever
+resumed. The suite typechecks it, runs its witnesses (seed 157), and simulates
+5,000 traces of up to 8 transitions.
+
 From the repository root, with the pinned toolchain (`bash scripts/setup_formal.sh`):
 
 ```sh

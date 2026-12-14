@@ -55,6 +55,10 @@ pub enum StreamChunk {
     Unstarted(String),
     /// The provider reported a rate/usage limit.
     Limit(LimitError),
+    /// Devin answered the `session/prompt` of a fresh session with a usage
+    /// limit before reporting any turn activity. The prompt was sent; this is
+    /// not evidence that it did not run (see `retry.devin_prompt_limit_resend`).
+    PromptLimit(LimitError),
     /// Any other error (provider error, transport error, ...) -- stringified.
     Error(String),
 }
@@ -112,6 +116,8 @@ pub(crate) enum ChunkOutcome {
     },
     /// No prompt was sent and cleanup completed.
     Unstarted(String),
+    /// [`StreamChunk::PromptLimit`]: a sent prompt refused for a usage limit.
+    PromptLimited(String),
     /// The run failed with a non-limit error.
     Failed {
         message: String,
@@ -202,6 +208,7 @@ impl ChunkReducer {
                 message: e.to_string(),
                 session: self.session.take(),
             }),
+            StreamChunk::PromptLimit(e) => Some(ChunkOutcome::PromptLimited(e.to_string())),
             StreamChunk::Error(msg) => Some(ChunkOutcome::Failed {
                 message: msg,
                 session: self.session.take(),

@@ -422,6 +422,7 @@ retry:
   base_delay_ms: 500        # default: 500
   max_delay_ms: 300000      # default: 300000
   model_fallback: true      # default: true
+  devin_prompt_limit_resend: false  # default: false
   fallback_chains:
     default:
       - provider-a/model-a
@@ -431,3 +432,5 @@ retry:
 ```
 
 With a jcode retry policy, a 429, 5xx, other 4xx, or network failure switches to the next fallback immediately; the same model is retried only when no usable fallback remains. Declaring `retry:` enables this classification and backoff even with `model_fallback: false` or empty chains. To keep historical behavior, omit `retry:` and use scalar or unset model fields. Workflow-level model arrays with fallback entries enable model fallback. The `command:` backend retains historical behavior and ignores `retry:`.
+
+`devin_prompt_limit_resend` (Devin ACP only, default off) is for workflows that knowingly accept a possible double execution: when Devin answers the `session/prompt` of a fresh session with a usage limit (for example `Reached free model rate limit`) before any observed turn activity, the same prompt moves to the next fallback candidate. The prompt was already sent and may have run without any notification, so the request can execute twice. The replay barrier still holds when the turn already streamed output, requested a permission, or used a tool, when the session is a resumed one, and for authentication failures, cancellations, generic `unavailable` errors, and every other backend.

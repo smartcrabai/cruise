@@ -9,7 +9,10 @@
 //! Recognized scenario keys: `protocolVersion`, `load`, `resume`, `close`,
 //! `modes` (ids), `currentMode`, `sessionModel`, `authRequired`, `mcpClient`,
 //! `permissions` (`ToolCallUpdate`s), `toolCalls` (MCP `tools/call` params),
-//! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`, `modeEscape`,
+//! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`,
+//! `promptErrorAfterTurn` (send `promptError` after permissions, tool calls
+//! and chunks instead of at once), `costBeforeError` (a `usage_update` with
+//! that USD cost sent before `promptError`), `modeEscape`,
 //! `hang`, `ignoreCancel`, `exitMidPrompt`, `configOptions` (returned verbatim
 //! from session setup), `configUpdate` (sent as `config_option_update` while
 //! answering `session/set_mode`), `mcpSequence` (MCP client steps run on
@@ -335,8 +338,10 @@ impl Agent {
     }
 
     fn prompt(&mut self, id: &Value) {
-        if let Some(error) = self.scenario.get("promptError") {
-            let error = error.clone();
+        let error = self.scenario.get("promptError").cloned();
+        if let Some(error) = &error
+            && !self.flag("promptErrorAfterTurn")
+        {
             self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
             return;
         }
@@ -368,6 +373,13 @@ impl Agent {
         }
         if self.flag("exitMidPrompt") {
             std::process::exit(0);
+        }
+        if let Some(cost) = self.scenario["costBeforeError"].as_f64() {
+            self.update(&json!({"sessionUpdate": "usage_update", "size": 1000, "used": 10, "cost": {"amount": cost, "currency": "USD"}}));
+        }
+        if let Some(error) = error {
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
+            return;
         }
         if self.flag("modeEscape") {
             self.update(

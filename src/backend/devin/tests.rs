@@ -72,6 +72,10 @@ impl Fixture {
 }
 
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "terminal-chunk kind flags of one stream"
+)]
 struct Collected {
     text: String,
     session: Option<String>,
@@ -80,6 +84,8 @@ struct Collected {
     terminal: Option<String>,
     done: bool,
     unstarted: bool,
+    /// The terminal chunk was [`StreamChunk::PromptLimit`], not `Limit`.
+    prompt_limited: bool,
 }
 
 fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
@@ -102,6 +108,10 @@ fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
             }
             StreamChunk::Error(message) => collected.terminal = Some(message),
             StreamChunk::Limit(limit) => collected.terminal = Some(limit.to_string()),
+            StreamChunk::PromptLimit(limit) => {
+                collected.prompt_limited = true;
+                collected.terminal = Some(limit.to_string());
+            }
             StreamChunk::SessionReady { ready, .. } => {
                 let _ = ready.send(true);
             }
@@ -314,6 +324,112 @@ fn rate_limits_become_limit_chunks() {
         message.contains("Provider 'devin' hit API rate/usage limit"),
         "{message}"
     );
+}
+
+/// The error shape Devin ACP returns for an exhausted free model quota.
+fn usage_limit_error() -> Value {
+    json!({
+        "code": -32010,
+        "message": "Reached free model rate limit",
+        "data": {"cognition.ai/errorKind": "unavailable", "cognition.ai/retryable": true}
+    })
+}
+
+#[test]
+fn a_quiet_prompt_usage_limit_is_a_sent_prompt_limit() {
+    let fixture = Fixture::new();
+    let collected = run(
+        fixture.config(&json!({"promptError": usage_limit_error()})),
+        "x",
+    );
+    assert!(collected.prompt_limited, "{collected:?}");
+    // The prompt was sent: the replay barrier is still announced.
+    assert!(collected.barrier, "{collected:?}");
+    assert!(fixture.methods().contains(&"session/prompt".to_owned()));
+}
+
+#[test]
+fn a_prompt_usage_limit_after_observed_activity_stays_a_plain_limit() {
+    let fixture = Fixture::new();
+    let config = fixture.config(&json!({
+        "promptError": usage_limit_error(),
+        "promptErrorAfterTurn": true,
+        "chunks": ["partial"]
+    }));
+    let collected = run(config, "x");
+    assert!(!collected.prompt_limited, "output: {collected:?}");
+    assert!(
+        collected
+            .terminal
+            .is_some_and(|t| t.contains("rate/usage limit"))
+    );
+
+    let fixture = Fixture::new();
+    let config = fixture.config(&json!({
+        "promptError": usage_limit_error(),
+        "promptErrorAfterTurn": true,
+        "permissions": [{"toolCallId": "1", "kind": "read", "title": "Read README.md"}]
+    }));
+    assert!(!run(config, "x").prompt_limited, "permission request");
+
+    let fixture = Fixture::new();
+    let mut config = fixture.config(&json!({
+        "mcpClient": true,
+        "mcpSequence": ["initialize", "initialized"],
+        "promptError": usage_limit_error(),
+        "promptErrorAfterTurn": true,
+        "toolCalls": [{"name": "echo", "arguments": {"text": "hi"}}]
+    }));
+    config.tools = vec![echo_tool()];
+    assert!(!run(config, "x").prompt_limited, "bridge tool call");
+}
+
+#[test]
+fn a_prompt_usage_limit_after_a_cost_increase_stays_a_plain_limit() {
+    let fixture = Fixture::new();
+    let config = fixture.config(&json!({
+        "promptError": usage_limit_error(),
+        "promptErrorAfterTurn": true,
+        "costBeforeError": 0.02
+    }));
+    let collected = run(config, "x");
+    // The cost increase proves the model spent tokens on this prompt.
+    assert!(!collected.prompt_limited, "{collected:?}");
+    assert!(
+        collected
+            .terminal
+            .is_some_and(|t| t.contains("rate/usage limit"))
+    );
+}
+
+#[test]
+fn a_prompt_usage_limit_on_a_requested_resume_stays_a_plain_limit() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config(&json!({"resume": true, "promptError": usage_limit_error()}));
+    config.resume_session_id = Some("saved-1".to_owned());
+    let collected = run(config, "x");
+    assert!(!collected.prompt_limited, "{collected:?}");
+    assert!(
+        collected
+            .terminal
+            .is_some_and(|t| t.contains("rate/usage limit"))
+    );
+}
+
+#[test]
+fn a_bare_unavailable_prompt_error_is_not_a_limit() {
+    let fixture = Fixture::new();
+    let collected = run(
+        fixture.config(&json!({"promptError": {
+            "code": -32010,
+            "message": "Service unavailable",
+            "data": {"cognition.ai/errorKind": "unavailable", "cognition.ai/retryable": true}
+        }})),
+        "x",
+    );
+    assert!(!collected.prompt_limited, "{collected:?}");
+    let message = collected.terminal.unwrap_or_default();
+    assert!(message.starts_with("Devin failed the turn"), "{message}");
 }
 
 #[test]

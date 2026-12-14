@@ -798,3 +798,356 @@ async fn strict_resume_never_continues_another_sdk_conversation() {
         "{error}"
     );
 }
+
+// -- retry.devin_prompt_limit_resend ----------------------------------------
+
+/// The error shape the Devin backend reports for a fresh session whose
+/// `session/prompt` was refused for a usage limit before any observed turn
+/// activity.
+fn prompt_limit_chunk() -> StreamChunk {
+    StreamChunk::PromptLimit(LimitError {
+        provider: "devin".to_string(),
+        detail: "Reached free model rate limit".to_string(),
+    })
+}
+
+/// A retry policy opted into `devin_prompt_limit_resend`.
+fn resend_policy() -> Arc<RetryPolicy> {
+    Arc::new(RetryPolicy::new(crate::config::RetryConfig {
+        base_delay_ms: 1,
+        max_delay_ms: 300_000,
+        model_fallback: true,
+        devin_prompt_limit_resend: true,
+        fallback_chains: HashMap::new(),
+    }))
+}
+
+/// Each case uses its own Devin model id: a switch cools that id down for the
+/// whole process.
+fn devin_then_jcode_spec(devin: &str) -> ModelSpec {
+    disabled_window_spec(json!([
+        {"model": devin, "sdk": "devin"},
+        {"model": "test-pl-spare", "sdk": "jcode"}
+    ]))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opted_in_prompt_limit_switches_once_to_the_next_candidate() {
+    let spec = devin_then_jcode_spec("test-pl-switch");
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 1;
+    let checkpoints = Mutex::new(Vec::new());
+    let callback = |session: &SdkSessionId| {
+        checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(session.clone());
+        Ok(())
+    };
+    req.on_session_id = Some(&callback);
+    let mut attempts = Vec::new();
+    let (answer, _) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |sdk, model| {
+            attempts.push((sdk, model.map(str::to_owned), resume_for(&req, sdk)));
+            Ok(canned(if sdk == Sdk::Devin {
+                vec![
+                    StreamChunk::Session("devin-session".into()),
+                    StreamChunk::RetryBarrier,
+                    prompt_limit_chunk(),
+                ]
+            } else {
+                vec![
+                    StreamChunk::Session("jcode-session".into()),
+                    StreamChunk::Done("done".into()),
+                ]
+            }))
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(answer.result.output, "done");
+    assert_eq!(
+        attempts,
+        [
+            (Sdk::Devin, Some("test-pl-switch".to_owned()), None),
+            (Sdk::Jcode, Some("test-pl-spare".to_owned()), None),
+        ],
+        "the interrupted Devin session id must never resume another candidate"
+    );
+    // The final session is the succeeding candidate's; both ids were
+    // checkpointed in order and neither crossed into the other backend.
+    assert_eq!(
+        answer.session_id,
+        Some(SdkSessionId {
+            sdk: Sdk::Jcode,
+            id: "jcode-session".to_owned()
+        }),
+    );
+    let saved = checkpoints
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        saved.as_slice(),
+        [
+            SdkSessionId {
+                sdk: Sdk::Devin,
+                id: "devin-session".to_owned()
+            },
+            SdkSessionId {
+                sdk: Sdk::Jcode,
+                id: "jcode-session".to_owned()
+            },
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prompt_limit_stays_barriered_without_the_opt_in() {
+    let spec = devin_then_jcode_spec("test-pl-default");
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 2;
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                prompt_limit_chunk(),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("default configuration must not resend a sent prompt");
+    };
+    assert_eq!(starts, 1);
+    assert!(error.prompt_replay_blocked(), "{error}");
+    assert!(error.to_string().contains("rate limit"), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "four independent negative gates share one canned shape"
+)]
+async fn prompt_limit_is_not_resent_without_budget_or_candidate_or_freshness() {
+    let spec = devin_then_jcode_spec("test-pl-gated");
+    let env = HashMap::new();
+    // Budget 0, despite the opt-in.
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 0;
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                prompt_limit_chunk(),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("budget 0 must stop with the original error");
+    };
+    assert_eq!(starts, 1);
+    assert!(error.prompt_replay_blocked(), "{error}");
+
+    // No next candidate.
+    let solo = disabled_window_spec(json!([{"model": "test-pl-solo", "sdk": "devin"}]));
+    let mut req = base_req(&env);
+    req.model = Some(&solo);
+    req.max_retries = 2;
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&solo), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                prompt_limit_chunk(),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("a missing candidate must stop with the original error");
+    };
+    assert_eq!(starts, 1);
+    assert!(error.prompt_replay_blocked(), "{error}");
+
+    // A resumed session never qualifies.
+    let resumed = devin_then_jcode_spec("test-pl-resumed");
+    let mut req = base_req(&env);
+    req.model = Some(&resumed);
+    req.max_retries = 2;
+    req.resume = Some(SdkSessionId {
+        sdk: Sdk::Devin,
+        id: "resumed-session".to_owned(),
+    });
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&resumed), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                prompt_limit_chunk(),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("a resumed session must keep the barrier");
+    };
+    assert_eq!(starts, 1);
+    assert!(error.prompt_replay_blocked(), "{error}");
+
+    // Output streamed before the refusal keeps the barrier too.
+    let streamed = devin_then_jcode_spec("test-pl-streamed");
+    let mut req = base_req(&env);
+    req.model = Some(&streamed);
+    req.max_retries = 2;
+    let streamed_lines = Mutex::new(Vec::new());
+    let on_stdout = |line: &str| {
+        streamed_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line.to_owned());
+    };
+    let streams = crate::step::prompt::StreamCallbacks {
+        on_stdout: Some(&on_stdout),
+        on_stderr: None,
+    };
+    req.stream = Some(&streams);
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&streamed), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                StreamChunk::Delta("partial".into()),
+                prompt_limit_chunk(),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("streamed output must keep the barrier");
+    };
+    assert_eq!(starts, 1);
+    assert!(error.prompt_replay_blocked(), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_later_candidate_failure_after_the_resend_stays_replay_blocked() {
+    let spec = devin_then_jcode_spec("test-pl-later");
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 1;
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |sdk, _| {
+            starts += 1;
+            if sdk == Sdk::Devin {
+                Ok(canned(vec![
+                    StreamChunk::RetryBarrier,
+                    prompt_limit_chunk(),
+                ]))
+            } else {
+                // The next candidate fails before sending anything; the
+                // refused Devin prompt was still sent, so the final error
+                // must keep the replay block.
+                Err(PromptAttemptError::Safe(CruiseError::IoError(
+                    std::io::Error::from(std::io::ErrorKind::WouldBlock),
+                )))
+            }
+        },
+    )
+    .await
+    else {
+        panic!("the run must fail with the later candidate's error");
+    };
+    assert_eq!(starts, 2);
+    assert!(error.prompt_replay_blocked(), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plain_limit_chunks_keep_the_existing_barrier_with_the_opt_in() {
+    let spec = devin_then_jcode_spec("test-pl-plain");
+    let env = HashMap::new();
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.max_retries = 2;
+    let mut starts = 0;
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(resend_policy()),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| {
+            starts += 1;
+            Ok(canned(vec![
+                StreamChunk::RetryBarrier,
+                StreamChunk::Limit(LimitError {
+                    provider: "devin".to_string(),
+                    detail: "HTTP status 429 too many requests".to_string(),
+                }),
+            ]))
+        },
+    )
+    .await
+    else {
+        panic!("the plain 429 regression path must not switch candidates");
+    };
+    assert_eq!(
+        starts, 1,
+        "a barriered Limit never switches in a mixed chain"
+    );
+    assert!(error.prompt_replay_blocked(), "{error}");
+}
