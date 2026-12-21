@@ -23,6 +23,7 @@ version = "0.3.9"
 
 # Config for 'dist'
 [workspace.metadata.dist]
+# release.yml is hand-edited for Homebrew publishing auth; keep dist from rewriting it.
 allow-dirty = ["ci"]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.31.0"
