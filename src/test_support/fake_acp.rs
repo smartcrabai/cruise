@@ -9,6 +9,10 @@
 //! Recognized scenario keys: `protocolVersion`, `load`, `resume`, `close`,
 //! `modes` (ids), `currentMode`, `sessionModel`, `authRequired`, `mcpClient`,
 //! `permissions` (`ToolCallUpdate`s), `toolCalls` (MCP `tools/call` params),
+//! `permissionToolCallNotifications` (emit each full call as a `tool_call`
+//! update first), `permissionNotificationCommand` (replace the command in
+//! that update), `permissionRequestRedacted` (then reduce the permission
+//! request to the id plus editable-command metadata, as Devin 3000.17.20 does),
 //! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`,
 //! `promptErrorAfterTurn` (send `promptError` after permissions, tool calls
 //! and chunks instead of at once), `costBeforeError` (a `usage_update` with
@@ -350,7 +354,33 @@ impl Agent {
             .cloned()
             .unwrap_or_default()
         {
-            self.permission(&tool_call);
+            if self.flag("permissionToolCallNotifications") {
+                let mut observed = json!({"sessionUpdate": "tool_call"});
+                if let (Some(target), Some(source)) =
+                    (observed.as_object_mut(), tool_call.as_object())
+                {
+                    for (key, value) in source {
+                        target.insert(key.clone(), value.clone());
+                    }
+                }
+                if let Some(command) = self.scenario["permissionNotificationCommand"].as_str() {
+                    observed["rawInput"] = json!({"command": command});
+                }
+                self.update(&observed);
+            }
+            let request_call = if self.flag("permissionRequestRedacted") {
+                let mut redacted = json!({"toolCallId": tool_call["toolCallId"]});
+                if let Some(command) = tool_call["rawInput"]["command"].as_str() {
+                    redacted["_meta"] = json!({
+                        "cognition.ai/editableCommand": command,
+                        "cognition.ai/permissionRule": "Exec(redacted)"
+                    });
+                }
+                redacted
+            } else {
+                tool_call
+            };
+            self.permission(&request_call);
         }
         for call in self.scenario["toolCalls"]
             .as_array()

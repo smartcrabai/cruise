@@ -694,6 +694,11 @@ impl Host {
         let mut text = String::new();
         let mut violation: Option<String> = None;
         let mut cancel_deadline: Option<Instant> = None;
+        // Devin 3000.17.20 sends the full tool call as a `tool_call` session
+        // update, then passes only its id and permission metadata in
+        // `session/request_permission`. Correlate both so execute decisions
+        // audit the command actually requested; missing details still fail closed.
+        let mut observed_tool_calls = HashMap::<String, Value>::new();
         // Any turn activity Cruise observed: output, tool or permission
         // requests, mode changes, other notifications, or a bridge tool call.
         // Absence proves nothing about what Devin did; it only rules out a
@@ -793,6 +798,20 @@ impl Host {
                                 ));
                             }
                         }
+                        Some("tool_call") => {
+                            if let Some(id) = update["toolCallId"].as_str() {
+                                observed_tool_calls.insert(id.to_owned(), update.clone());
+                            }
+                        }
+                        Some("tool_call_update") => {
+                            if matches!(
+                                update["status"].as_str(),
+                                Some("completed" | "failed" | "cancelled")
+                            ) && let Some(id) = update["toolCallId"].as_str()
+                            {
+                                observed_tool_calls.remove(id);
+                            }
+                        }
                         Some("usage_update" | "config_option_update") => self.track_update(update),
                         _ => {}
                     }
@@ -801,10 +820,26 @@ impl Host {
                     activity = true;
                     let reply = if method == "session/request_permission" {
                         let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
+                        let requested = &params["toolCall"];
+                        let correlated = requested["toolCallId"]
+                            .as_str()
+                            .and_then(|id| observed_tool_calls.get(id))
+                            .map(|observed| {
+                                let mut merged = observed.clone();
+                                if let (Some(target), Some(source)) =
+                                    (merged.as_object_mut(), requested.as_object())
+                                {
+                                    for (key, value) in source {
+                                        target.insert(key.clone(), value.clone());
+                                    }
+                                }
+                                merged
+                            });
+                        let tool_call = correlated.as_ref().unwrap_or(requested);
                         let decision = if violation.is_some() || cancel_deadline.is_some() {
                             policy::Decision::Reject
                         } else {
-                            policy::decide(&context, &params["toolCall"])
+                            policy::decide(&context, tool_call)
                         };
                         let response = if cancel_deadline.is_some() {
                             json!({"outcome": {"outcome": "cancelled"}})

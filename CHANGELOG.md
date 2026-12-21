@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- Decide Devin ACP permission requests from the full `tool_call` update when Devin redacts the request to its id, so allowed shell commands such as test and browser runners are no longer rejected as unidentifiable while denied Git commands remain rejected.
 - Preserve the New Session selection history if it cannot be read or parsed, and keep selections from concurrent updates.
 - Put failing GitHub commit statuses and other apps' check runs (external CI) in the after-PR CI evidence as `External` checks with their name, state, description, and URL. Previously the evidence listed no check, so CI repair answered `wait` and the run stopped with `CI remains unresolved` even when the description named an in-scope fix. External checks are never retried, and a `wait` now names them.
 - Make built-in after-PR base sync independent of Git's `merge.ff` setting: fast-forward when possible and keep the existing conflict checks.

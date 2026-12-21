@@ -135,7 +135,7 @@ workflow-level `computer_use` の既定値は `false` です。`true` にする�
 | workflow MCP tool | reject | 無効化されていなければ allow | 無効化されていなければ allow |
 | `switch_mode` / その他 / 未知 | reject | reject | reject |
 
-shell rule がある場合、識別できない command は拒否します。read-only step では Cruise の workspace 変更検出（`ReadOnlyWorkspaceChanged`）も維持されます。`edit` mode の shell 禁止は Devin による rule と mode の強制に依存します。
+Devin は完全な `tool_call` session update を先に送ったあと、permission request を tool-call id だけへ redact することがあります。Cruise はその id を観測済み call に対応づけ、完全な入力を audit します。shell rule がある場合、識別できない command は拒否します。read-only step では Cruise の workspace 変更検出（`ReadOnlyWorkspaceChanged`）も維持されます。`edit` mode の shell 禁止は Devin による rule と mode の強制に依存します。
 
 **Cruise tool bridge。** turn が Cruise tool（`skip_step`、`submit_plan`、`update_plan`、`ask_user`、`generate_title`、`submit_pr_metadata`）を必要とする場合、Cruise は `session/new` で `cruise` という名前の private な session 専用 stdio MCP server を渡します。これは random token で保護された loopback listener に呼び出しを転送します。user config に書き込まれることはなく、その Devin session のみに提供され、model には `mcp__cruise__skip_step` のような MCP tool として見えます。interactive planning、`--grill`、`ask_user`、plan の提出と修正、PR metadata、title、`skip_step` は jcode と同様に動作します。bridge の準備完了は、その session の認証済み接続で Devin の MCP client が `initialize` の応答を受け、その後 `notifications/initialized` を送った時点です。Cruise は `tools/list` を待ちません。30 秒以内に準備完了にならない場合、必須 tool は capability エラーで失敗します。`skip_step` だけが必要な turn は継続し、`NO_CHANGES_INTENTIONAL:` marker を使えます。`permission: read-only`（Devin の `ask` モード）では、Devin 3000.17.16 が `skip_step` を列挙しても呼び出さないことを実測しました。このモードでの Cruise tool の実呼び出しは未確認のため、read-only の step は marker に頼ります。Cruise は marker を tool の結果として数えません。
 

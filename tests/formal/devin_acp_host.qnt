@@ -25,6 +25,8 @@ module devin_acp_host {
     barrier: bool,           // replay barrier for the current Cruise attempt
     lastDecision: Decision,
     lastRequestDenied: bool, // policy (config deny rules + kind table) says deny
+    pendingToolCall: bool,   // full tool_call update available for correlation
+    lastRequestCorrelated: bool, // the last permission request had that full call
     allowAlwaysUsed: bool,
     failed: bool,
     crossProcess: bool,      // resume id exists but is NOT held in-process (daemon restart, later `cruise run`)
@@ -38,6 +40,7 @@ module devin_acp_host {
     phase: Spawning, devinAlive: false, bridgeListening: false, bridgeProbed: false,
     needTools: nt, capsOk: false, modeSafe: false, turns: 0, barrier: false,
     lastDecision: NoDecision, lastRequestDenied: false, allowAlwaysUsed: false, failed: false,
+    pendingToolCall: false, lastRequestCorrelated: false,
     crossProcess: xproc, strictResume: strict, resumeCap: false, freshRebuilt: false,
     requiredResult: false,
   }
@@ -108,13 +111,28 @@ module devin_acp_host {
     s' = { ...s, phase: Prompting, turns: s.turns + 1, barrier: true },
   }
 
+  // Devin can redact session/request_permission to the tool-call id. The host
+  // correlates it with the full tool_call session update; without that input
+  // the request is unidentifiable and rejected.
+  action observeToolCall = all {
+    s.phase == Prompting, not(s.pendingToolCall),
+    s' = { ...s, pendingToolCall: true },
+  }
+
   // session/request_permission: never allow a denied request, never allow_always.
   action permissionRequestWith(denied: bool): bool = all {
-    s.phase == Prompting,
-    s' = { ...s, lastRequestDenied: denied,
+    s.phase == Prompting, s.pendingToolCall,
+    s' = { ...s, lastRequestDenied: denied, pendingToolCall: false,
+      lastRequestCorrelated: true,
       lastDecision: if (denied) Reject else Allow },
   }
   action permissionRequest = { nondet denied = Bool.oneOf(); permissionRequestWith(denied) }
+
+  action unobservedPermissionRequest = all {
+    s.phase == Prompting, not(s.pendingToolCall),
+    s' = { ...s, lastRequestDenied: true, lastRequestCorrelated: false,
+      lastDecision: Reject },
+  }
 
   // Agent switches itself to bypass (current_mode_update): treat as policy breach -> cancel turn.
   action modeEscape = all {
@@ -132,7 +150,7 @@ module devin_acp_host {
   action turnDone = all {
     s.phase == Prompting,
     if (s.needTools and not(s.requiredResult)) s' = torn(s, true)
-    else s' = { ...s, phase: Idle, barrier: false, requiredResult: false },
+    else s' = { ...s, phase: Idle, barrier: false, requiredResult: false, pendingToolCall: false },
   }
 
   action cruiseCancel = all {
@@ -156,7 +174,8 @@ module devin_acp_host {
   action stutter = all { s.phase == Exited, s' = s }
 
   action step = any {
-    spawn, initialize, sessionNew, gate, sendPrompt, permissionRequest, modeEscape,
+    spawn, initialize, sessionNew, gate, sendPrompt, observeToolCall, permissionRequest,
+    unobservedPermissionRequest, modeEscape,
     requiredToolResult, turnDone, cruiseCancel, cancelSettles, devinDies, release, closeDone, stutter,
   }
 
@@ -164,6 +183,7 @@ module devin_acp_host {
   val promptOnlyAfterGate = s.turns > 0 implies (s.capsOk and (not(s.needTools) or s.bridgeProbed))
   val promptOnlyInSafeMode = s.phase == Prompting implies s.modeSafe
   val deniedNeverAllowed = s.lastRequestDenied implies s.lastDecision != Allow
+  val unobservedNeverAllowed = not(s.lastRequestCorrelated) implies s.lastDecision != Allow
   val neverAllowAlways = not(s.allowAlwaysUsed)
   val noOrphans = s.phase == Exited implies (not(s.devinAlive) and not(s.bridgeListening))
   val bridgeOnlyWhenNeeded = s.bridgeListening implies s.needTools
@@ -171,8 +191,8 @@ module devin_acp_host {
   val boundedTurns = s.turns <= MAX_TURNS
   val strictResumeNeverFresh = not(s.strictResume and s.freshRebuilt)
   val safety = promptOnlyAfterGate and promptOnlyInSafeMode and deniedNeverAllowed
-    and neverAllowAlways and noOrphans and bridgeOnlyWhenNeeded and barrierWhileInFlight
-    and boundedTurns and strictResumeNeverFresh
+    and unobservedNeverAllowed and neverAllowAlways and noOrphans and bridgeOnlyWhenNeeded
+    and barrierWhileInFlight and boundedTurns and strictResumeNeverFresh
 
   // Composed successful boot: spawn, initialize, session establish, capability gate.
   action bootWith(nt: bool, xproc: bool, strict: bool, caps: bool, rcap: bool): bool =
@@ -186,7 +206,7 @@ module devin_acp_host {
 
   // Witness: a tool-enabled turn runs after a successful bridge probe.
   run toolTurnAfterProbeTest = bootWith(true, false, false, true, false)
-    .then(sendPrompt).then(permissionRequestWith(false)).then(requiredToolResult).then(turnDone)
+    .then(sendPrompt).then(observeToolCall).then(permissionRequestWith(false)).then(requiredToolResult).then(turnDone)
     .expect(s.turns == 1 and s.needTools and s.bridgeProbed and s.lastDecision == Allow and safety)
 
   // Witness: a tool-enabled turn without a tool result fails instead of completing.
@@ -196,8 +216,13 @@ module devin_acp_host {
 
   // Witness: a denied permission request is rejected, never allowed.
   run deniedRejectedTest = bootWith(false, false, false, true, false)
-    .then(sendPrompt).then(permissionRequestWith(true)).then(turnDone)
+    .then(sendPrompt).then(observeToolCall).then(permissionRequestWith(true)).then(turnDone)
     .expect(s.lastRequestDenied and s.lastDecision == Reject and safety)
+
+  // Witness: a redacted permission request without the full tool call is rejected.
+  run unobservedPermissionRejectedTest = bootWith(false, false, false, true, false)
+    .then(sendPrompt).then(unobservedPermissionRequest).then(turnDone)
+    .expect(not(s.lastRequestCorrelated) and s.lastDecision == Reject and safety)
 
   // Witness: a capability gate failure tears down before any prompt.
   run gateFailureNoPromptTest = start(false, false, false)
