@@ -127,7 +127,7 @@ Cruise 决定每个 `session/request_permission` 请求，只回答 `allow_once`
 | 工作流 MCP 工具 | reject | 除非被禁用，否则 allow | 除非被禁用，否则 allow |
 | `switch_mode` / 其他 / 未知 | reject | reject | reject |
 
-存在 shell 规则时，无法识别的命令会被拒绝。read-only 步骤还保留 Cruise 的工作区变更检测（`ReadOnlyWorkspaceChanged`）；edit 模式的 shell 禁令依赖 Devin 强制执行规则和模式。
+Devin 可能先发送完整的 `tool_call` 会话更新，然后把权限请求精简为 tool-call id；Cruise 会将该 id 与已观察到的调用关联，并审计完整输入。存在 shell 规则时，无法识别的命令会被拒绝。read-only 步骤还保留 Cruise 的工作区变更检测（`ReadOnlyWorkspaceChanged`）；edit 模式的 shell 禁令依赖 Devin 强制执行规则和模式。
 
 **Cruise 工具桥。** 当轮次需要 Cruise 工具（`skip_step`、`submit_plan`、`update_plan`、`ask_user`、`generate_title`、`submit_pr_metadata`）时，Cruise 会在 `session/new` 中传入名为 `cruise` 的私有、逐会话 stdio MCP 服务器，将调用转发到由随机令牌保护的 loopback listener。它不会写入用户配置，仅供该 Devin 会话使用；模型看到的是 `mcp__cruise__skip_step` 等 MCP 工具。交互式规划、`--grill`、`ask_user`、计划提交/修订、PR metadata、标题和 `skip_step` 均可像 jcode 一样使用。当 Devin 的 MCP 客户端在该会话的已认证连接上完成 `initialize` 应答并随后发送 `notifications/initialized` 时，工具桥即就绪；Cruise 不等待 `tools/list`。如果工具桥在 30 秒内未就绪，必需工具会导致能力错误；若该轮唯一需要的工具是 `skip_step`，则继续并可使用 `NO_CHANGES_INTENTIONAL:` 标记。在 `permission: read-only`（Devin 的 `ask` 模式）下，实测 Devin 3000.17.16 会列出 `skip_step` 但不调用；该模式下 Cruise 工具的实际调用尚未确认，因此只读步骤依赖该标记，Cruise 不会把标记计为工具结果。
 

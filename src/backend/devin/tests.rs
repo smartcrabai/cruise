@@ -62,6 +62,17 @@ impl Fixture {
         fake_acp::frames(&self.log())
     }
 
+    fn permission_answers(&self) -> Vec<Value> {
+        self.frames()
+            .into_iter()
+            .filter_map(|frame| {
+                frame
+                    .get("permissionAnswer")
+                    .map(|answer| answer["optionId"].clone())
+            })
+            .collect()
+    }
+
     fn methods(&self) -> Vec<String> {
         fake_acp::methods(&self.log())
     }
@@ -237,14 +248,8 @@ fn permission_requests_follow_the_policy_and_never_allow_always() {
         "x",
     );
     assert!(collected.done, "{collected:?}");
-    let answers: Vec<Value> = fixture
-        .frames()
-        .into_iter()
-        .filter(|frame| frame["permissionAnswer"].is_object())
-        .map(|frame| frame["permissionAnswer"]["optionId"].clone())
-        .collect();
     assert_eq!(
-        answers,
+        fixture.permission_answers(),
         [
             json!("allow"),
             json!("reject"),
@@ -252,6 +257,63 @@ fn permission_requests_follow_the_policy_and_never_allow_always() {
             json!("reject")
         ]
     );
+}
+
+#[test]
+fn redacted_permission_requests_use_the_observed_tool_call() {
+    let fixture = Fixture::new();
+    let collected = run(
+        fixture.config(&json!({
+            "permissionToolCallNotifications": true,
+            "permissionRequestRedacted": true,
+            "permissions": [
+                {"toolCallId": "1", "kind": "execute", "title": "Run tests", "rawInput": {"command": "cargo test"}},
+                {"toolCallId": "2", "kind": "execute", "title": "Push", "rawInput": {"command": "git push origin main"}}
+            ],
+            "chunks": ["ok"]
+        })),
+        "x",
+    );
+    assert!(collected.done, "{collected:?}");
+    assert_eq!(
+        fixture.permission_answers(),
+        [json!("allow"), json!("reject")]
+    );
+}
+
+#[test]
+fn unobserved_redacted_permission_requests_fail_closed() {
+    let fixture = Fixture::new();
+    let collected = run(
+        fixture.config(&json!({
+            "permissionRequestRedacted": true,
+            "permissions": [
+                {"toolCallId": "1", "kind": "execute", "title": "Run tests", "rawInput": {"command": "cargo test"}}
+            ],
+            "chunks": ["ok"]
+        })),
+        "x",
+    );
+    assert!(collected.done, "{collected:?}");
+    assert_eq!(fixture.permission_answers(), [json!("reject")]);
+}
+
+#[test]
+fn full_permission_requests_override_the_observed_tool_call() {
+    let fixture = Fixture::new();
+    let collected = run(
+        fixture.config(&json!({
+            "permissionToolCallNotifications": true,
+            "permissionNotificationCommand": "cargo test",
+            "permissions": [
+                {"toolCallId": "1", "kind": "execute", "title": "Push", "rawInput": {"command": "git push origin main"}}
+            ],
+            "chunks": ["ok"]
+        })),
+        "x",
+    );
+    assert!(collected.done, "{collected:?}");
+    assert_eq!(fixture.permission_answers(), [json!("reject")]);
 }
 
 #[test]
