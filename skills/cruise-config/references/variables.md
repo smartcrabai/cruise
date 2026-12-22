@@ -43,7 +43,7 @@ These templates use a separate allowlist, not the runtime variables below:
 | Variable | Description |
 |----------|-------------|
 | `{input}` | Initial input from the CLI argument or stdin; when empty, the first prompt step with an `instruction:` asks the user interactively and stores the entry here; for `--skip-planning` / input-as-plan sessions (`input_as_plan: true`) it resolves to the current `plan.md` content |
-| `{prev.output}` | Previous prompt output, or a parallel block's JSON results keyed by child name |
+| `{prev.output}` | Previous prompt output (all assistant messages of the turn), or a parallel block's JSON results keyed by child name |
 | `{prev.input}` | User text input from the previous option step |
 | `{prev.stderr}` | Previous command/prompt stderr, or a parallel block's combined stderr and execution errors prefixed by child name |
 | `{prev.success}` | Previous command success, or parallel block success (`"true"` / `"false"` string; skipped children count as successful) |

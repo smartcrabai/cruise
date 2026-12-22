@@ -473,6 +473,13 @@ pub enum InternalCommand {
     },
     SyncReviewHead,
     TddLedgerSnapshot,
+    /// Reject a step report that lacks its mandatory shape (quality gate).
+    ReportCheck {
+        /// Shape the report must have.
+        shape: crate::step_report::Shape,
+        /// Session artifact holding the step report.
+        report: String,
+    },
     /// Record the working tree before a flagged UI E2E step.
     E2eBaseline {
         /// Step whose baseline is recorded.

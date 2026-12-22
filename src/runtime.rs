@@ -2,7 +2,7 @@ use crate::{
     app_config, backend, ci_followup, clean_cmd, cli, config_cmd, daemon, diff_cmd, docs_cmd,
     draft_cmd, e2e_guard, error, exec_cmd, feature_evidence, host_sync, i18n, interrogate,
     ledger_snapshot, list_cmd, manager_cmd, plan_cmd, platform, premise, provider_install, run_cmd,
-    ssh_cmd, telemetry, tell_cmd, tool_policy, update_cmd, usage_cmd, workflow_cmd,
+    ssh_cmd, step_report, telemetry, tell_cmd, tool_policy, update_cmd, usage_cmd, workflow_cmd,
     workflow_doctor, workflow_generate, workflow_make, worktree_pr,
 };
 
@@ -213,6 +213,17 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
             &std::env::current_dir()?,
             &path_from_env("CRUISE_TDD_LEDGER_PLAN")?,
         ),
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::ReportCheck { shape, report },
+        })) => {
+            if let Err(message) =
+                step_report::check(&path_from_env("CRUISE_REPORT_PLAN")?, shape, &report)?
+            {
+                print!("{message}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::E2eBaseline { step },
         })) => e2e_guard::record_baseline(

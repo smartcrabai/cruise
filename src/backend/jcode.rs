@@ -28,7 +28,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::backend::effort::{EffortLevel, effort_from_suffix, split_thinking_suffix};
-use crate::backend::stream::{LimitError, StreamChunk};
+use crate::backend::stream::{LimitError, StreamChunk, TurnText};
 use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::error::{CruiseError, Result};
@@ -967,7 +967,7 @@ fn run_client_turn(
             error.to_string()
         })?;
 
-    let mut text = TextCollector::default();
+    let mut text = TurnText::default();
     let mut stopped = None;
     let mut cancel_deadline = None;
     loop {
@@ -1043,7 +1043,7 @@ fn run_client_turn(
                 message_id,
                 ..
             } => text.replace(message_id, replacement),
-            ApiEvent::TextDone { message_id, .. } => text.finish_message(message_id),
+            ApiEvent::TextDone { message_id, .. } => text.finish_message(message_id.as_ref()),
             ApiEvent::ToolCall {
                 session_id: tool_session,
                 call_id,
@@ -1083,7 +1083,7 @@ fn run_client_turn(
                     Some((reason, message)) => {
                         stop_chunk(reason, message, config.provider.as_deref())
                     }
-                    None => StreamChunk::Done(text.final_text()),
+                    None => text.done(tx),
                 });
             }
             ApiEvent::Error { code, message } => {
@@ -1144,55 +1144,6 @@ fn error_chunk(message: String, provider: Option<&str>) -> StreamChunk {
         })
     } else {
         StreamChunk::Error(message)
-    }
-}
-
-#[derive(Default)]
-struct TextCollector {
-    parts: Vec<(Option<String>, String, bool)>,
-}
-
-impl TextCollector {
-    fn index(&self, id: Option<&String>) -> Option<usize> {
-        self.parts
-            .iter()
-            .rposition(|(message_id, _, done)| message_id.as_ref() == id && (id.is_some() || !done))
-    }
-
-    fn message(&mut self, id: Option<String>) -> &mut (Option<String>, String, bool) {
-        let index = self.index(id.as_ref()).unwrap_or_else(|| {
-            self.parts.push((id, String::new(), false));
-            self.parts.len() - 1
-        });
-        &mut self.parts[index]
-    }
-
-    fn append(&mut self, id: Option<String>, delta: &str) {
-        self.message(id).1.push_str(delta);
-    }
-
-    fn replace(&mut self, id: Option<String>, text: String) {
-        self.message(id).1 = text;
-    }
-
-    fn finish_message(&mut self, id: Option<String>) {
-        self.message(id).2 = true;
-    }
-
-    fn final_text(&self) -> String {
-        self.parts
-            .iter()
-            .rev()
-            .find(|(_, text, done)| *done && !text.is_empty())
-            .map_or_else(
-                || {
-                    self.parts
-                        .iter()
-                        .map(|(_, text, _)| text.as_str())
-                        .collect()
-                },
-                |(_, text, _)| text.clone(),
-            )
     }
 }
 

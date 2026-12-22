@@ -152,15 +152,15 @@ pub(crate) fn finish(
 ) -> Result<()> {
     let artifacts_root = session_artifacts_root(plan)?;
     let target = Target::parse(url, number)?;
-    if crate::artifacts::read(&artifacts_root, RESULT)? == WAIT_CONSUMED {
+    let result = crate::artifacts::read(&artifacts_root, RESULT)?;
+    if result == WAIT_CONSUMED {
         return Ok(());
     }
     let context = Context::resolve(cwd, artifacts_root.clone(), target)?;
     let inventory = read_inventory(&artifacts_root)?;
     validate_inventory(&inventory, &context)?;
-    let decision: Decision =
-        serde_json::from_str(&crate::artifacts::read(&artifacts_root, RESULT)?)
-            .map_err(|error| CruiseError::Other(format!("invalid CI follow-up result: {error}")))?;
+    let decision: Decision = serde_json::from_str(crate::step_report::json_object(&result))
+        .map_err(|error| CruiseError::Other(format!("invalid CI follow-up result: {error}")))?;
     validate_decision(&decision)?;
 
     match decision.action {
@@ -3298,7 +3298,10 @@ esac
         assert!(!evidence.contains("lint"), "{evidence}");
         fs::write(fixture.root.join("tracked.txt"), "repair\n")
             .unwrap_or_else(|error| panic!("{error}"));
-        fixture.set_decision(r#"{"action":"commit"}"#);
+        // The saved result is the text of the whole turn.
+        fixture.set_decision(
+            "I added the section.\n\n{\"action\":\"commit\"}\n\nThe repair is ready to commit.",
+        );
         super::finish(
             &fixture.root,
             &fixture.plan,

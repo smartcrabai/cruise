@@ -673,7 +673,8 @@ async fn propose_logs_only_response_shape_when_json_parsing_fails() {
         (
             "two-messages",
             "invalid Manager proposal JSON",
-            Some("bytes=20 start=text end=text fence_marker=false"),
+            // Both messages and the blank line that joins them.
+            Some("bytes=44 start=text end=text fence_marker=false"),
         ),
     ] {
         fs::write(&release, fixture).unwrap_or_else(|error| panic!("set fake response: {error}"));
@@ -719,6 +720,17 @@ async fn propose_logs_only_response_shape_when_json_parsing_fails() {
             );
         }
     }
+
+    // A closing message after the proposal does not lose the proposal.
+    fs::write(&release, "proposal-then-closing")
+        .unwrap_or_else(|error| panic!("set fake response: {error}"));
+    cli_stdout(
+        &ManagerCli::spawn(home, &repo, &["propose"], None)
+            .finish()
+            .await,
+    );
+    let accepted = snapshot(&client, &origin, &token, &repo).await;
+    assert_eq!(accepted["proposal"]["objective"], "FixtureEarlierProposal");
 }
 
 const PROJECTION_SECRET: &str = "fixture-secret-not-for-provider";
@@ -855,17 +867,18 @@ fn send_fake_reply(socket: &mut UnixStream, session_id: &str, fixture: &str, pro
         "missing-branch" => {
             VALID_PROPOSAL.replace(r#""target_branch":"main""#, r#""target_branch":"""#)
         }
-        "two-messages" => VALID_PROPOSAL.replace("Deliver goal", "FixtureEarlierProposal"),
+        "proposal-then-closing" => VALID_PROPOSAL.replace("Deliver goal", "FixtureEarlierProposal"),
         _ => String::new(),
     };
     let invalid_target = [alternate.as_str()];
-    let two_messages = [alternate.as_str(), "FixtureTrailingReply"];
+    let then_closing = [alternate.as_str(), "FixtureTrailingReply"];
     let outputs: &[&str] = if proposal {
         match fixture {
             "missing-branch" => &invalid_target,
             "prose" => &[" \nFixturePreface\n{}\r\n "],
             "fenced" => &["```json\n{\"note\":\"FixtureFence\"}\n```"],
-            "two-messages" => &two_messages,
+            "two-messages" => &["FixtureEarlierProposal", "FixtureTrailingReply"],
+            "proposal-then-closing" => &then_closing,
             _ => &[VALID_PROPOSAL],
         }
     } else {

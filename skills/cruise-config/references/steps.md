@@ -69,7 +69,7 @@ steps:
     prompt: |                  # Use either prompt or prompt_file
       Create an implementation plan for: {input}
     timeout: 10m               # Optional: per-step timeout ("30" = seconds, "5m", "1h")
-    output_file: initial-state.md # Optional: save the final prompt response as a session artifact
+    output_file: initial-state.md # Optional: save the prompt response as a session artifact
     env:                       # Optional: per-step environment variables
       ANTHROPIC_MODEL: claude-opus-4-5
 ```
@@ -81,6 +81,10 @@ from the workspace. Names must be relative and must not contain `.` or `..`
 path components; a name may include subdirectories (`reports/summary.md`),
 which are created as needed. A symbolic link in any component of the resolved
 path fails the operation, for both saves and reads.
+The output is the text of the whole turn. SDK backends (`jcode`, `devin`) join
+every assistant message in order with one blank line, so a report can be
+surrounded by narration; `command:` mode uses everything the command prints to
+stdout. To require a report format, check the artifact with `quality_gates`.
 Empty output, Markdown, JSON, non-ASCII text, and trailing
 newlines are preserved. A write error fails the prompt step; a later workflow
 failure does not remove an artifact from a session that remains retained.

@@ -389,10 +389,10 @@ impl Agent<'_> {
             )
             .await?;
         let extracted = crate::formal_verify::extract_blocks(&output);
-        let [block] = extracted.blocks.as_slice() else {
-            return Err(error(
-                "Quint draft must return exactly one closed quint code block",
-            ));
+        // The output is the whole turn, so earlier messages may hold sketches;
+        // the last block is the draft. A human approves it before use.
+        let Some(block) = extracted.blocks.last() else {
+            return Err(error("Quint draft must return a closed quint code block"));
         };
         if !extracted.over_limit.is_empty()
             || block.language != crate::formal_verify::Language::Quint

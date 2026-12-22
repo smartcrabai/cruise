@@ -22,7 +22,7 @@ steps:
       Create an implementation plan for:
       {input}
     timeout: 10m                  # per-step timeout (optional; see Step Timeout)
-    output_file: initial-state.md # save the final response as a session artifact (optional)
+    output_file: initial-state.md # save the response as a session artifact (optional)
     allow_commit: false           # default: guard this prompt from moving Git HEAD in this repository
     computer_use: true            # optional; jcode only; overrides top-level computer_use
     env:                          # environment variables for this step (optional)
@@ -30,6 +30,8 @@ steps:
 ```
 
 When `output_file` is set, cruise saves the completed backend response in the session's `artifacts/` directory outside the workspace. Later prompt bodies can read it with `{file:initial-state.md}`.
+
+The response, also available as `{prev.output}`, is the text of the whole turn. With `sdk: jcode` and `sdk: devin` it contains every assistant message in order, separated by one blank line, so narration before a report and a closing remark after it are saved too. In `command:` mode it is everything the command prints to stdout; whether that includes earlier messages depends on the command.
 
 `advisor: true` marks a top-level prompt as a [read-only advisor step](sdk.md#advisor-steps) and requires `output_file`.
 
@@ -234,7 +236,7 @@ Advisor steps leave `{prev.output}`, `{prev.stderr}`, and `{prev.input}` unchang
 | Variable | Description |
 |----------|-------------|
 | `{input}` | Initial input from CLI argument or stdin; for `--skip-planning` / input-as-plan sessions (`input_as_plan: true`) it resolves to the current `plan.md` content |
-| `{prev.output}` | Previous prompt output, or a parallel block's JSON results keyed by child name |
+| `{prev.output}` | Previous prompt output (all assistant messages of the turn), or a parallel block's JSON results keyed by child name |
 | `{prev.input}` | User text input from the previous option step |
 | `{prev.stderr}` | Previous command/prompt stderr, or a parallel block's combined stderr and execution errors prefixed by child name |
 | `{prev.success}` | Previous command success, or parallel block success (`true`/`false`; skipped children count as successful) |

@@ -253,6 +253,11 @@ required-features = ["test-utils"]
 test = false
 
 [[test]]
+name = "multi_message_output_cli"
+path = "tests/multi_message_output_cli.rs"
+required-features = ["test-utils"]
+
+[[test]]
 name = "subagent_model_jcode_cli"
 path = "tests/subagent_model_jcode_cli.rs"
 required-features = ["test-utils"]

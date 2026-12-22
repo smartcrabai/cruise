@@ -153,6 +153,8 @@ case "$frame" in
 esac
 if [ -n "${CRUISE_TDD_LEDGER_PLAN-}" ]; then
   result=$(printf '%s\n' '## Ledger Records' '```text' 'iteration: 1' '' '```')
+elif [ -n "${CRUISE_REPORT_PLAN-}" ]; then
+  result=$(printf '%s\n' '## Worklist' '' 'EMPTY WORKLIST')
 else
   result='NO_CHANGES_INTENTIONAL: fixture completed'
 fi

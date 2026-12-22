@@ -336,7 +336,7 @@ fn proposal_response_edge(character: Option<char>, fence: bool) -> &'static str 
 async fn run_proposal(cwd: &Path, turn_id: &str) -> Result<Proposal> {
     let snapshot = crate::manager::snapshot(cwd)?;
     let response = prompt(cwd, snapshot, "Create a proposal for human review. Return only a JSON object with objective (string), target_branch (branch name on origin), exclusions (array of strings), criteria (array of {id,description}), checks (array of {id,criterion_ids,argv}, argv is an exact executable and arguments), and tasks (array of {id,instructions,dependencies}). Criteria, checks and tasks must be nonempty. IDs must be unique, references must exist, and task dependencies must be acyclic. Optionally include task_images (task ID to an array of image IDs from completed user turns) only when those tasks need the images. Do not choose a repository, SHA, workflow, approval, publication or merge flags.", None).await?;
-    let response = response.trim();
+    let response = crate::step_report::json_object(&response);
     let draft: Draft = serde_json::from_str(response).map_err(|e| {
         const FENCE_MARKERS: [&str; 2] = ["```", "~~~"];
         let start = proposal_response_edge(

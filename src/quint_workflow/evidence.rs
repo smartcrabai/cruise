@@ -75,7 +75,8 @@ pub(super) async fn finish(agent: &Agent<'_>, files: &Files, preview: &Preview) 
     let mut inputs = names;
     inputs.push(model);
     let output = agent.run(&prompt, "quint-final", false, inputs).await?;
-    let report = parse_report(&output)?;
+    let output = crate::step_report::json_object(&output);
+    let report = parse_report(output)?;
     if !report.blockers.is_empty()
         || report
             .checks
@@ -127,6 +128,7 @@ pub(super) async fn finish(agent: &Agent<'_>, files: &Files, preview: &Preview) 
 }
 
 fn parse_report(output: &str) -> Result<Report> {
+    let output = crate::step_report::json_object(output);
     if output.len() > MODEL_LIMIT {
         return Err(error("Oversized final Quint report"));
     }
@@ -274,6 +276,23 @@ fn publishable(value: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::session_config::SessionConfigRef;
+
+    #[test]
+    fn a_final_report_is_read_from_a_turn_with_other_messages() {
+        let report = r#"{"model":"ok","ci":"ok","blockers":[],"checks":[],"measurements":[],"recordings":[]}"#;
+        for output in [
+            report.to_owned(),
+            format!("Ran the checks.\n\n{report}\n\nReport returned."),
+        ] {
+            let parsed = parse_report(&output).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(parsed.model, "ok");
+        }
+        assert!(parse_report("Report returned.").is_err());
+        // The size limit applies to the report, not to the rest of the turn.
+        let narration = "Checked a case.\n".repeat(MODEL_LIMIT / 8);
+        assert!(parse_report(&format!("{narration}\n{report}")).is_ok());
+        assert!(parse_report(&narration).is_err());
+    }
 
     #[test]
     fn publication_uses_only_verified_matching_evidence()

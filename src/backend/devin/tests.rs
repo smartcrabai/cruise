@@ -97,6 +97,7 @@ struct Collected {
     unstarted: bool,
     /// The terminal chunk was [`StreamChunk::PromptLimit`], not `Limit`.
     prompt_limited: bool,
+    final_message: Option<String>,
 }
 
 fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
@@ -109,6 +110,7 @@ fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
             StreamChunk::Session(id) => collected.session = Some(id),
             StreamChunk::RetryBarrier => collected.barrier = true,
             StreamChunk::Usage(round) => collected.usage.push(round),
+            StreamChunk::FinalMessage(text) => collected.final_message = Some(text),
             StreamChunk::Done(text) => {
                 collected.done = true;
                 collected.terminal = Some(text);
@@ -186,6 +188,60 @@ fn end_turn_streams_text_after_gating_and_closes_the_process() {
     );
     // The generated config lives only for the attempt.
     assert!(!Path::new(&argv[1]).exists());
+}
+
+#[test]
+fn messages_of_one_turn_are_joined_by_a_blank_line() {
+    let chunk = |id: Option<&str>, text: &str| {
+        let mut update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        });
+        if let Some(id) = id {
+            update["messageId"] = json!(id);
+        }
+        update
+    };
+    let tool_call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-1",
+        "title": "Read",
+        "kind": "read",
+        "status": "completed",
+    });
+    let expected = "Checked.\n\n## Worklist\n\n### W1 | major | src/a.rs:1\n\nReport delivered.";
+    for (name, chunks) in [
+        (
+            "tool call boundary",
+            vec![
+                chunk(None, "Checked."),
+                tool_call.clone(),
+                chunk(None, "## Worklist\n\n### W1 "),
+                chunk(None, "| major | src/a.rs:1\n"),
+                tool_call,
+                chunk(None, "Report delivered."),
+            ],
+        ),
+        (
+            "message id boundary",
+            vec![
+                chunk(Some("m1"), "Checked."),
+                chunk(Some("m2"), "## Worklist\n\n### W1 "),
+                chunk(Some("m2"), "| major | src/a.rs:1\n"),
+                chunk(Some("m3"), "Report delivered."),
+            ],
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let collected = run(fixture.config(&json!({ "chunks": chunks })), "do it");
+        assert!(collected.done, "{name}: {collected:?}");
+        assert_eq!(collected.terminal.as_deref(), Some(expected), "{name}");
+        assert_eq!(
+            collected.final_message.as_deref(),
+            Some("Report delivered."),
+            "{name}"
+        );
+    }
 }
 
 #[test]
