@@ -2,17 +2,20 @@
 // task attempt and the single preview slot, with a contract amendment, a corrected resume
 // and an evidence run, while a sibling integrates, the child worktree changes and the
 // daemon restarts. A review is the tuple a preview was saved against. Atomic actions
-// abstract the control and writer locks. Does not model Git, check commands, the plan
-// text, capacity, pause, or more than one task.
+// abstract the control and writer locks. `blocked` is only the block for an interrupted
+// execution; manager_child_read.qnt models the one for an unreadable session. `owner` stands for the process that executes the attempt; it can outlive the
+// daemon's record of it. Does not model Git, check commands, the plan text, capacity,
+// pause, processes orphaned by a killed owner, or more than one task.
 // Production: manager_coordinator::corrections::{preview, approve, launch_mismatch},
-// dispatch_pending_resumes, manager_publication::{run_evidence, validate_amendable}.
+// dispatch_pending_resumes, manager_publication::{run_evidence, validate_amendable},
+// manager_coordinator::{inspect_goal_children, interruption::recover}.
 module manager_corrections {
   type Review = { tip: int, contract: int, attempt: int, worktree: int }
   type State = {
     tip: int, contract: int, attempt: int, worktree: int, planContract: int,
     kind: str, reviewed: Review,
     armed: bool, armedFor: Review, arms: int, refused: bool,
-    starting: bool, running: bool, launches: int, delivered: int, plain: int,
+    starting: bool, running: bool, owner: bool, launches: int, delivered: int, plain: int,
     evidence: str, evidenceFor: Review, passed: int,
     integrated: bool, dependents: bool, blocked: bool,
     verified: bool, verifiedTip: int, verifiedContract: int, verifiedChecks: int,
@@ -28,7 +31,7 @@ module manager_corrections {
     tip: 0, contract: 0, attempt: 1, worktree: 0, planContract: 0,
     kind: "none", reviewed: nothing,
     armed: false, armedFor: nothing, arms: 0, refused: false,
-    starting: false, running: false, launches: 0, delivered: 0, plain: 0,
+    starting: false, running: false, owner: false, launches: 0, delivered: 0, plain: 0,
     evidence: "none", evidenceFor: nothing, passed: 0,
     integrated: false, dependents: false, blocked: false,
     verified: false, verifiedTip: -1, verifiedContract: -1, verifiedChecks: -1,
@@ -85,18 +88,27 @@ module manager_corrections {
   action dispatch = all { not(s.blocked), s.armed,
     if (s.armedFor == now)
       record({ ...s, armed: false, armedFor: nothing, starting: true, running: true,
-        launches: s.launches + 1, delivered: s.delivered + 1 }, "launch")
+        owner: true, launches: s.launches + 1, delivered: s.delivered + 1 }, "launch")
     else record({ ...s, armed: false, armedFor: nothing, refused: true }, "refuse") }
   action childIntegrates = all { not(s.blocked), s.running,
-    record({ ...s, running: false, starting: false, integrated: true, tip: s.tip + 1 },
+    record({ ...s, running: false, starting: false, owner: false, integrated: true,
+      tip: s.tip + 1 },
       "childIntegrates") }
   action childFails = all { not(s.blocked), s.running,
-    record({ ...s, running: false, starting: false }, "childFails") }
+    record({ ...s, running: false, starting: false, owner: false }, "childFails") }
   // An armed correction is durable. A started launch or evidence run has an unknown
-  // outcome after a restart: it is reported, never replayed.
+  // outcome after a restart: it is reported, never replayed. The owner may still be alive.
   action restart = all { not(s.blocked),
     record({ ...s, running: false, blocked: s.starting,
       evidence: if (s.evidence == "started") "unresolved" else s.evidence }, "restart") }
+
+  action ownerExits = all { s.blocked, s.owner,
+    record({ ...s, owner: false }, "ownerExits") }
+  // `cruise manager resume GOAL`: the explicit way out of an interruption, only once the
+  // owner is known to be gone. It leaves a stopped attempt and starts nothing.
+  action recover = all { s.blocked, not(s.owner),
+    record({ ...s, blocked: false, starting: false }, "recover") }
+  action rejectRecovery = all { s.blocked, s.owner, record(s, "rejectRecovery") }
 
   action startEvidence = all { not(s.blocked), s.evidence == "pending",
     record({ ...s, evidence: "started" }, "startEvidence") }
@@ -120,8 +132,8 @@ module manager_corrections {
   action idle = record(s, "idle")
   action step = any { previewAmendment, previewResume, previewEvidence, approveAmendment,
     approveResume, approveEvidence, integrateSibling, editWorktree, retry, plainResume,
-    dispatch, childIntegrates, childFails, restart, startEvidence, checkPasses, checkFails,
-    finishEvidence, startDependent, verify, idle }
+    dispatch, childIntegrates, childFails, restart, ownerExits, recover, rejectRecovery,
+    startEvidence, checkPasses, checkFails, finishEvidence, startDependent, verify, idle }
 
   val previewAuthorizesNothing = event == "preview" implies
     s == { ...previous, kind: s.kind, reviewed: s.reviewed }
@@ -137,9 +149,20 @@ module manager_corrections {
     event == "launch", previous.armed, previous.armedFor == facts(previous),
     s.delivered == previous.delivered + 1 }
   val launchedOncePerApproval = s.launches <= s.arms and s.delivered == s.launches
-  // The worktree is outside Manager's control; nothing Manager records changes.
-  val blockedIsFinal = previous.blocked implies
-    { ...s, worktree: previous.worktree } == previous
+  // The worktree and the owner are outside Manager's control; nothing Manager records
+  // changes until the interruption is recovered.
+  val blockedUntilRecovered = (previous.blocked and event != "recover") implies
+    { ...s, worktree: previous.worktree, owner: previous.owner } == previous
+  // Recovery changes only the block and the interrupted launch marker.
+  val recoveryStartsNothing = event == "recover" implies all { previous.blocked,
+    s == { ...previous, blocked: false, starting: false } }
+  // While an owner is alive nothing is launched, resumed, retried or recovered.
+  val singleExecution = all {
+    Set("launch", "plainResume", "retry", "recover").contains(event) implies
+      not(previous.owner),
+    s.running implies s.owner,
+    s.owner implies s.running or s.blocked,
+    event == "rejectRecovery" implies previous.owner and s == previous }
   val startedNeverReplayed = (event == "restart" and previous.starting) implies
     s.blocked and s.launches == previous.launches
   val resolvedOnlyAsApproved =
@@ -160,8 +183,8 @@ module manager_corrections {
     s.kind == "none" iff s.reviewed == nothing,
   }
   val safety = all { previewAuthorizesNothing, proposalAndChecksKept, amendedOnlyAsReviewed,
-    attemptPlanKept, deliveredOnlyAsReviewed, launchedOncePerApproval, blockedIsFinal,
-    startedNeverReplayed, resolvedOnlyAsApproved, unresolvedStays,
+    attemptPlanKept, deliveredOnlyAsReviewed, launchedOncePerApproval,
+    blockedUntilRecovered, recoveryStartsNothing, singleExecution, startedNeverReplayed, resolvedOnlyAsApproved, unresolvedStays,
     resolutionIsNotIntegration, dependentsNeedCompletion, verifiedAtFinalState, lifecycle }
 
   run correctedResumeLaunchesOnceTest = init.then(previewResume).then(approveResume)
@@ -192,6 +215,21 @@ module manager_corrections {
     .then(dispatch).then(restart).expect(s.blocked and s.launches == 1 and safety)
   run blockedGoalLaunchesNothingTest = init.then(previewResume).then(approveResume)
     .then(dispatch).then(restart).then(previewResume).fail()
+  run interruptionRecoversWithoutLaunchTest = init.then(previewResume).then(approveResume)
+    .then(dispatch).then(restart).then(ownerExits).then(recover)
+    .expect(not(s.blocked) and not(s.running) and s.launches == 1 and safety)
+  run liveOwnerIsNotRecoveredTest = init.then(previewResume).then(approveResume)
+    .then(dispatch).then(restart).then(recover).fail()
+  run liveOwnerRejectionChangesNothingTest = init.then(previewResume).then(approveResume)
+    .then(dispatch).then(restart).then(rejectRecovery)
+    .expect(s.blocked and s.owner and s.launches == 1 and safety)
+  run recoveredChildContinuesExplicitlyTest = init.then(previewResume).then(approveResume)
+    .then(dispatch).then(restart).then(ownerExits).then(editWorktree).then(recover)
+    .then(plainResume)
+    .expect(s.plain == 1 and s.launches == 1 and s.worktree == 1 and s.attempt == 1
+      and safety)
+  run recoveredCorrectionNeedsNewApprovalTest = init.then(previewResume).then(approveResume)
+    .then(dispatch).then(restart).then(ownerExits).then(recover).then(dispatch).fail()
 
   run amendmentKeepsProposalAndPlanTest = init.then(previewAmendment).then(approveAmendment)
     .expect(s.contract == 1 and s.original == 0 and s.planContract == 0 and safety)

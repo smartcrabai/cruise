@@ -16,6 +16,10 @@ export default function ManagerGoal(props) {
         <input type="hidden" name="goal_id" value={props.goal.id} />
         <button type="submit" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-700 text-sm">{props.goal.status === "paused" ? props.t.manager.resume : props.t.manager.pause}</button>
       </form>}
+      {props.goal.execution.can_resume_goal && <form hx-post={`/webui/manager/${props.key}/resume`} hx-swap="none" hx-disable="this">
+        <input type="hidden" name="goal_id" value={props.goal.id} />
+        <button type="submit" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-700 text-sm">{props.t.manager.resume}</button>
+      </form>}
       {props.goal.execution.can_retry_verification && <form hx-post={`/webui/manager/${props.key}/retry`} hx-swap="none" hx-disable="this">
         <input type="hidden" name="goal_id" value={props.goal.id} />
         <button type="submit" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-700 text-sm">{props.t.manager.retry_verification}</button>

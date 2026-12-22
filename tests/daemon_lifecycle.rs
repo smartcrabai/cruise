@@ -100,6 +100,12 @@ impl Harness {
         Ok((self.record()?, login_url))
     }
 
+    fn log(&self) -> TestResult<String> {
+        Ok(std::fs::read_to_string(
+            self.record_path().with_file_name("daemon.log"),
+        )?)
+    }
+
     fn status(&self) -> TestResult<Value> {
         let output = self.success(&["daemon", "status", "--json"])?;
         Ok(serde_json::from_slice(&output.stdout)?)
@@ -369,6 +375,238 @@ fn restart_replaces_process_and_reuses_port() -> TestResult {
     Ok(())
 }
 
+/// `2026-12-22T01:02:03Z [PID 42] cruise daemon ...`
+fn is_stamped(line: &str) -> bool {
+    let Some((time, rest)) = line.split_once(" [PID ") else {
+        return false;
+    };
+    time.len() == 20
+        && time.ends_with('Z')
+        && rest
+            .split_once("] cruise daemon")
+            .is_some_and(|(pid, _)| pid.parse::<u32>().is_ok())
+}
+
+#[test]
+fn log_lines_of_a_regular_stop_have_time_pid_and_cause() -> TestResult {
+    let h = Harness::new()?;
+    let (record, _) = h.start()?;
+    h.success(&["daemon", "stop"])?;
+    let log = h.log()?;
+    let pid = format!("[PID {}]", record["pid"]);
+    for text in [
+        "listening on",
+        "shutting down after an API request",
+        "stopped",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| is_stamped(line) && line.contains(&pid) && line.contains(text)),
+            "{text}: {log}"
+        );
+    }
+    assert!(
+        !log.contains("ended without completing its shutdown"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hangup_and_quit_signals_shut_down_and_are_logged() -> TestResult {
+    for signal in ["HUP", "QUIT"] {
+        let h = Harness::new()?;
+        let (record, _) = h.start()?;
+        let sent = Command::new("kill")
+            .args([&format!("-{signal}"), &record["pid"].to_string()])
+            .status()?;
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.record_path().exists() {
+            assert!(Instant::now() < deadline, "SIG{signal} did not shut down");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = h.log()?;
+        let cause = format!("shutting down after SIG{signal}");
+        assert!(
+            log.lines()
+                .any(|line| is_stamped(line) && line.contains(&cause)),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+/// Start a run that lasts until the daemon stops, and wait until its step executes.
+#[cfg(unix)]
+fn start_long_run(h: &Harness) -> TestResult<Child> {
+    let marker = h.home.path().join("running");
+    let repo = h.home.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    std::fs::write(
+        repo.join("long.yaml"),
+        format!(
+            "command: [cat]\nsteps:\n  long:\n    command: \"touch '{}'; exec sleep 120\"\n",
+            marker.display()
+        ),
+    )?;
+    let client = h
+        .command()
+        .current_dir(&repo)
+        .args(["exec", "--config", "long.yaml"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the step did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(client)
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_refuses_to_interrupt_work_without_force() -> TestResult {
+    let h = Harness::new()?;
+    let (before, _) = h.start()?;
+    let mut client = start_long_run(&h)?;
+
+    let output = h.run(&["daemon", "restart"])?;
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "{output:?}");
+    let session = SessionManager::new(h.home.path().join("data/cruise"))
+        .list()?
+        .first()
+        .ok_or("missing session")?
+        .id
+        .clone();
+    for text in [&format!("run {session}"), "cruise daemon restart --force"] {
+        assert!(error.contains(text), "{text}: {error}");
+    }
+    assert_eq!(h.record()?, before);
+    assert_eq!(h.status()?["pid"], before["pid"]);
+    assert!(client.try_wait()?.is_none(), "the run was interrupted");
+
+    h.success(&["daemon", "restart", "--force"])?;
+    assert_ne!(h.record()?["pid"], before["pid"]);
+    wait_for_child(&mut client, "interrupted exec client")?;
+    Ok(())
+}
+
+#[test]
+fn restart_refuses_when_the_live_daemon_status_is_unreadable() -> TestResult {
+    let h = Harness::new()?;
+    let (before, _) = h.start()?;
+    // The daemon rejects this token, so its work cannot be determined.
+    let mut unreadable = before.clone();
+    unreadable["token"] = Value::from("not-the-token");
+    std::fs::write(h.record_path(), serde_json::to_vec(&unreadable)?)?;
+    let output = h.run(&["daemon", "restart"])?;
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        error.contains("status") && error.contains("cruise daemon restart --force"),
+        "{error}"
+    );
+    std::fs::write(h.record_path(), serde_json::to_vec(&before)?)?;
+    assert_eq!(h.status()?["pid"], before["pid"]);
+    assert_eq!(h.log()?.matches("shutting down").count(), 0);
+    Ok(())
+}
+
+/// Several clients that lost the same daemon ask for a restart at the same moment.
+#[test]
+fn concurrent_restarts_replace_the_daemon_once() -> TestResult {
+    use fs2::FileExt as _;
+    for flags in [&[][..], &["--force"][..]] {
+        let h = Harness::new()?;
+        let (before, _) = h.start()?;
+        // A daemon that has been running for a while, not one a command just started.
+        let mut aged = before.clone();
+        aged["started_at"] = Value::from(before["started_at"].as_u64().ok_or("start")? - 3600);
+        std::fs::write(h.record_path(), serde_json::to_vec(&aged)?)?;
+        let lock = std::fs::File::open(h.record_path().with_file_name("instance.lock"))?;
+        lock.lock_exclusive()?;
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let client = h
+                .command()
+                .args(["daemon", "restart"])
+                .args(flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            clients.push(client);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        fs2::FileExt::unlock(&lock)?;
+        let mut started = 0;
+        for client in clients {
+            let output = client.wait_with_output()?;
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if text.contains("started in background") {
+                started += 1;
+            } else {
+                assert!(text.contains("not restarting it again"), "{text}");
+            }
+        }
+        assert_eq!(started, 1);
+        assert_ne!(h.record()?["pid"], before["pid"]);
+        assert_eq!(h.status()?["running"], true);
+        assert_eq!(h.log()?.matches("shutting down").count(), 1);
+    }
+    Ok(())
+}
+
+/// The other command published its daemon already but has not finished yet.
+#[test]
+fn restart_keeps_a_daemon_that_the_lock_holder_just_started() -> TestResult {
+    use fs2::FileExt as _;
+    let h = Harness::new()?;
+    let (before, _) = h.start()?;
+    let lock = std::fs::File::open(h.record_path().with_file_name("instance.lock"))?;
+    lock.lock_exclusive()?;
+    let client = h
+        .command()
+        .args(["daemon", "restart"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    std::thread::sleep(Duration::from_secs(2));
+    fs2::FileExt::unlock(&lock)?;
+    let output = client.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(h.record()?["pid"], before["pid"]);
+    Ok(())
+}
+
 #[test]
 fn occupied_port_fails_without_publishing_record() -> TestResult {
     let h = Harness::new()?;
@@ -431,6 +669,14 @@ fn killed_daemon_is_reported_stale_and_replaced() -> TestResult {
     );
     h.success(&["daemon", "start", "--port", "0"])?;
     assert_ne!(h.record()?["instance_id"], original["instance_id"]);
+    // The killed process could not log anything, so its successor does.
+    let log = h.log()?;
+    assert!(
+        log.lines().any(|line| is_stamped(line)
+            && line.contains(&format!("PID {pid}"))
+            && line.contains("ended without completing its shutdown")),
+        "{log}"
+    );
     Ok(())
 }
 

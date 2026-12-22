@@ -650,20 +650,37 @@ impl SessionState {
         let (Some(pid), Some(ts)) = (self.runner_pid, self.runner_started_at) else {
             return false;
         };
-        let Ok(mut system) = sysinfo::System::new() else {
-            return false;
-        };
-        let sys_pid = sysinfo::Pid::from_u32(pid);
-        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
-        system
-            .process(sys_pid)
-            .is_some_and(|p| p.start_time() == ts)
+        crate::daemon::instance::process_start_time(pid) == Some(ts)
     }
     /// Returns the PID of a live runner owned by another process.
     #[must_use]
     pub fn live_foreign_runner_pid(&self) -> Option<u32> {
         let pid = self.runner_pid?;
         (pid != std::process::id() && self.is_runner_alive()).then_some(pid)
+    }
+}
+
+/// Why a state file could not be loaded, with the underlying error.
+pub(crate) enum StateReadError {
+    InvalidId(CruiseError),
+    Io(std::io::Error),
+    Parse(serde_json::Error),
+}
+
+impl StateReadError {
+    pub(crate) fn into_error(self, id: &str) -> CruiseError {
+        match self {
+            Self::InvalidId(error) => error,
+            Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                CruiseError::SessionNotFound(id.to_owned())
+            }
+            Self::Io(error) => {
+                CruiseError::SessionError(format!("failed to load session {id}: {error}"))
+            }
+            Self::Parse(error) => {
+                CruiseError::SessionError(format!("failed to parse session {id}: {error}"))
+            }
+        }
     }
 }
 
@@ -968,7 +985,7 @@ impl SessionManager {
                     )));
                 }
                 if dir.join("state.json").exists() {
-                    let existing = self.load(&state.id)?;
+                    let existing = self.load_saved(&state.id, "publishing a Manager child")?;
                     if existing.managed_child.as_ref() != Some(owner) {
                         return Err(CruiseError::Other(format!(
                             "session {} owner mismatch",
@@ -1078,18 +1095,17 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> Result<(SessionState, SessionStateFingerprint)> {
-        validate_session_id(id)?;
-        let path = self.state_path(id);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CruiseError::SessionNotFound(id.to_owned())
-            } else {
-                CruiseError::SessionError(format!("failed to load session {id}: {e}"))
-            }
-        })?;
+        self.read_state(id).map_err(|error| error.into_error(id))
+    }
+
+    pub(crate) fn read_state(
+        &self,
+        id: &str,
+    ) -> std::result::Result<(SessionState, SessionStateFingerprint), StateReadError> {
+        validate_session_id(id).map_err(StateReadError::InvalidId)?;
+        let bytes = std::fs::read(self.state_path(id)).map_err(StateReadError::Io)?;
         let fingerprint = SessionStateFingerprint::from_bytes(&bytes);
-        let state = serde_json::from_slice(&bytes)
-            .map_err(|e| CruiseError::SessionError(format!("failed to parse session {id}: {e}")))?;
+        let state = serde_json::from_slice(&bytes).map_err(StateReadError::Parse)?;
         Ok((state, fingerprint))
     }
 
@@ -1350,7 +1366,10 @@ impl SessionManager {
         }
         // Stale: transition to Suspended and persist.
         state.phase = SessionPhase::Suspended;
-        state.clear_runner();
+        // Manager reads a dead runner on its suspended child as an interruption.
+        if state.managed_child.is_none() {
+            state.clear_runner();
+        }
         // Save automatically sets updated_at.
         let _ = self.save(state);
         true
@@ -1578,10 +1597,15 @@ pub fn current_timestamp_id() -> String {
 /// Format current UTC time as ISO 8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[must_use]
 pub fn current_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    iso8601_from_unix(
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
+pub(crate) fn iso8601_from_unix(secs: u64) -> String {
     let (year, month, day, h, m, s) = seconds_to_datetime(secs);
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }

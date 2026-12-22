@@ -78,7 +78,7 @@ impl Binding {
         store: &SessionManager,
         repository: &Path,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let session = store.load(&self.source_session)?;
+        let session = store.load_saved(&self.source_session, "reading an approved Quint model")?;
         let (execution, preview) = source(&session, repository)?;
         if !self.matches(&session, execution, preview) {
             return Err(CruiseError::Other(
@@ -98,7 +98,7 @@ impl Binding {
         }
         let model = files.approved_bytes(preview)?;
         let png = preview.image.read(&root)?;
-        let latest = store.load(&self.source_session)?;
+        let latest = store.load_saved(&self.source_session, "reading an approved Quint model")?;
         let (execution, preview) = source(&latest, repository)?;
         if !self.matches(&latest, execution, preview) {
             return Err(CruiseError::Other(

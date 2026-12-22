@@ -43,7 +43,10 @@ for test in \
   autostartSingleOwnerTest registryDisappearanceShutdownTest \
   registryTakeoverShutdownTest unspecifiedPortFallbackTest \
   explicitPortStrictnessTest versionMismatchIdleRestartTest \
-  versionMismatchBusyRefusalTest apiAuthorizationTest \
+  versionMismatchBusyRefusalTest explicitRestartTest busyRestartIsRefusedTest \
+  busyRestartNeedsForceTest forcedRestartTest \
+  concurrentRestartKeepsNewInstanceTest forcedRestartKeepsNewInstanceTest \
+  apiAuthorizationTest \
   loginNonceSingleUseTest webSessionSeparateFromApiTokenTest; do
   if ! grep -Fq "ok $test passed" "$RUN/quint-test.log"; then
     echo "Missing Quint test result: $test" | tee -a "$RUN/results.log"

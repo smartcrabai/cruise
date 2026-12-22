@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::{DEFAULT_RATE_LIMIT_RETRIES, WorkflowGenerateArgs};
 use crate::config::WorkflowConfig;
 use crate::error::{CruiseError, Result};
-use crate::executor::{Executor, PromptRun};
+use crate::executor::{Executor, PromptOutcome, PromptRun};
 use crate::resolver::{load_config_from_source, resolve_config};
 
 const PROMPT_TEMPLATE: &str = include_str!("../prompts/workflow-generate.md");
@@ -58,7 +58,9 @@ pub(crate) async fn run_prompt(
     working_dir: Option<&Path>,
     cancel_token: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<String> {
-    run_prompt_with_usage(config, prompt, permission, working_dir, cancel_token, None).await
+    run_prompt_with_usage(config, prompt, permission, working_dir, cancel_token, None)
+        .await
+        .map(|outcome| outcome.result.output)
 }
 
 async fn run_prompt_with_usage(
@@ -68,7 +70,7 @@ async fn run_prompt_with_usage(
     working_dir: Option<&Path>,
     cancel_token: Option<&crate::cancellation::CancellationToken>,
     usage: Option<crate::usage::UsageScope<'_>>,
-) -> Result<String> {
+) -> Result<PromptOutcome> {
     let executor = Executor::new(config.sdk.as_deref(), &config.command);
     let model = Executor::plan_model(config.plan_model.as_ref(), config.model.as_ref());
     let sandbox_access = {
@@ -87,7 +89,7 @@ async fn run_prompt_with_usage(
             crate::backend::jcode::SandboxAccess::default()
         }
     };
-    let outcome = executor
+    executor
         .run_authoring(
             PromptRun {
                 usage,
@@ -111,8 +113,7 @@ async fn run_prompt_with_usage(
             },
             sandbox_access,
         )
-        .await?;
-    Ok(outcome.result.output)
+        .await
 }
 
 /// Generate YAML for `description` through the configured backend, repairing up to three times.
@@ -155,6 +156,8 @@ async fn generate_yaml_with_working_dir(
                 }),
             )
             .await
+            // The reply is parsed as raw YAML, so earlier messages must not reach it.
+            .map(PromptOutcome::into_final_message)
         },
         |candidate| {
             check_generated_yaml(candidate, destination_parent)?;

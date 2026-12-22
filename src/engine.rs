@@ -904,6 +904,15 @@ async fn step_loop_iteration(
         let nfc_key =
             take_pre_snapshots(ctx.compiled, tracker, current_step, step_call_site, if_cond)?;
 
+        // A quality-gate retry repeats this step, so it must render the same
+        // inputs, not the output the gate just rejected.
+        let step_inputs = step_config.quality_gates.is_some().then(|| {
+            (
+                vars.prev_output().map(str::to_owned),
+                vars.prev_stderr().map(str::to_owned),
+                vars.prev_input().map(str::to_owned),
+            )
+        });
         let outcome = execute_step_kind_inner(
             ctx,
             &kind,
@@ -1171,6 +1180,11 @@ async fn step_loop_iteration(
             && let Some(output_file) = step_config.output_file.as_deref()
         {
             vars.write_artifact(output_file, &advice)?;
+        }
+        if gate_retry && let Some((output, stderr, input)) = step_inputs {
+            vars.set_prev_output(output);
+            vars.set_prev_stderr(stderr);
+            vars.set_prev_input(input);
         }
         vars.set_quality_gate_feedback(gate_feedback);
         Ok(Transition {

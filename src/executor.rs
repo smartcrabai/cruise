@@ -101,7 +101,19 @@ pub struct PromptRun<'a> {
 #[derive(Debug, Clone)]
 pub struct PromptOutcome {
     pub result: PromptResult,
+    /// The last assistant message, when `result.output` joins several messages
+    /// of an SDK turn.
+    pub(crate) final_message: Option<String>,
     pub session_id: Option<SdkSessionId>,
+}
+
+impl PromptOutcome {
+    /// The agent's last message, for callers that parse the whole reply as one
+    /// document and cannot skip narration before it. Everything else should
+    /// read `result.output`, which has all messages of the turn.
+    pub(crate) fn into_final_message(self) -> String {
+        self.final_message.unwrap_or(self.result.output)
+    }
 }
 
 fn resume_for(req: &PromptRun<'_>, sdk: Sdk) -> Option<String> {
@@ -866,6 +878,7 @@ async fn run_command(command: &[String], req: PromptRun<'_>) -> Result<PromptOut
     let result = result?;
     Ok(PromptOutcome {
         result,
+        final_message: None,
         session_id: None,
     })
 }
@@ -1377,7 +1390,7 @@ async fn run_with_candidates_inner(
                         &resolved.command, model_arg, command_prompt.unwrap_or(req.prompt),
                         req.env, req.cancel_token, req.working_dir, req.stream,
                     ).await {
-                        Ok(result) => Ok(AttemptCompletion::Done(PromptOutcome { result, session_id: None })),
+                        Ok(result) => Ok(AttemptCompletion::Done(PromptOutcome { result, final_message: None, session_id: None })),
                         Err(PromptAttemptError::Safe(error)) => Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted {
                             message: error.to_string(), error,
                         })),
@@ -1440,12 +1453,17 @@ async fn run_with_candidates_inner(
             let cancelled = req.cancel_token.is_some_and(CancellationToken::is_cancelled);
             let retry_barrier = folded.retry_barrier || req.resume.is_some() || typed_replay;
             match folded.outcome {
-                ChunkOutcome::Done { output, session } => {
+                ChunkOutcome::Done {
+                    output,
+                    final_message,
+                    session,
+                } => {
                     Ok(AttemptCompletion::Done(PromptOutcome {
                         result: PromptResult {
                             output,
                             stderr: String::new(),
                         },
+                        final_message,
                         session_id: session.map(|id| SdkSessionId { sdk, id }),
                     }))
                 }

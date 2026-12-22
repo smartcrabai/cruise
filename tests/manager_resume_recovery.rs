@@ -1315,3 +1315,462 @@ async fn unlaunched_reservation_is_planned_with_an_amendment_approved_before_dis
         .unwrap_or_else(|error| panic!("read reserved child plan: {error}"));
     assert!(plan.contains("\n- c: works on every platform\n"), "{plan}");
 }
+
+const INTERRUPTED_LAUNCH: &str =
+    "Child child has an interrupted or uncertain launch; explicit review is required";
+const INTERRUPTED_RESUME: &str =
+    "Child child has an interrupted resume dispatch; explicit review is required";
+// Earlier versions blocked the Goal with these after a single failed read.
+const UNREADABLE: &str = "Cannot recover child child: session not found: child";
+const UNACCOUNTED: &str = "Manager dispatch requires attention: cannot account for Manager child child: session not found: child";
+
+fn edit_child(fixture: &Fixture, edit: impl FnOnce(&mut SessionState)) {
+    let mut child = fixture
+        .sessions
+        .load("child")
+        .unwrap_or_else(|error| panic!("load child: {error}"));
+    edit(&mut child);
+    fixture
+        .sessions
+        .save(&child)
+        .unwrap_or_else(|error| panic!("save child: {error}"));
+}
+
+/// What a killed daemon leaves behind: a `Running` session whose runner no longer exists.
+fn leave_running_with_dead_runner(child: &mut SessionState) {
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_cruise"))
+        .arg("--version")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn runner: {error}"));
+    child.phase = SessionPhase::Running;
+    child.set_runner_to_process(runner.id());
+    // The runner may exit before its start time was read.
+    child.runner_started_at.get_or_insert(1);
+    runner
+        .wait()
+        .unwrap_or_else(|error| panic!("reap runner: {error}"));
+    assert!(!child.is_runner_alive());
+}
+
+fn uncommitted_work(fixture: &Fixture) -> PathBuf {
+    let file = fixture.sessions.worktrees_dir().join("child/uncommitted");
+    if !file.exists() {
+        fs::write(&file, "work in progress\n")
+            .unwrap_or_else(|error| panic!("write uncommitted work: {error}"));
+    }
+    file
+}
+
+fn manager(fixture: &Fixture, args: &[&str]) -> Output {
+    cli_in(
+        fixture.home.path(),
+        &fixture.repo,
+        &[&["manager"], args].concat(),
+    )
+}
+
+fn launches(fixture: &Fixture) -> usize {
+    fs::read_to_string(&fixture.marker).map_or(0, |text| text.lines().count())
+}
+
+/// The whole documented way out: the Goal, then the child in its own worktree, exactly once.
+async fn recover_and_continue(fixture: &Fixture, instance: &Value, launched: usize) {
+    let work = uncommitted_work(fixture);
+    let output = manager(fixture, &["resume", "g"]);
+    assert!(
+        output.status.success(),
+        "resume Goal: {output:?}; {}",
+        fixture.goal()
+    );
+    let goal = fixture.goal();
+    assert_eq!(goal["status"], "active", "{goal}");
+    assert_eq!(goal["execution"]["paused_from"], Value::Null, "{goal}");
+    assert_eq!(goal["execution"]["attempts"][0]["resume_starting"], false);
+    assert!(
+        goal["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("`cruise manager resume g task`")),
+        "{goal}"
+    );
+    let child = fixture
+        .sessions
+        .load("child")
+        .unwrap_or_else(|error| panic!("load recovered child: {error}"));
+    assert_eq!(child.phase, SessionPhase::Suspended);
+    assert_eq!(child.runner_pid, None);
+    // Recovering the Goal wakes the coordinator, which must not start or block anything.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(launches(fixture), launched);
+    assert_eq!(fixture.goal(), goal);
+
+    let output = manager(fixture, &["resume", "g", "task"]);
+    assert!(output.status.success(), "resume child: {output:?}");
+    eventually(|| launches(fixture) > launched).await;
+    assert_eq!(launches(fixture), launched + 1);
+    assert_eq!(
+        fs::read_to_string(&work).unwrap_or_else(|error| panic!("read kept work: {error}")),
+        "work in progress\n"
+    );
+    let snapshot = manager_snapshot(fixture, instance).await;
+    let attempts = snapshot["goals"][0]["execution"]["attempts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected attempts: {snapshot}"));
+    assert_eq!(attempts.len(), 1, "{snapshot}");
+    assert_eq!(attempts[0]["child_state"]["phase"], "Running", "{snapshot}");
+}
+
+/// The reported dead end: the daemon is killed under a running child.
+#[cfg(unix)]
+#[tokio::test]
+async fn goal_recovers_after_its_daemon_is_killed_while_the_child_runs() {
+    let fixture = Fixture::new("active", false, false);
+    let first = fixture.start().await;
+    assert!(manager(&fixture, &["resume", "g", "task"]).status.success());
+    wait_for_child_marker(&fixture, &first).await;
+    uncommitted_work(&fixture);
+    let killed = Command::new("kill")
+        .args(["-9", &first["pid"].to_string()])
+        .status()
+        .unwrap_or_else(|error| panic!("kill daemon: {error}"));
+    assert!(killed.success());
+    eventually(|| {
+        let child = fixture
+            .sessions
+            .load("child")
+            .unwrap_or_else(|error| panic!("load child: {error}"));
+        assert_eq!(child.phase, SessionPhase::Running);
+        !child.is_runner_alive()
+    })
+    .await;
+
+    let second = fixture.start().await;
+    eventually(|| fixture.goal()["status"] == "blocked").await;
+    let goal = fixture.goal();
+    assert!(
+        goal["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("`cruise manager resume g`")
+                && reason.contains("`cruise manager resume g task`")),
+        "{goal}"
+    );
+    recover_and_continue(&fixture, &second, 1).await;
+}
+
+/// Records written by versions that had no way out of the interruption block.
+#[tokio::test]
+async fn persisted_interruption_blocks_recover_in_every_saved_form() {
+    for (reason, starting, running, paused) in [
+        (INTERRUPTED_LAUNCH, false, true, false),
+        (INTERRUPTED_LAUNCH, false, false, true),
+        (INTERRUPTED_RESUME, true, true, true),
+        (INTERRUPTED_RESUME, true, false, false),
+        (UNREADABLE, false, true, false),
+        (UNREADABLE, true, true, true),
+        (UNACCOUNTED, false, true, false),
+    ] {
+        let fixture = Fixture::new("blocked", false, starting);
+        edit_goal(&fixture, |goal| {
+            if paused {
+                goal["status"] = json!("paused");
+                goal["reason"] = json!("Paused by user");
+                goal["execution"]["paused_from"] = json!("blocked");
+                goal["execution"]["paused_reason"] = json!(reason);
+            } else {
+                goal["reason"] = json!(reason);
+            }
+        });
+        if running {
+            edit_child(&fixture, leave_running_with_dead_runner);
+        }
+        let instance = fixture.start().await;
+        // Until the Goal is recovered, the task commands name the command that does it.
+        if !paused {
+            for args in [["resume", "g", "task"], ["retry", "g", "task"]] {
+                let output = manager(&fixture, &args);
+                assert!(!output.status.success(), "{args:?}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("`cruise manager resume g`"),
+                    "{args:?}: {output:?}"
+                );
+            }
+        }
+        recover_and_continue(&fixture, &instance, 0).await;
+    }
+}
+
+fn rename(from: &Path, to: &Path) {
+    fs::rename(from, to).unwrap_or_else(|error| panic!("rename {}: {error}", from.display()));
+}
+
+/// The reported dead end: the child keeps running, but its state file was not found.
+#[tokio::test]
+async fn unreadable_child_is_reattached_without_a_second_launch() {
+    for (legacy, finished) in [(false, false), (true, true)] {
+        let fixture = Fixture::new("active", false, false);
+        let instance = fixture.start().await;
+        assert!(manager(&fixture, &["resume", "g", "task"]).status.success());
+        wait_for_child_marker(&fixture, &instance).await;
+
+        let state = fixture.sessions.state_path("child");
+        let hidden = fixture.home.path().join("hidden");
+        rename(&state, &hidden);
+        eventually(|| fixture.goal()["status"] == "blocked").await;
+        let blocked = fixture.goal();
+        let reason = blocked["reason"].as_str().unwrap_or_default();
+        assert!(reason.starts_with(UNREADABLE), "{blocked}");
+        assert!(reason.contains("still running the child"), "{blocked}");
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("still cannot be read"),
+            "{output:?}"
+        );
+        assert_eq!(fixture.goal(), blocked);
+        rename(&hidden, &state);
+        if legacy {
+            edit_goal(&fixture, |goal| goal["reason"] = json!(UNREADABLE));
+        }
+        let release = || {
+            fs::write(fixture.home.path().join("release"), "")
+                .unwrap_or_else(|error| panic!("release child: {error}"));
+        };
+        let phase = || {
+            fixture
+                .sessions
+                .load("child")
+                .unwrap_or_else(|error| panic!("load child: {error}"))
+                .phase
+        };
+        if finished {
+            release();
+            eventually(|| phase() == SessionPhase::Completed).await;
+            assert_eq!(fixture.goal()["status"], "blocked");
+        }
+
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(output.status.success(), "{output:?}");
+        if !finished {
+            // The coordinator inspects the running child again and leaves it alone.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let goal = fixture.goal();
+            assert_eq!(goal["status"], "active", "{goal}");
+            assert_eq!(goal["reason"], Value::Null, "{goal}");
+            assert_eq!(phase(), SessionPhase::Running);
+            release();
+        }
+        eventually(|| fixture.goal()["execution"]["attempts"][0]["integrated"] == true).await;
+        let goal = fixture.goal();
+        assert_eq!(
+            goal["execution"]["attempts"].as_array().map(Vec::len),
+            Some(1),
+            "{goal}"
+        );
+        assert_eq!(launches(&fixture), 1);
+    }
+}
+
+/// `list` may reconcile the stale session before the coordinator inspects it.
+#[tokio::test]
+async fn interruption_is_the_same_whoever_sees_the_stale_session_first() {
+    let mut outcomes = Vec::new();
+    for list_first in [false, true] {
+        let fixture = Fixture::new("active", false, false);
+        edit_child(&fixture, leave_running_with_dead_runner);
+        if list_first {
+            let mut child = fixture
+                .sessions
+                .load("child")
+                .unwrap_or_else(|error| panic!("load child: {error}"));
+            assert!(fixture.sessions.reconcile_running_phase(&mut child, false));
+        }
+        let instance = fixture.start().await;
+        eventually(|| fixture.goal()["status"] == "blocked").await;
+        let child = fixture
+            .sessions
+            .load("child")
+            .unwrap_or_else(|error| panic!("load child: {error}"));
+        outcomes.push((fixture.goal()["reason"].clone(), child.phase));
+        recover_and_continue(&fixture, &instance, 0).await;
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// The test process stands in for another Cruise process that still runs the child.
+#[tokio::test]
+async fn interrupted_goal_is_not_recovered_while_the_owner_is_alive() {
+    for paused in [false, true] {
+        let fixture = Fixture::new("blocked", false, false);
+        edit_goal(&fixture, |goal| {
+            goal["reason"] = json!(INTERRUPTED_LAUNCH);
+            if paused {
+                goal["status"] = json!("paused");
+                goal["execution"]["paused_from"] = json!("blocked");
+                goal["execution"]["paused_reason"] = json!(INTERRUPTED_LAUNCH);
+            }
+        });
+        edit_child(&fixture, |child| {
+            child.phase = SessionPhase::Running;
+            child.set_runner_to_current_process();
+        });
+        fixture.start().await;
+        let before = fixture.goal();
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!("PID {}", std::process::id())),
+            "{error}"
+        );
+        assert_eq!(fixture.goal(), before);
+        let child = fixture
+            .sessions
+            .load("child")
+            .unwrap_or_else(|error| panic!("load child: {error}"));
+        assert_eq!(child.phase, SessionPhase::Running);
+        assert_eq!(child.runner_pid, Some(std::process::id()));
+        assert_eq!(launches(&fixture), 0);
+    }
+}
+
+#[tokio::test]
+async fn other_blocks_and_unresolved_intents_stay_blocked_on_goal_resume() {
+    let fixture = Fixture::new("blocked", false, false);
+    edit_child(&fixture, leave_running_with_dead_runner);
+    fixture.start().await;
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let intent = json!({"goal_ref":"refs/heads/cruise/goal/g","expected_tip":base,
+        "child_base":base,"child_result":base,"prepared_tip":base});
+    for (reason, field, value) in [
+        ("Check check failed", "result_sha", Value::Null),
+        (
+            "Child child integration requires attention: conflict",
+            "result_sha",
+            Value::Null,
+        ),
+        (
+            "Child child finalization requires attention: changed",
+            "result_sha",
+            Value::Null,
+        ),
+        (
+            "Child child has a different owner",
+            "result_sha",
+            Value::Null,
+        ),
+        (
+            "Cannot recover child child: missing",
+            "result_sha",
+            Value::Null,
+        ),
+        (
+            "Manager startup requires review: task task has an unresolved effect intent",
+            "result_sha",
+            Value::Null,
+        ),
+        (STALE_RESERVATION, "result_sha", Value::Null),
+        // The reason alone is not enough when an effect may already have started.
+        (INTERRUPTED_LAUNCH, "result_sha", json!(base)),
+        (
+            INTERRUPTED_LAUNCH,
+            "finalization_intent",
+            json!({"expected_head":base,"expected_tree":base}),
+        ),
+        (INTERRUPTED_LAUNCH, "integration_intent", intent),
+    ] {
+        let original = fixture.goal();
+        edit_goal(&fixture, |goal| {
+            goal["reason"] = json!(reason);
+            goal["execution"]["attempts"][0][field] = value.clone();
+        });
+        let before = fixture.goal();
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(!output.status.success(), "{reason} {field}: {output:?}");
+        assert_eq!(fixture.goal(), before, "{reason} {field}");
+        edit_goal(&fixture, |goal| *goal = original);
+    }
+    assert_eq!(launches(&fixture), 0);
+}
+
+/// One interrupted child must not strand another Goal, nor need one resume per child.
+#[tokio::test]
+async fn interruption_does_not_block_another_goal_and_recovers_every_child_at_once() {
+    let fixture = Fixture::new("active", false, false);
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/heads/cruise/goal/other", &base],
+    );
+    edit_child(&fixture, leave_running_with_dead_runner);
+    let mut second = fixture
+        .sessions
+        .load("child")
+        .unwrap_or_else(|error| panic!("load child: {error}"));
+    second.id = "second".into();
+    second.managed_child = Some(ManagedChildOwner {
+        goal_id: "g".into(),
+        task_id: "second".into(),
+        attempt: 1,
+        revision: 1,
+        base_sha: base.clone(),
+    });
+    fixture
+        .sessions
+        .create(&second)
+        .unwrap_or_else(|error| panic!("create second child: {error}"));
+    edit_goal(&fixture, |goal| {
+        goal["proposal"]["tasks"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("expected tasks"))
+            .push(json!({"id":"second","instructions":"more work","dependencies":[]}));
+        goal["execution"]["attempts"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("expected attempts"))
+            .push(json!({"task_id":"second","attempt":1,"session_id":"second","base_sha":base,
+                "launch_started":true,"result_sha":null,"integrated":false,"integration_intent":null}));
+    });
+    // The other Goal comes first in the inventory, so it is dispatched before `g` blocks.
+    let mut record: Value = serde_json::from_slice(
+        &fs::read(&fixture.record).unwrap_or_else(|error| panic!("read record: {error}")),
+    )
+    .unwrap_or_else(|error| panic!("parse record: {error}"));
+    let interrupted = record["goals"][0].clone();
+    let mut other = interrupted.clone();
+    other["id"] = json!("other");
+    other["proposal"]["id"] = json!("p-other");
+    other["execution"]["attempts"] = json!([]);
+    record["goals"] = json!([other, interrupted]);
+    fs::write(
+        &fixture.record,
+        serde_json::to_vec(&record).unwrap_or_else(|error| panic!("encode record: {error}")),
+    )
+    .unwrap_or_else(|error| panic!("write record: {error}"));
+
+    let instance = fixture.start().await;
+    eventually(|| launches(&fixture) == 2).await;
+    let goals = manager_snapshot(&fixture, &instance).await["goals"].clone();
+    assert_eq!(goals[0]["status"], "active", "{goals}");
+    assert_eq!(goals[1]["status"], "blocked", "{goals}");
+
+    // A record that an earlier version blocked for the interruption in `g`.
+    assert!(manager(&fixture, &["pause", "other"]).status.success());
+    edit_goal(&fixture, |goal| {
+        goal["status"] = json!("blocked");
+        goal["reason"] = json!(
+            "Manager dispatch requires attention: Manager child child has an uncertain interrupted launch; review required"
+        );
+    });
+    assert!(manager(&fixture, &["resume", "other"]).status.success());
+    assert!(manager(&fixture, &["resume", "g"]).status.success());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let goals = manager_snapshot(&fixture, &instance).await["goals"].clone();
+    assert_eq!(goals[0]["status"], "active", "{goals}");
+    assert_eq!(goals[1]["status"], "active", "{goals}");
+    for session in ["child", "second"] {
+        let child = fixture
+            .sessions
+            .load(session)
+            .unwrap_or_else(|error| panic!("load {session}: {error}"));
+        assert_eq!(child.phase, SessionPhase::Suspended, "{session}");
+    }
+}

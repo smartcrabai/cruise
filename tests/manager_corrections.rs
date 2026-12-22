@@ -644,6 +644,19 @@ fn correction_that_started_before_a_crash_is_never_replayed() -> TestResult {
     );
     assert_eq!(fixture.lines("child-runs", "t1"), 1);
     assert!(!fixture.worktree(&blocked, "t1").join("fixed").exists());
+
+    // Only the explicit resumes continue it, with the correction that was already delivered.
+    fixture.ok(&["resume", &fixture.goal])?;
+    let recovered = fixture.goal()?;
+    assert_eq!(recovered["status"], "active", "{recovered}");
+    assert_eq!(fixture.lines("child-runs", "t1"), 1);
+    fixture.ok(&["resume", &fixture.goal, "t1"])?;
+    let done = fixture.wait("t1 to integrate", integrated("t1"))?;
+    assert_eq!(
+        attempt(&done, "t1")["corrections"],
+        attempt(&blocked, "t1")["corrections"]
+    );
+    assert_eq!(fixture.lines("child-runs", "t1"), 2);
     Ok(())
 }
 

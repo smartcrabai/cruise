@@ -482,6 +482,11 @@ impl Agent {
             .cloned()
             .unwrap_or_default()
         {
+            // A string is a text chunk; an object is a session update sent as is.
+            if chunk.is_object() {
+                self.update(&chunk);
+                continue;
+            }
             self.update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}));
         }
         if self.flag("exitMidPrompt") {

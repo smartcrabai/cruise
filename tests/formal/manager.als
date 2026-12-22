@@ -12,7 +12,7 @@ sig Preview { reviewedTip: one Tip }
 abstract sig Phase {}
 one sig Draft, Active, Paused, Blocked, Verifying, ReadyToPublish, AwaitingMerge, Completed extends Phase {}
 abstract sig Event {}
-one sig Init, Edit, Approve, Dispatch, Integrate, Resolve, Pause, Resume, Fail,
+one sig Init, Edit, Approve, Dispatch, Integrate, Resolve, Pause, Resume, Fail, Interrupt, Recover,
         BeginVerify, VerifyPass, VerifyFail, RetryVerify, RejectRetry,
         SaveCorrective, ApproveCorrective, RejectCorrective,
         Publish, ObserveMerge, ObserveOtherMerge, Idle extends Event {}
@@ -29,6 +29,7 @@ sig State {
   published: lone Tip,
   observed: lone Tip,
   failedCheck: lone State,
+  interrupted: lone Task,
   verificationAudit: set State,
   preview: lone Preview,
   lastRevision: lone Preview,
@@ -45,7 +46,7 @@ fun authorized[s: State]: set Task {
 fun done[s: State]: set Task { s.integrated + s.resolved }
 pred initial[s: State] {
   s.phase = Draft and no s.approved + s.launched + done[s] + s.verified + s.published + s.observed
-  no s.failedCheck + s.verificationAudit
+  no s.failedCheck + s.verificationAudit + s.interrupted
   no s.preview + s.lastRevision + s.discarded + s.correctiveApproval + s.requested
   s.event = Init
 }
@@ -91,14 +92,26 @@ pred resolve[a,b: State] {
 }
 // Include a paused Goal with a saved preview to model the rejected-retry fixture.
 pred pause[a,b: State] {
-  (a.phase = Active or (a.phase = Blocked and some a.preview))
+  (a.phase = Active or (a.phase = Blocked and some a.preview + a.interrupted))
   b.phase = Paused and unchanged[a,b] and b.event = Pause
 }
 pred resume[a,b: State] {
-  a.phase = Paused and b.phase = (some a.failedCheck => Blocked else Active)
+  a.phase = Paused and no a.interrupted and b.phase = (some a.failedCheck => Blocked else Active)
   unchanged[a,b] and b.event = Resume
 }
 pred fail[a,b: State] { a.phase = Active and b.phase = Blocked and unchanged[a,b] and b.event = Fail }
+// The run of a launched task stopped without a result, or its session stayed unreadable.
+pred interrupt[a,b: State] {
+  a.phase = Active and b.phase = Blocked and some b.interrupted
+  b.interrupted in a.launched - done[a] and unchanged[a,b] and b.event = Interrupt
+}
+// Explicit Goal resume after an interruption, also when it was paused meanwhile. The
+// process owning the run is modeled in manager_corrections.qnt, the reads of the session
+// and a run that outlives the block in manager_child_read.qnt.
+pred recover[a,b: State] {
+  a.phase in Blocked + Paused and some a.interrupted and b.phase = Active
+  unchanged[a,b] and b.event = Recover
+}
 pred beginVerify[a,b: State] {
   a.phase = Active and done[a] = authorized[a] and b.phase = Verifying
   unchanged[a,b] and b.event = BeginVerify
@@ -158,11 +171,13 @@ fact Trace {
   initial[first]
   all a: State - last | let b = next[a] |
     edit[a,b] or approve[a,b] or dispatch[a,b] or integrate[a,b] or resolve[a,b] or
-    pause[a,b] or resume[a,b] or fail[a,b] or beginVerify[a,b] or
+    pause[a,b] or resume[a,b] or fail[a,b] or interrupt[a,b] or recover[a,b] or beginVerify[a,b] or
     verifyPass[a,b] or verifyFail[a,b] or retryVerify[a,b] or rejectRetry[a,b] or
     saveCorrective[a,b] or approveCorrective[a,b] or rejectCorrective[a,b] or publish[a,b] or
     observeMerge[a,b] or observeOtherMerge[a,b] or idle[a,b]
   all a: State - last | let b = next[a] | {
+    b.event not in Interrupt + Recover implies b.interrupted = a.interrupted
+    b.event = Recover implies no b.interrupted
     b.published = (b.event = Publish => a.tip else a.published)
     b.event not in ObserveMerge + ObserveOtherMerge implies b.observed = a.observed
     b.event not in ApproveCorrective + RejectCorrective implies no b.requested
@@ -211,6 +226,17 @@ assert PausedDoesNotAdvanceWork {
   all a: State - last | a.phase = Paused implies
     next[a].launched = a.launched and done[next[a]] = done[a]
 }
+assert RecoveryIsOnlyForInterruption {
+  all a: State - last | let b = next[a] | {
+    some a.interrupted and b.event != Recover implies
+      b.phase in Blocked + Paused and b.interrupted = a.interrupted
+    b.event = Recover implies {
+      some a.interrupted and b.launched = a.launched and done[b] = done[a] and b.tip = a.tip
+      no a.failedCheck
+    }
+    (a.phase = Blocked and b.phase = Active) implies b.event in Recover + ApproveCorrective
+  }
+}
 assert RetryArchivesAndClearsPreview {
   all a: State - last | let b = next[a] | b.event = RetryVerify implies {
     b.tip = a.tip and no b.preview + b.failedCheck
@@ -258,6 +284,11 @@ pred FailedVerificationRetry {
   some a,b: State | a.event = VerifyFail and b in a.^next and b.event = RetryVerify
 }
 pred PausedThenResumed { some a,b: State | a.event = Pause and b in a.^next and b.event = Resume }
+pred InterruptionRecoveredWhilePaused {
+  some a,b,c: State | a.event = Interrupt and b in a.^next and b.event = Recover and
+    prev[b].phase = Paused and c in b.^next and c.event = Integrate and
+    a.interrupted in c.integrated
+}
 pred OtherMergeDoesNotComplete { some s: State | s.event = ObserveOtherMerge and s.phase = AwaitingMerge }
 pred sameTipFailureAfterRetry[saved, retried, failedAgain: State] {
   saved.event = SaveCorrective and retried = next[saved] and retried.event = RetryVerify
@@ -300,6 +331,7 @@ check CompletionRequiresMatchingHumanMerge for exactly 10 State, exactly 2 Task,
 check PublicationDoesNotComplete for exactly 10 State, exactly 2 Task, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 0
 check PausedDoesNotAdvanceWork for exactly 10 State, exactly 2 Task, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 0
 check EvidenceIsNotIntegration for exactly 10 State, exactly 2 Task, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 0
+check RecoveryIsOnlyForInterruption for exactly 10 State, exactly 2 Task, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 0
 check RetryArchivesAndClearsPreview for exactly 12 State, exactly 2 Task, exactly 1 CorrectiveTask, exactly 2 Preview, exactly 2 Revision, exactly 3 Tip expect 0
 check DiscardedPreviewNeverAuthorizes for exactly 12 State, exactly 2 Task, exactly 1 CorrectiveTask, exactly 2 Preview, exactly 2 Revision, exactly 3 Tip expect 0
 check RejectedRetryLeavesGoalUnchanged for exactly 12 State, exactly 2 Task, exactly 1 CorrectiveTask, exactly 2 Preview, exactly 2 Revision, exactly 3 Tip expect 0
@@ -308,6 +340,7 @@ run DependencyExecution for exactly 10 State, exactly 2 Task, exactly 0 Correcti
 run EvidenceUnblocksDependent for exactly 10 State, exactly 2 Task, exactly 0 CorrectiveTask, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 1
 run FailedVerificationRetry for exactly 10 State, exactly 2 Task, exactly 0 CorrectiveTask, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 1
 run PausedThenResumed for exactly 10 State, exactly 2 Task, exactly 0 CorrectiveTask, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 1
+run InterruptionRecoveredWhilePaused for exactly 10 State, exactly 2 Task, exactly 0 CorrectiveTask, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 1
 run OtherMergeDoesNotComplete for exactly 10 State, exactly 2 Task, exactly 0 CorrectiveTask, exactly 2 Revision, exactly 3 Tip, exactly 1 Preview expect 1
 run SameTipRejectsDiscardedPreview for exactly 10 State, exactly 2 Task, exactly 1 CorrectiveTask, exactly 2 Preview, exactly 2 Revision, exactly 3 Tip expect 1
 run SameTipApprovesFreshPreview for exactly 12 State, exactly 2 Task, exactly 1 CorrectiveTask, exactly 2 Preview, exactly 2 Revision, exactly 3 Tip expect 1

@@ -936,6 +936,19 @@ impl ApplicationRuntime {
             .len()
     }
 
+    /// The sessions with an active operation and what each of them does, by session ID.
+    pub(crate) fn active_sessions(&self) -> Vec<(String, &'static str)> {
+        let mut sessions: Vec<_> = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(id, record)| (id.clone(), execution_kind(record.operation)))
+            .collect();
+        sessions.sort_unstable();
+        sessions
+    }
+
     /// Begin one session operation. A duplicate never replaces the owner.
     ///
     /// # Errors
@@ -4331,7 +4344,7 @@ impl CruiseApplication {
         log_sink: Option<Arc<dyn LogSink>>,
     ) -> Result<SessionState> {
         let id = claim.session_id().to_owned();
-        let state = self.manager.load(&id)?;
+        let state = self.manager.load_saved(&id, "starting a run")?;
         let quint = if state.managed_child.is_some() {
             crate::manager_coordinator::validate_claimed_child(self, &claim, &state)?
         } else {
@@ -5321,7 +5334,7 @@ fn setup_run_blocking(
     token: &CancellationToken,
     options: RunSetupOptions,
 ) -> Result<RunSetup> {
-    let mut state = manager.load(id)?;
+    let mut state = manager.load_saved(id, "starting a run")?;
     ensure_no_live_foreign_runner(&state)?;
     if let Some(cleanup) = options.cleanup_after_pr_override {
         state.cleanup_after_pr_override = Some(cleanup);

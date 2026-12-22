@@ -497,6 +497,88 @@ fn verify_builtin_repair_policy(project: &Path) {
     }
 }
 
+/// Reports whose loss would read as "nothing to do": (workflow, step, shape, artifact).
+const REPORT_CHECKS: &[(&str, &str, &str, &str)] = &[
+    ("tdd", "consolidate", "worklist", "analysis/worklist.md"),
+    (
+        "refactor",
+        "consolidate",
+        "worklist",
+        "refactor/consolidated-worklist.md",
+    ),
+    ("refactor", "baseline", "scope", "refactor/baseline.md"),
+    (
+        "refactor",
+        "audit-code",
+        "audit",
+        "refactor/code-findings.md",
+    ),
+    (
+        "refactor",
+        "audit-tests",
+        "audit",
+        "refactor/test-findings.md",
+    ),
+    (
+        "refactor",
+        "audit-structure",
+        "audit",
+        "refactor/structure-findings.md",
+    ),
+    ("security", "triage", "triage", "security/worklist.md"),
+    (
+        "add-tests",
+        "read-and-plan",
+        "coverage",
+        "test-ci-gap-plan.md",
+    ),
+];
+
+/// Each step checks the shape of the report it just saved, retrying on failure.
+fn assert_report_checks(project: &Path) {
+    for (name, id, shape, artifact) in REPORT_CHECKS {
+        let builtin = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|builtin| builtin.name == *name)
+            .unwrap_or_else(|| panic!("missing builtin workflow {name}"));
+        let config = resolve_workflow_config(
+            builtin.yaml,
+            &ConfigSource::NamedBuiltin(name),
+            project,
+            Some(project),
+        )
+        .unwrap();
+        let compiled = compile(config).unwrap();
+        let steps = compiled
+            .steps
+            .iter()
+            .filter(|(step, _)| step.rsplit('/').next() == Some(*id))
+            .collect::<Vec<_>>();
+        assert!(!steps.is_empty(), "{name} must have {id}");
+        for (step, config) in steps {
+            assert_eq!(
+                config.output_file.as_deref(),
+                Some(*artifact),
+                "{name} {step} must save the report its gate checks"
+            );
+            assert_eq!(
+                config.env.get("CRUISE_REPORT_PLAN").map(String::as_str),
+                Some("{plan}"),
+                "{name} {step}"
+            );
+            let Some([gate]) = config.quality_gates.as_deref() else {
+                panic!("{name} {step} must have exactly one gate");
+            };
+            assert_eq!(
+                gate.command,
+                format!("{{cruise.bin}} internal report-check {shape} {artifact}"),
+                "{name} {step}"
+            );
+            assert_eq!(gate.stop_exit_codes, None, "{name} {step} must retry");
+        }
+    }
+}
+
 const TDD_E2E_STEPS: &[&str] = &["e2e-baseline", "e2e"];
 const REFACTOR_E2E_STEPS: &[&str] = &[
     "prepare-e2e-baseline",
@@ -768,6 +850,7 @@ fn worker(root: &Path, phase: &str) {
         "local" => verify_local_builtin_resources(root),
         "repair-policy" => verify_builtin_repair_policy(&project),
         "e2e-contract" => assert_builtin_e2e_contract(&project),
+        "report-checks" => assert_report_checks(&project),
         "missing-resource" => {
             write(
                 &project.join("_shared/local-only.yaml"),
@@ -883,6 +966,11 @@ fn builtin_after_pr_is_scoped_flagged_and_ignores_cwd_dependencies() {
 #[test]
 fn builtin_e2e_phases_are_gated_and_ordered_around_review() {
     run_isolated(&["e2e-contract"]);
+}
+
+#[test]
+fn builtin_reports_later_steps_act_on_are_shape_checked() {
+    run_isolated(&["report-checks"]);
 }
 
 #[test]

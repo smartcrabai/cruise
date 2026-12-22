@@ -46,7 +46,7 @@ Options:
 ```sh
 cruise daemon start [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
 cruise daemon stop [--force]
-cruise daemon restart [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
+cruise daemon restart [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open] [--force]
 cruise daemon status [--json]
 cruise daemon serve [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
 cruise webui [-o|--open]
@@ -54,9 +54,13 @@ cruise webui [-o|--open]
 
 `start` 和 `restart` 在后台运行；`serve` 在前台运行，适用于容器或调试。`--host`、`--port`、`--webui-dir` 和打开浏览器的选项适用于 `start`、`restart` 和 `serve`。`cruise webui` 会确保 daemon 正在运行、打印登录 URL，并可选择打开浏览器；daemon 的 `start`、`restart` 和 `serve` 也会打印登录 URL。旧的 `cruise webui start|stop|restart|status` 命令已移除，请改用 `cruise daemon ...`。
 
+只要 daemon 还有正在执行的 session、批量运行或 Manager 工作，`cruise daemon restart` 就会拒绝执行且不做任何更改，并在错误中列出这些工作。无法读取运行中 daemon 的状态时也会拒绝。请等待工作完成，或使用 `--force` 取消它们；被中断的 run 会变为 `Suspended`。多个命令同时请求重启时，只有第一个会替换 daemon；其余命令会给出提示，并保留刚启动的 daemon。`--force` 只针对命令开始时正在运行的 daemon，因此此时行为相同。`cruise daemon stop` 没有此检查。
+
 默认地址为 `127.0.0.1:8484`。未请求端口且 8484 已被占用时，Cruise 会警告并使用临时端口；共享主机上请显式设置 `--port` 或 `CRUISE_DAEMON_PORT`。任一值设为 `0` 都会请求临时端口。`cruise webui` 打印的登录 URL 包含一个五分钟后过期、只能使用一次的 nonce，而不是 registry API token。登录后会设置 HttpOnly、SameSite=Strict 的 `cruise_webui` cookie，其中是独立于 API token 的随机内存 session ID，并会在 daemon 退出时失效。直接访问 origin 会显示 401。`-o`/`--open` 通过 0600 临时 HTML redirect 文件打开页面，因此 URL 不会作为参数传给 opener。loopback 绑定只接受 `localhost`、`127.0.0.1` 和 `[::1]` Host 名称（任意端口），可阻止 DNS rebinding 使用的外部 Host 名称并允许 SSH 隧道。非 loopback 绑定通过明文 HTTP 提供服务，只能在可信网络中或 TLS proxy 后使用。
 
 registry 和日志位于 `$XDG_STATE_HOME/cruise/daemon/`（通常为 `~/.local/state/cruise/daemon/`）。`instance.json` 的权限为 `0600`，其中包含随机 API token；daemon 日志写入 `daemon.log`。不会安装开机启动服务，也不会在空闲时自动退出。registry 记录被删除时 daemon 才会退出。
+
+`daemon.log` 中的启动和停止行带有 UTC 时间和 PID，停止行还会注明原因（信号、API 请求或 registry 记录被删除）。被强制终止或崩溃的 daemon 无法自行记录，因此下次启动时会补记一行，其中包含它的 PID。
 
 从 v0.3.0 分离式 WebUI 升级时，只要旧服务器仍在运行，daemon 的 start、restart、serve 以及客户端自动启动都会被拒绝。请先运行 `cruise daemon stop`；它也会停止旧服务器并取消正在执行的工作，使 session 进入 `Suspended`，之后可用 `cruise run <id>` 恢复。`cruise daemon status` 会报告运行中的旧服务器；启动 daemon 时会清理已停止进程的旧 registry。
 
@@ -389,7 +393,7 @@ cruise manager corrective <GOAL> --retarget
 cruise manager approve-corrective <GOAL> [--revision N] [--yes]
 ```
 
-实验性功能。请在本地 Git 工作区中运行；所有子命令都是 daemon 客户端。其他子命令所需的 Goal、任务和提示 ID 可通过 `cruise manager status` 查看，脚本可加上 `--json`。`say` 和 `propose` 会等待轮次完成，未完成时以非零状态退出；`--no-wait` 输出轮次 ID 后立即返回。`approve` 和 `approve-corrective` 会显示所批准的内容。没有终端时必须同时指定 `--yes` 和 `--revision N`，不再匹配的版本会被拒绝。`resume GOAL TASK` 在原工作树中继续最近失败或暂停的尝试，`retry GOAL TASK` 预留新的尝试，`retry GOAL` 重新验证任务均已集成的阻塞目标。未批准的修正预览会被丢弃并保留在目标的审计历史中，此后无法批准。`answer` 为 Ask 提示接收 TEXT。Option 提示在终端中使用菜单，否则必须指定 `--choice`（文本输入选项还需 `--text`）。条件、记录和 WebUI 请参阅[实验性 Manager 记录](sessions.md#实验性-manager-记录)。
+实验性功能。请在本地 Git 工作区中运行；所有子命令都是 daemon 客户端。其他子命令所需的 Goal、任务和提示 ID 可通过 `cruise manager status` 查看，脚本可加上 `--json`。`say` 和 `propose` 会等待轮次完成，未完成时以非零状态退出；`--no-wait` 输出轮次 ID 后立即返回。`approve` 和 `approve-corrective` 会显示所批准的内容。没有终端时必须同时指定 `--yes` 和 `--revision N`，不再匹配的版本会被拒绝。`resume GOAL` 还会恢复因子会话进程意外终止而阻塞的 Goal。`resume GOAL TASK` 在原工作树中继续最近失败或暂停的尝试，`retry GOAL TASK` 预留新的尝试，`retry GOAL` 重新验证任务均已集成的阻塞目标。未批准的修正预览会被丢弃并保留在目标的审计历史中，此后无法批准。`answer` 为 Ask 提示接收 TEXT。Option 提示在终端中使用菜单，否则必须指定 `--choice`（文本输入选项还需 `--text`）。条件、记录和 WebUI 请参阅[实验性 Manager 记录](sessions.md#实验性-manager-记录)。
 
 `corrective GOAL TASK` 在验证失败后预览新增任务。`--amend FILE` 预览对标准或任务说明措辞的修正，`TASK --resume` 预览带已批准说明原地继续该任务失败的尝试，`TASK --evidence` 预览在指定标准的全部已批准检查于 Goal tip 通过后解决失败的任务。每个预览都通过 `approve-corrective` 批准，并绑定审查时的 Goal tip 和契约。
 
