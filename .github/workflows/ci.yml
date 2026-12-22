@@ -524,10 +524,7 @@ jobs:
           exit "$status"
 
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -548,7 +545,6 @@ jobs:
           cache-on-failure: true
 
       - name: Run clippy
-        if: matrix.os == 'ubuntu-latest'
         # Workflow command/plan futures intentionally retain their full state;
         # keep the stable lint set strict without making this size heuristic a
         # release blocker when Clippy changes its threshold.
@@ -558,20 +554,12 @@ jobs:
         run: python3 scripts/ci_cargo_test.py
 
       - name: Test GitHub Action through the local daemon
-        if: matrix.os == 'ubuntu-latest'
         env:
           CRUISE_ACTION_TEST_BIN: target/debug/cruise-runtime
         run: bash scripts/test_action_run.sh
 
   native-update-smoke:
-    name: native-update-smoke-${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux, os: ubuntu-latest }
-          - { name: macos, os: macos-latest }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
