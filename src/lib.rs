@@ -93,6 +93,7 @@ pub mod session_edit;
 mod session_read;
 mod ssh_cmd;
 pub mod step;
+mod step_report;
 pub mod telemetry;
 mod tell_cmd;
 pub mod timeout;

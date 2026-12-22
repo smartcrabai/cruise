@@ -115,6 +115,15 @@ fn proved_feature_is_saved_and_bound_to_the_tree() {
         validate(&s.repo, &s.plan).unwrap_or_else(|e| panic!("{e}")),
         "Feature evidence proved 1 feature(s)."
     );
+    // The saved report is the text of the whole turn.
+    report(
+        &s,
+        "Captured the run.\n\n{\"features\":[{\"id\":\"cli-run\",\"status\":\"proved\",\"summary\":\"exit 0\",\"files\":[\"target/verify-cruise/run/cli-run/01-final.txt\"]}]}\n\nThe evidence report is complete.",
+    );
+    assert_eq!(
+        validate(&s.repo, &s.plan).unwrap_or_else(|e| panic!("{e}")),
+        "Feature evidence proved 1 feature(s)."
+    );
     let section = publication(
         &s.root,
         &s.repo,

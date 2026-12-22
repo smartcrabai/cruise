@@ -48,6 +48,11 @@ steps:
 
       Read-only: don't change workspace files or run checks. An applicable behavior layer is not inapplicable merely because its check is absent; absence of hosted verification CI under local-only policy is not a test-coverage gap.
     output_file: test-ci-gap-plan.md
+    env:
+      CRUISE_REPORT_PLAN: '{plan}'
+    quality_gates:
+      - command: '{cruise.bin} internal report-check coverage test-ci-gap-plan.md'
+        timeout: 1m
     timeout: 30m
   apply-tests-and-ci:
     prompt: |-

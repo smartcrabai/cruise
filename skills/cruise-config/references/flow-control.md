@@ -200,7 +200,7 @@ Failure retries the same step using its existing self-edge budget, shared with o
 
 A gate exit code listed in `stop_exit_codes` means retrying cannot help (for example, missing prerequisites): cruise records no feedback, ignores the retry budget and `if.fail`, and stops with `QualityGateStopped`, using the sanitized gate output as the failure reason. Resuming the session reruns the same prompt step. The built-in UI E2E guard uses `stop_exit_codes: [75]`.
 
-The next prompt receives a sanitized, bounded output excerpt as untrusted data. When available, a sanitized log is stored in session `artifacts/quality-gates/` outside the repository, subject to the artifact size limit. Feedback survives checkpoint/resume, clears when no retry is pending, and does not overwrite `{prev.*}`. Gate commands execute shell commands, so workflows must be trusted.
+The next prompt receives a sanitized, bounded output excerpt as untrusted data. When available, a sanitized log is stored in session `artifacts/quality-gates/` outside the repository, subject to the artifact size limit. Feedback survives checkpoint/resume, clears when no retry is pending, and does not overwrite `{prev.*}`. The retry renders the same `{prev.*}` values as the first attempt, not the rejected output. Gate commands execute shell commands, so workflows must be trusted.
 
 Only prompt and `prompt_file` steps may use gates, including prompt steps within groups. Parallel parents and children, `after-pr` steps, group and `workflow_call` call sites, and non-prompt steps reject them.
 

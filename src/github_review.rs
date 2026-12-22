@@ -536,7 +536,7 @@ struct RawAction {
 /// # Errors
 /// `GitHubReviewFailed` when the response is malformed or names unknown/duplicate threads.
 pub fn parse_review_actions(response: &str, threads: &[ReviewThread]) -> Result<Vec<ReviewAction>> {
-    let parsed: RawResponse = serde_json::from_str(response.trim())
+    let parsed: RawResponse = serde_json::from_str(crate::step_report::json_object(response))
         .map_err(|e| failed(format!("invalid review action response: {e}")))?;
     let mut seen = std::collections::HashSet::new();
     let mut actions = Vec::new();
@@ -2117,6 +2117,13 @@ esac
         let empty =
             parse_review_actions(r#"{"actions":[]}"#, &threads).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(empty, Vec::new());
+        // The response is the text of the whole turn, not only its last message.
+        let narrated = parse_review_actions(
+            "I fixed the thread.\n\n{\"actions\":[{\"thread_id\":\"t1\",\"reply\":\"done\",\"resolve\":true}]}\n\nAll done.",
+            &threads,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(narrated, actions);
     }
 
     #[test]
