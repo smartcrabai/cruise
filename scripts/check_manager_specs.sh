@@ -63,9 +63,10 @@ run_check corrections-verify node scripts/formal/verify_quint.cjs "$Q" "$CORRECT
 CHILD_READ=tests/formal/manager_child_read.qnt
 run_check child-read-typecheck "$Q" typecheck "$CHILD_READ"
 run_check child-read-test "$Q" test "$CHILD_READ" --backend typescript --seed 20261120
-require_tests "$RUN/child-read-test.log" transientFailureDoesNotBlockTest lastingFailureBlocksTest runningChildIsReattachedTest resultOfABlockedGoalIsIntegratedTest reattachedChildIsNotLaunchedTest goneSessionStaysBlockedTest goneSessionIsNotRecoveredTest deadChildNeedsAnExplicitResumeTest interruptedChildIsSuspendedTest
+require_tests "$RUN/child-read-test.log" transientFailureDoesNotBlockTest lastingFailureBlocksTest runningChildIsReattachedTest resultOfABlockedGoalIsIntegratedTest reattachedChildIsNotLaunchedTest goneSessionStaysBlockedTest goneSessionIsNotRecoveredTest deadChildNeedsAnExplicitResumeTest interruptedChildIsSuspendedTest startAnywhereIsCompleteTest goneChildIsRedoneTest finishedButLostCommitIsKeptTest integratedSiblingIsNotRedoneTest readableChildIsNotRedoneTest unreadableChildIsNotRedoneTest livingOwnerIsNotRedoneTest unknownRunnerNeedsConfirmationTest wrongTaskIsNotRedoneTest otherBlockIsNotLeftTest unclearIntegrationIsNotRedoneTest secondRetryIsRefusedTest twoGoneChildrenAreRedoneOneByOneTest theUnnamedGoneChildCanGoFirstTest nothingStartsWhileAnotherIsLostTest otherUnreadableChildIsReattachedTest pausedGoalStaysPausedTest sessionThatComesBackIsIgnoredTest oldSessionDoesNotStopTheNewAttemptTest
 run_check child-read-simulation "$Q" run --seed 20261120 --max-samples 1000 --max-steps 20 --backend typescript --invariant safety "$CHILD_READ"
-run_check child-read-verify node scripts/formal/verify_quint.cjs "$Q" "$CHILD_READ" manager_child_read 10 "$RUN/child-read-counterexample.itf.json"
+# One transition from every well-formed state, which safety preserves, covers longer traces.
+run_check child-read-verify node scripts/formal/verify_quint.cjs "$Q" "$CHILD_READ" manager_child_read 1 "$RUN/child-read-counterexample.itf.json"
 run_check manager-goal-projection-typecheck "$Q" typecheck tests/formal/manager_goal_projection.qnt
 run_check manager-goal-projection-test "$Q" test tests/formal/manager_goal_projection.qnt --backend typescript --seed 61
 run_check manager-image-binding-typecheck "$Q" typecheck tests/formal/manager_image_binding.qnt

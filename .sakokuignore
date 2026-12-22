@@ -16,3 +16,6 @@ tests/features/ui_locale.feature
 tests/tui_pty_smoke.rs
 tests/webui/language.mjs
 tests/webui/sse-language.mjs
+# Japanese diagram for the owner's approval, and its rendered image
+tests/formal/manager_lost_child.dot
+tests/formal/manager_lost_child.png

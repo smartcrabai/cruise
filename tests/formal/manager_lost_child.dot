@@ -1,0 +1,40 @@
+// Source of manager_lost_child.png, for the owner's approval. Render it with:
+//   dot -Tpng -Gdpi=130 tests/formal/manager_lost_child.dot -o tests/formal/manager_lost_child.png
+digraph lost_child {
+  graph [rankdir=TB, fontname="Noto Sans CJK JP", fontsize=22, labelloc=t, nodesep=0.35,
+    ranksep=0.5, splines=true, pad=0.3,
+    label="作業の記録が消えて止まったゴールを、その作業だけやり直して続ける（提案・未実装）\n "];
+  node [shape=box, style="rounded,filled", fontname="Noto Sans CJK JP", fontsize=14,
+    margin="0.2,0.12", fillcolor="#ffffff", color="#555555"];
+  edge [fontname="Noto Sans CJK JP", fontsize=13, color="#555555"];
+
+  stopped [fillcolor="#fff3cd", color="#b8860b", label="ゴールが止まり、画面に理由が出る\l・どの作業の記録が読めないか\l・記録が消えたのか、読めないだけか\l・次に打つコマンド\l"];
+  state [shape=diamond, style=filled, fillcolor="#eef3fb", margin="0.05,0.02", label="その作業の\n記録は？"];
+  resume [fillcolor="#dbeafe", color="#2563eb", label="ゴールを再開する\lcruise manager resume ゴール\l\l作業は最初からにならない。\l実行中ならそのまま見守り、\l終わっていれば結果を取り込む。\l途中で途切れていれば、続けるかは人が決める\l"];
+  fix [label="直るまで待つか、直してから再開する\l（壊れている、開く権限がない、\l　保存場所ごと見えない、など）\l"];
+  retry [fillcolor="#dcfce7", color="#15803d", label="その作業だけやり直す\lcruise manager retry ゴール 作業\l"];
+  check [shape=diamond, style=filled, fillcolor="#eef3fb", margin="0.05,0.02", label="やり直して\n安全か？"];
+  refuse [fillcolor="#fde2e2", color="#b91c1c", label="断る。何も変えず、理由と次の手を表示する\l\l・記録がまだ読める　→　「再開」を使う\l・一時的に読めないだけ　→　直してから「再開」\l・前の実行がまだ動いている　→　終わるのを待つ\l・動いているか確かめられない　→　止まっていると\l　自分で確認し、そう明示してもう一度\l・作業の指定が違う、取り込み済み、すでにやり直し中\l・取り込みの途中で途切れた　→　人が確かめる\l・ゴールが別の理由で止まっている\l"];
+  reserve [fillcolor="#dcfce7", color="#15803d", label="やり直しを受け付ける\l（この時点ではまだ何も動かない。\l　一時停止中のゴールは一時停止のまま）\l"];
+  kept [shape=note, style=filled, fillcolor="#f3e8ff", color="#7e22ce", label="消さずに残すもの\l\l・前の作業フォルダ（保存前の変更も含む）\l・前のブランチと、まだ取り込んでいないコミット\l・前の試みの履歴\l　→ 置き場所を画面に表示し、ゴールにも記録する\l　→ 片付けるのは人だけ。自動では消さない\l\lそのまま変えないもの\l・ほかの作業（実行中のものも止めない）\l・すでに取り込んだ結果（やり直さない）\l"];
+  other [shape=diamond, style=filled, fillcolor="#eef3fb", margin="0.05,0.02", label="ほかにも記録を\n読めない作業がある？"];
+  again [fillcolor="#fff3cd", color="#b8860b", label="ゴールは止まったまま、\l次の作業の名前を表示する\lその作業も、最初の「記録は？」から同じ手順で進める\l（1つずつ、順番はどちらからでもよい）\l"];
+  run [fillcolor="#dcfce7", color="#15803d", label="ゴールが続く\l\l新しい作業フォルダと新しいブランチで、\l今のゴールの最新の状態から作業を始める。\l終わったら新しい結果だけを取り込む\l"];
+  late [shape=note, style=filled, fillcolor="#f5f5f5", label="あとで前の記録が戻ってきても、\l前の結果は取り込まず、再び動かすこともない。\l残してあるので、人が中身を見て使える\l"];
+
+  stopped -> state;
+  state -> resume [label="  読めるようになった"];
+  state -> fix [label="  読めないだけ  "];
+  fix -> resume [style=dashed];
+  state -> retry [label="  消えた", penwidth=2];
+  retry -> check;
+  check -> refuse [label="  いいえ"];
+  check -> reserve [label="  はい", penwidth=2];
+  reserve -> kept [style=dashed, arrowhead=none];
+  reserve -> other;
+  other -> again [label="  ある"];
+  other -> run [label="  ない", penwidth=2];
+  run -> late [style=dashed, arrowhead=none];
+  { rank=same; reserve; kept; }
+  { rank=same; run; late; }
+}
