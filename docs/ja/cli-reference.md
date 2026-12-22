@@ -46,7 +46,7 @@ Options:
 ```sh
 cruise daemon start [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
 cruise daemon stop [--force]
-cruise daemon restart [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
+cruise daemon restart [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open] [--force]
 cruise daemon status [--json]
 cruise daemon serve [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
 cruise webui [-o|--open]
@@ -54,9 +54,13 @@ cruise webui [-o|--open]
 
 `start` と `restart` は background、`serve` は container や debugging 用の foreground 実行です。host、port、WebUI directory、browser を開く option は `start`、`restart`、`serve` で使えます。`cruise webui` は daemon の起動を確認し、login URL を表示します。daemon の `start`、`restart`、`serve` も login URL を表示します。必要なら browser も開けます。従来の `cruise webui start|stop|restart|status` は削除されました。`cruise daemon ...` を使ってください。
 
+daemon に実行中の session、batch 実行、Manager の処理がある間、`cruise daemon restart` は何も変更せずに拒否し、実行中の作業をエラーに表示します。稼働中の daemon の status を読み取れない場合も拒否します。作業の完了を待つか、`--force` を付けて作業を cancel してください。中断された run は `Suspended` になります。複数の command が同時に再起動を要求した場合、daemon を置き換えるのは最初の 1 つだけです。残りはその旨を表示し、新しく起動した daemon をそのまま使います。`--force` が対象とするのは command の開始時に稼働していた daemon だけなので、この場合の動作は同じです。`cruise daemon stop` にはこの確認はありません。
+
 既定 address は `127.0.0.1:8484` です。port を指定せず 8484 が使用中の場合、Cruise は警告を出して ephemeral port を使います。共有 host では `--port` または `CRUISE_DAEMON_PORT` を明示してください。どちらも `0` は ephemeral port を要求します。`cruise webui` の login URL には registry API token ではなく、5 分で期限切れになる一度だけ使える nonce が含まれます。ログインすると、API token とは別のランダムな in-memory session ID が HttpOnly、SameSite=Strict の `cruise_webui` cookie に設定され、daemon 終了時に無効になります。origin だけでは 401 が表示されます。`-o`/`--open` は 0600 の一時 HTML redirect file を開くため、URL は opener の command line に渡されません。loopback bind は `localhost`、`127.0.0.1`、`[::1]` の Host 名だけを任意の port で受け付け、DNS rebinding に使われる外部 Host 名を拒否しつつ SSH tunnel を許可します。non-loopback bind は平文 HTTP で配信されるため、信頼できる network 内、または TLS proxy の背後でのみ使用してください。
 
 registry と log は `$XDG_STATE_HOME/cruise/daemon/`（通常 `~/.local/state/cruise/daemon/`）にあります。`instance.json` は mode `0600` でランダムな API token を含み、`daemon.log` に daemon log が記録されます。起動時 service のインストールも idle 時の自動終了もありません。registry record が削除されると daemon は終了します。
+
+`daemon.log` の起動と停止の行には UTC 時刻と PID が付き、停止の行には原因（signal、API request、registry record の削除）も記録されます。強制終了や crash で終わった daemon は自分で記録できないため、次の起動時にその PID を含む行が追加されます。
 
 v0.3.0 の分離 WebUI から更新する場合、旧 server が稼働中の間は `daemon start`、`restart`、`serve` と client の自動起動を拒否します。先に `cruise daemon stop` を実行してください。旧 server の停止では実行中の作業を cancel し、session は `Suspended` になります。`cruise run <id>` で再開できます。`cruise daemon status` は稼働中の旧 server を表示し、daemon 起動時には停止済みの旧 registry を削除します。
 
@@ -389,7 +393,7 @@ cruise manager corrective <GOAL> --retarget
 cruise manager approve-corrective <GOAL> [--revision N] [--yes]
 ```
 
-試験的な機能です。ローカルの Git チェックアウト内で実行し、すべてのサブコマンドが daemon client です。他のサブコマンドに渡す Goal、タスク、プロンプトの ID は `cruise manager status` で確認でき、スクリプトでは `--json` を付けます。`say` と `propose` はターンの完了を待ち、完了しなければ 0 以外で終了します。`--no-wait` はターン ID を表示して戻ります。`approve` と `approve-corrective` は承認対象を表示します。端末がない場合は `--yes` と `--revision N` の両方が必要で、一致しなくなったリビジョンは拒否されます。`resume GOAL TASK` は最新の失敗または中断した試行をその worktree で続行し、`retry GOAL TASK` は新しい試行を予約し、`retry GOAL` はタスクが統合済みのブロック中ゴールを再検証します。未承認の修正案は破棄され、ゴールの監査履歴に保存されます。破棄された修正案は承認できません。`answer` は Ask プロンプトに TEXT を受け取ります。Option プロンプトは端末ではメニューを使い、それ以外では `--choice`（テキスト入力型の選択肢には `--text` も）が必要です。条件、記録、WebUI については[試験的な Manager の記録](sessions.md#試験的な-manager-の記録)を参照してください。
+試験的な機能です。ローカルの Git チェックアウト内で実行し、すべてのサブコマンドが daemon client です。他のサブコマンドに渡す Goal、タスク、プロンプトの ID は `cruise manager status` で確認でき、スクリプトでは `--json` を付けます。`say` と `propose` はターンの完了を待ち、完了しなければ 0 以外で終了します。`--no-wait` はターン ID を表示して戻ります。`approve` と `approve-corrective` は承認対象を表示します。端末がない場合は `--yes` と `--revision N` の両方が必要で、一致しなくなったリビジョンは拒否されます。`resume GOAL` は、子セッションのプロセスが途中で終了してブロックされた Goal も再開します。`resume GOAL TASK` は最新の失敗または中断した試行をその worktree で続行し、`retry GOAL TASK` は新しい試行を予約し、`retry GOAL` はタスクが統合済みのブロック中ゴールを再検証します。未承認の修正案は破棄され、ゴールの監査履歴に保存されます。破棄された修正案は承認できません。`answer` は Ask プロンプトに TEXT を受け取ります。Option プロンプトは端末ではメニューを使い、それ以外では `--choice`（テキスト入力型の選択肢には `--text` も）が必要です。条件、記録、WebUI については[試験的な Manager の記録](sessions.md#試験的な-manager-の記録)を参照してください。
 
 `corrective GOAL TASK` は検証失敗後に追加タスクをプレビューします。`--amend FILE` は基準またはタスク指示の文言の修正を、`TASK --resume` は承認済みの指示を付けた失敗した試行のその場での再開を、`TASK --evidence` は指定した基準の承認済みチェックがすべて Goal tip で成功した場合の失敗タスクの解決をプレビューします。どのプレビューも `approve-corrective` で承認し、確認時の Goal tip と契約に結び付けられます。
 

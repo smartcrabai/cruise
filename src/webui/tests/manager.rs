@@ -1015,6 +1015,61 @@ async fn check_child_action(action: &str, resume_starting: bool) {
 }
 
 #[tokio::test]
+async fn manager_interrupted_goal_offers_resume_until_it_is_active_again() {
+    let harness = harness();
+    let _data = isolate_records(&harness);
+    let repo = repository(&harness);
+    let active = goal(&repo);
+    let mut child = seed_failed_child(&harness, &repo, &active, false);
+    child.phase = crate::session::SessionPhase::Running;
+    // No process has this PID.
+    child.runner_pid = Some(i32::MAX as u32);
+    child.runner_started_at = Some(1);
+    harness
+        .manager
+        .save(&child)
+        .unwrap_or_else(|e| panic!("save child: {e}"));
+    let block = |reason: String| {
+        manager::update_goal(&repo, &active.id, |goal| {
+            goal.status = GoalStatus::Blocked;
+            goal.reason = Some(reason);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("block goal: {e}"));
+    };
+    let key = key(&repo);
+    let page = format!("/manager/{key}");
+    let resume = format!("/webui/manager/{key}/resume\"");
+    let resume_task = format!("/webui/manager/{key}/resume-task\"");
+
+    block(format!(
+        "Child {} integration requires attention: conflict",
+        child.id
+    ));
+    let (_, _, html) = get(&harness, &page, &[]).await;
+    assert!(!html.contains(&resume), "{html}");
+
+    block(format!(
+        "Child {} has an interrupted or uncertain launch; explicit review is required",
+        child.id
+    ));
+    let (_, _, html) = get(&harness, &page, &[]).await;
+    assert!(html.contains(&resume), "{html}");
+    assert!(!html.contains(&resume_task), "{html}");
+
+    let uri = format!("/webui/manager/{key}/resume");
+    let (status, ct, html) = submit(&harness, &uri, &[("goal_id", &active.id)]).await;
+    assert!(status.is_success(), "{status}: {html}");
+    fragment(&ct, &html, "Active");
+    let (_, _, html) = get(&harness, &page, &[]).await;
+    assert!(!html.contains(&resume), "{html}");
+    assert!(html.contains(&resume_task), "{html}");
+    let recovered = &snapshot(&repo).goals[0];
+    assert_eq!(recovered.status, GoalStatus::Active);
+    assert_eq!(recovered.execution.attempts.len(), 1);
+}
+
+#[tokio::test]
 async fn manager_answer_unknown_prompt_returns_conflict_fragment() {
     let harness = harness();
     let _data = isolate_records(&harness);

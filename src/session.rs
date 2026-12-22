@@ -650,14 +650,7 @@ impl SessionState {
         let (Some(pid), Some(ts)) = (self.runner_pid, self.runner_started_at) else {
             return false;
         };
-        let Ok(mut system) = sysinfo::System::new() else {
-            return false;
-        };
-        let sys_pid = sysinfo::Pid::from_u32(pid);
-        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
-        system
-            .process(sys_pid)
-            .is_some_and(|p| p.start_time() == ts)
+        crate::daemon::instance::process_start_time(pid) == Some(ts)
     }
     /// Returns the PID of a live runner owned by another process.
     #[must_use]
@@ -1350,7 +1343,10 @@ impl SessionManager {
         }
         // Stale: transition to Suspended and persist.
         state.phase = SessionPhase::Suspended;
-        state.clear_runner();
+        // Manager reads a dead runner on its suspended child as an interruption.
+        if state.managed_child.is_none() {
+            state.clear_runner();
+        }
         // Save automatically sets updated_at.
         let _ = self.save(state);
         true
@@ -1578,10 +1574,15 @@ pub fn current_timestamp_id() -> String {
 /// Format current UTC time as ISO 8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[must_use]
 pub fn current_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    iso8601_from_unix(
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
+pub(crate) fn iso8601_from_unix(secs: u64) -> String {
     let (year, month, day, h, m, s) = seconds_to_datetime(secs);
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }

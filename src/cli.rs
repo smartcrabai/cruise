@@ -534,7 +534,8 @@ pub struct DaemonArgs {
 pub enum DaemonCommand {
     Start(ServeArgs),
     Stop(StopArgs),
-    Restart(ServeArgs),
+    /// Replace the running daemon if it has no active work.
+    Restart(RestartArgs),
     Status(StatusArgs),
     Serve(ServeArgs),
 }
@@ -566,6 +567,17 @@ pub struct ServeArgs {
     /// re-read on every request (development: `--webui-dir webui`).
     #[arg(long, value_name = "DIR")]
     pub webui_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RestartArgs {
+    #[command(flatten)]
+    pub serve: ServeArgs,
+
+    /// Restart even if this cancels active work or the daemon's status cannot be read.
+    /// A daemon that another command started in the meantime is still kept.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1282,6 +1294,16 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["cruise", "daemon", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["cruise", "daemon", "stop", "--force"]).is_ok());
+        let cli = Cli::parse_from(["cruise", "daemon", "restart", "--force", "--port", "0"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Daemon(DaemonArgs {
+                command: DaemonCommand::Restart(RestartArgs {
+                    serve: ServeArgs { port: Some(0), .. },
+                    force: true,
+                })
+            }))
+        ));
         assert!(Cli::try_parse_from(["cruise", "daemon", "serve", "--host", "127.0.0.1"]).is_ok());
     }
 

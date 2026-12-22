@@ -137,7 +137,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
                 daemon::lifecycle::stop(daemon::StopOptions { force: args.force })
             }
             cli::DaemonCommand::Restart(args) => {
-                daemon::lifecycle::restart(daemon_serve_options(args))
+                daemon::lifecycle::restart(daemon_serve_options(args.serve), args.force)
             }
             cli::DaemonCommand::Status(args) => {
                 daemon::lifecycle::status(daemon::StatusOptions { json: args.json })

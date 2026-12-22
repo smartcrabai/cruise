@@ -75,7 +75,7 @@ pub(crate) async fn run(args: ManagerArgs) -> Result<()> {
         ManagerCommand::Pause { goal } => json!({"type":"pause", "goal_id":goal}),
         ManagerCommand::Resume { goal, task } => match task {
             Some(task) => json!({"type":"resume_task", "goal_id":goal, "task_id":task}),
-            None => json!({"type":"resume", "goal_id":goal}),
+            None => return resume_goal(&client, cwd, &goal).await,
         },
         ManagerCommand::Retry { goal, task } => {
             json!({"type":"retry", "goal_id":goal, "task_id":task})
@@ -122,6 +122,16 @@ pub(crate) async fn run(args: ManagerArgs) -> Result<()> {
     };
     let result = send(&client, cwd, action).await?;
     print_accepted(&result);
+    Ok(())
+}
+
+/// Resuming a Goal does not start a stopped child; its reason names the command that does.
+async fn resume_goal(client: &DaemonClient, cwd: &str, goal: &str) -> Result<()> {
+    let result = send(client, cwd, json!({"type":"resume", "goal_id":goal})).await?;
+    print_accepted(&result);
+    if let Some(reason) = result["reason"].as_str() {
+        println!("{reason}");
+    }
     Ok(())
 }
 

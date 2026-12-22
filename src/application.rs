@@ -936,6 +936,19 @@ impl ApplicationRuntime {
             .len()
     }
 
+    /// The sessions with an active operation and what each of them does, by session ID.
+    pub(crate) fn active_sessions(&self) -> Vec<(String, &'static str)> {
+        let mut sessions: Vec<_> = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(id, record)| (id.clone(), execution_kind(record.operation)))
+            .collect();
+        sessions.sort_unstable();
+        sessions
+    }
+
     /// Begin one session operation. A duplicate never replaces the owner.
     ///
     /// # Errors

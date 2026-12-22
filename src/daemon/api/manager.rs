@@ -240,7 +240,7 @@ pub(crate) fn dispatch_action(
                 serde_json::to_value(coordinator::pause(&state.application, cwd, &goal_id)?)?
             }
             Action::Resume { goal_id } => {
-                let goal = coordinator::resume(cwd, &goal_id)?;
+                let goal = coordinator::resume(&state.application, cwd, &goal_id)?;
                 coordinator::wake();
                 serde_json::to_value(goal)?
             }

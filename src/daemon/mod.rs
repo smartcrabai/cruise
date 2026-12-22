@@ -4,6 +4,7 @@ pub mod events;
 pub mod instance;
 pub mod legacy;
 pub mod lifecycle;
+pub(crate) mod log;
 pub mod log_rotation;
 pub mod server;
 pub mod shutdown;

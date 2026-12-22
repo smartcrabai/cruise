@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::application::CruiseApplication;
 use crate::daemon::ServeOptions;
 use crate::daemon::instance::{self, InstanceRecord, Registry};
+use crate::daemon::log;
 use crate::error::{CruiseError, Result};
 use crate::session::SessionManager;
 
@@ -149,6 +150,9 @@ async fn run_instance(
     registry: Registry,
     lock: Option<instance::RegistryLock>,
 ) -> Result<()> {
+    if daemon {
+        log::stamp_panics();
+    }
     let webui_dir = args
         .webui_dir
         .map(|path| {
@@ -221,13 +225,15 @@ async fn run_instance(
         .map_err(|error| CruiseError::Other(error.to_string()))?;
     let origin = format!("http://{local_addr}/");
     state.origin = Some(origin.clone());
-    if let Some(record) = registry.read_for_start()?
-        && record.verify_identity()?
-    {
-        return Err(CruiseError::Other(format!(
-            "daemon is already running at {} (PID {})",
-            record.origin, record.pid
-        )));
+    if let Some(record) = registry.read_for_start()? {
+        if record.verify_identity()? {
+            return Err(CruiseError::Other(format!(
+                "daemon is already running at {} (PID {})",
+                record.origin, record.pid
+            )));
+        }
+        // A regular shutdown removes the record.
+        eprintln!("{}", log::line(&log::abandoned(&record)));
     }
     let token = instance::new_token();
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -268,7 +274,11 @@ async fn run_instance(
     if daemon {
         crate::daemon::log_rotation::start(registry.log_path());
     }
-    println!("cruise daemon listening on {origin}");
+    if daemon {
+        println!("{}", log::line(&format!("listening on {origin}")));
+    } else {
+        println!("cruise daemon listening on {origin}");
+    }
     let login_url = crate::daemon::web_auth::new_login_url(&state, &origin);
     println!("cruise daemon WebUI login: {login_url}");
     if !local_addr.ip().is_loopback() {
@@ -298,6 +308,10 @@ async fn run_instance(
         }
     });
     let result = serve_reconciled(listener, state.clone(), signal).await;
+    match &result {
+        Ok(()) => eprintln!("{}", log::line("stopped")),
+        Err(error) => eprintln!("{}", log::line(&format!("failed: {error}"))),
+    }
     let cleanup = registry.remove_if_owned(&instance_id);
     result?;
     cleanup?;
@@ -315,6 +329,10 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     state.manager_startup_error = manager_startup_error(&state.application).await;
+    let signal = async move {
+        signal.await;
+        "a test signal"
+    };
     serve_reconciled(listener, state, signal).await
 }
 
@@ -343,7 +361,7 @@ async fn serve_reconciled<F>(
     signal: F,
 ) -> Result<()>
 where
-    F: Future<Output = ()> + Send + 'static,
+    F: Future<Output = &'static str> + Send + 'static,
 {
     let shutdown_state = state.clone();
     let loopback = listener
@@ -365,9 +383,9 @@ where
     });
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            signal.await;
+            let cause = signal.await;
             crate::manager_coordinator::stop(&shutdown_manager);
-            crate::daemon::shutdown::begin(&shutdown_state);
+            crate::daemon::shutdown::begin(&shutdown_state, cause);
         })
         .await;
     crate::manager_coordinator::stop(&manager_stop);

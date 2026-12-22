@@ -17,6 +17,7 @@ use crate::manager::{self, Goal, TaskAttempt};
 use crate::session::ManagedChildOwner;
 
 pub(crate) mod corrections;
+pub(crate) mod interruption;
 
 // The durable pause and the corresponding runtime signal form one control
 // operation. Do not let a concurrent resume overtake that signal.
@@ -205,6 +206,7 @@ fn dispatch_pending_resumes(
     sink: &std::sync::Arc<dyn crate::application::ApplicationEventSink>,
     log_sink: &std::sync::Arc<dyn crate::application::LogSink>,
     stop: &crate::cancellation::CancellationToken,
+    mut interrupted_resumes: Option<&mut HashSet<String>>,
     children: &mut tokio::task::JoinSet<()>,
 ) {
     let resumes = std::mem::take(
@@ -252,7 +254,12 @@ fn dispatch_pending_resumes(
             Ok(true)
         });
         match admitted {
-            Ok(true) => {}
+            // From here on, `resume_starting` belongs to this daemon's own dispatch.
+            Ok(true) => {
+                if let Some(ids) = &mut interrupted_resumes {
+                    ids.remove(claim.session_id());
+                }
+            }
             Ok(false) => continue,
             Err(error) => {
                 eprintln!("warning: Manager resume dispatch failed: {error}");
@@ -300,12 +307,7 @@ fn dispatch_pending_resumes(
     }
 }
 
-fn record_failed_child(
-    cwd: &Path,
-    goal: &Goal,
-    attempt: &TaskAttempt,
-    failure: &str,
-) -> Result<()> {
+fn failed_child_reason(goal: &Goal, attempt: &TaskAttempt, failure: &str) -> String {
     let next = if attempt.correction_pending.is_some() && !attempt.resume_pending {
         format!(
             "An approved correction was not started because the reviewed state changed; preview and approve it again with `cruise manager corrective {} {} --resume`",
@@ -317,10 +319,19 @@ fn record_failed_child(
             goal.id, attempt.task_id
         )
     };
-    let reason = format!(
+    format!(
         "Managed child failure for task {} (session {}): {failure}. Preserve its worktree and logs. Next action: {next}; `cruise manager retry {} {}` starts a fresh attempt.",
         attempt.task_id, attempt.session_id, goal.id, attempt.task_id,
-    );
+    )
+}
+
+fn record_failed_child(
+    cwd: &Path,
+    goal: &Goal,
+    attempt: &TaskAttempt,
+    failure: &str,
+) -> Result<()> {
+    let reason = failed_child_reason(goal, attempt, failure);
     if goal.reason.as_deref() == Some(reason.as_str()) {
         return Ok(());
     }
@@ -405,7 +416,16 @@ async fn inspect_goal_children(
         if attempt.launch_started == Some(false) {
             continue;
         }
-        let child = match application.read_session(&attempt.session_id) {
+        // A run is claimed under this gate and saves its outcome before it drops the claim,
+        // so a session read after the claim check is not a run that is just finishing.
+        let guard = CONTROL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claimed = application
+            .runtime()
+            .active_operation(&attempt.session_id)
+            .is_some();
+        let child = match application.reconcile_session(&attempt.session_id) {
             Ok(child) => child,
             Err(error) => {
                 unsafe_state = Some(format!(
@@ -422,24 +442,24 @@ async fn inspect_goal_children(
             ));
             break;
         }
-        if application
-            .runtime()
-            .active_operation(&attempt.session_id)
-            .is_some()
-            || child.live_foreign_runner_pid().is_some()
-        {
+        if claimed || child.live_foreign_runner_pid().is_some() {
             continue;
         }
-        if attempt.resume_starting
-            && interrupted_resumes.is_some_and(|ids| ids.contains(&attempt.session_id))
-            && !matches!(child.phase, crate::session::SessionPhase::Completed)
-        {
-            unsafe_state = Some(format!(
-                "Child {} has an interrupted resume dispatch; explicit review is required",
-                attempt.session_id
-            ));
-            break;
+        match interruption::block(anchor, goal, attempt, &child, interrupted_resumes) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                unsafe_state = Some(reason);
+                break;
+            }
+            Err(error) => {
+                unsafe_state = Some(format!(
+                    "Could not record the interruption of child {}: {error}",
+                    attempt.session_id
+                ));
+                break;
+            }
         }
+        drop(guard);
         match child.phase {
             crate::session::SessionPhase::Completed => {
                 match finalize_and_integrate_child(application, goal, anchor, attempt, stop).await {
@@ -459,14 +479,6 @@ async fn inspect_goal_children(
                     ));
                     break;
                 }
-            }
-
-            crate::session::SessionPhase::Planned | crate::session::SessionPhase::Running => {
-                unsafe_state = Some(format!(
-                    "Child {} has an interrupted or uncertain launch; explicit review is required",
-                    attempt.session_id
-                ));
-                break;
             }
             _ => {}
         }
@@ -713,7 +725,14 @@ pub(crate) async fn run_daemon(
                 }
             }
         }
-        dispatch_pending_resumes(&application, &sink, &log_sink, &stop, &mut children);
+        dispatch_pending_resumes(
+            &application,
+            &sink,
+            &log_sink,
+            &stop,
+            interrupted_resumes.as_mut(),
+            &mut children,
+        );
         let work = CoordinatorWork::begin();
         let observing = schedule_inventory(
             &application,
@@ -1085,9 +1104,11 @@ fn check_orphan_children(application: &CruiseApplication, ids: &HashSet<&String>
     Ok(())
 }
 
+/// An interrupted child stops only its own Goal; it holds no capacity.
 fn count_active_children(
     application: &CruiseApplication,
     inventory: &[manager::Snapshot],
+    goal_id: &str,
 ) -> Result<usize> {
     let runtime = application.runtime();
     let mut active = 0usize;
@@ -1154,7 +1175,8 @@ fn count_active_children(
                 let foreign = child.live_foreign_runner_pid().is_some();
                 if claimed || foreign {
                     active += 1;
-                } else if attempt.launch_started != Some(false)
+                } else if existing_goal.id == goal_id
+                    && attempt.launch_started != Some(false)
                     && matches!(
                         child.phase,
                         crate::session::SessionPhase::Running
@@ -1162,10 +1184,7 @@ fn count_active_children(
                     )
                     && existing_goal.status != manager::GoalStatus::Blocked
                 {
-                    return Err(CruiseError::Other(format!(
-                        "Manager child {} has an uncertain interrupted launch; review required",
-                        attempt.session_id
-                    )));
+                    return Err(interruption::dispatch_error(existing_goal, attempt));
                 }
             }
         }
@@ -1426,7 +1445,7 @@ pub(crate) fn reserve_and_claim(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let inventory = manager::snapshots()?;
-    let active = count_active_children(application, &inventory)?;
+    let active = count_active_children(application, &inventory, goal_id)?;
     if active >= 2 {
         return Ok(None);
     }
@@ -2241,9 +2260,10 @@ fn resumable_attempt<'a>(
 ) -> Result<(&'a TaskAttempt, crate::session::SessionState)> {
     validate_execution_contract(goal)?;
     if goal.status != manager::GoalStatus::Active {
-        return Err(CruiseError::Other(
-            "Goal must be active to resume a child".into(),
-        ));
+        return Err(CruiseError::Other(format!(
+            "Goal must be active to resume a child{}",
+            interruption::hint(goal)
+        )));
     }
     ready_tasks(goal, 1)?;
     let task = goal
@@ -2449,9 +2469,10 @@ fn validate_retry_phase(
             }
         }
         _ => {
-            return Err(CruiseError::Other(
-                "previous task attempt is not safely retryable".into(),
-            ));
+            return Err(CruiseError::Other(format!(
+                "previous task attempt is not safely retryable{}",
+                interruption::hint(goal)
+            )));
         }
     }
     Ok(())
@@ -2800,8 +2821,9 @@ pub(crate) fn retry_goal(
     crate::manager_publication::retry_verification(cwd, goal_id)
 }
 
-/// Restore the pre-pause state without retrying failed or interrupted attempts.
-pub(crate) fn resume(cwd: &Path, goal_id: &str) -> Result<Goal> {
+/// Restore the pre-pause state, or leave the block for an interrupted child, without
+/// retrying failed or interrupted attempts.
+pub(crate) fn resume(application: &CruiseApplication, cwd: &Path, goal_id: &str) -> Result<Goal> {
     let _guard = CONTROL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2813,6 +2835,13 @@ pub(crate) fn resume(cwd: &Path, goal_id: &str) -> Result<Goal> {
         return Err(CruiseError::Busy(
             "Manager publication is still stopping; retry resume shortly".into(),
         ));
+    }
+    if let Some(goal) = manager::snapshot(cwd)?
+        .goals
+        .iter()
+        .find(|goal| goal.id == goal_id && interruption::blocked_child(goal).is_some())
+    {
+        return interruption::recover(application, cwd, goal);
     }
     manager::resume_goal(cwd, goal_id)
 }
