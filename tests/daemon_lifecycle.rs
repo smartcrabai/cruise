@@ -388,6 +388,21 @@ fn is_stamped(line: &str) -> bool {
 }
 
 #[test]
+fn detached_daemon_log_never_contains_the_login_url() -> TestResult {
+    let h = Harness::new()?;
+    let (record, login_url) = h.start()?;
+    let port = u16::try_from(record["port"].as_u64().ok_or("missing port")?)?;
+    login(port, &login_url)?;
+    h.success(&["daemon", "stop"])?;
+    // The log is complete once the daemon has stopped.
+    let log = h.log()?;
+    assert!(log.contains("listening on"), "{log}");
+    assert!(log.contains("stopped"), "{log}");
+    assert!(!log.contains("login?nonce="), "{log}");
+    Ok(())
+}
+
+#[test]
 fn log_lines_of_a_regular_stop_have_time_pid_and_cause() -> TestResult {
     let h = Harness::new()?;
     let (record, _) = h.start()?;
