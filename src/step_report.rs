@@ -60,14 +60,18 @@ fn problem(shape: Shape, text: &str) -> Option<String> {
     match shape {
         Shape::Worklist => worklist_problem(text),
         Shape::Triage
-            if !text.contains(NO_ACCEPTED_FINDINGS)
+            if !starts_a_line(text, NO_ACCEPTED_FINDINGS)
                 && !has_id(text, &["CODE-", "DEP-", "DELIVERY-", "TRIAGE-"]) =>
         {
-            missing("neither a finding ID with its disposition nor `NO ACCEPTED FINDINGS`")
+            missing(
+                "neither a finding ID with its disposition nor a line that starts with `NO ACCEPTED FINDINGS`",
+            )
         }
         Shape::Audit
             if !headings(text).any(|heading| heading.ends_with("Findings"))
-                && !NOTHING_TO_CUT.iter().any(|marker| text.contains(marker)) =>
+                && !NOTHING_TO_CUT
+                    .iter()
+                    .any(|marker| starts_a_line(text, marker)) =>
         {
             missing("neither its `## ... Findings` section nor the sentence for no findings")
         }
@@ -95,10 +99,11 @@ fn worklist_problem(text: &str) -> Option<String> {
             has_item |= has_id(line, &["W"]);
         }
     }
-    let empty = text.contains(EMPTY_WORKLIST);
+    let empty = starts_a_line(text, EMPTY_WORKLIST);
     match sections {
         0 if !empty => Some(format!(
-            "it has neither a `{WORKLIST_HEADING}` section nor `{EMPTY_WORKLIST}`"
+            "it has neither a `{WORKLIST_HEADING}` section nor a line that starts with \
+             `{EMPTY_WORKLIST}`"
         )),
         0 | 1 if empty || has_item => None,
         // Which copy is current is ambiguous, and readers take the first one.
@@ -106,10 +111,19 @@ fn worklist_problem(text: &str) -> Option<String> {
             "it has {sections} `{WORKLIST_HEADING}` sections; emit exactly one"
         )),
         _ => Some(format!(
-            "its `{WORKLIST_HEADING}` section has no `W<n>` item and it does not say \
+            "its `{WORKLIST_HEADING}` section has no `W<n>` item and no line starts with \
              `{EMPTY_WORKLIST}`"
         )),
     }
+}
+
+/// Whether a line starts with `marker`, ignoring Markdown marks before it.
+/// A marker inside a sentence ("this is not an EMPTY WORKLIST") is narration.
+fn starts_a_line(text: &str, marker: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim_start_matches(|c: char| c.is_whitespace() || "*_`#>-".contains(c))
+            .starts_with(marker)
+    })
 }
 
 /// Markdown heading texts, without the `#` marks.
@@ -189,6 +203,8 @@ mod tests {
             "## Worklist\n\n1. **W1** - major - src/a.rs:1\n".to_string(),
             "## Worklist\n\nEMPTY WORKLIST\n\n## Dropped\n- none\n".to_string(),
             "EMPTY WORKLIST - apply must change no workspace files.".to_string(),
+            "## Worklist\n\n**`EMPTY WORKLIST`**\n".to_string(),
+            "## Worklist\n\n- EMPTY WORKLIST\n".to_string(),
         ] {
             assert_eq!(problem(Shape::Worklist, &accepted), None, "{accepted}");
         }
@@ -197,6 +213,8 @@ mod tests {
             CLOSING.to_string(),
             "## Worklist\n\n## Dropped\n- `REV-1` - reason: duplicate of W1\n".to_string(),
             format!("{report}\n{report}"),
+            "Findings remain, so this is not an EMPTY WORKLIST.\n\nReport delivered.".to_string(),
+            "This is not an `EMPTY WORKLIST`.\n\n## Worklist\n\n## Dropped\n- none\n".to_string(),
         ] {
             assert!(rejected(Shape::Worklist, &bad), "{bad}");
         }
@@ -207,6 +225,7 @@ mod tests {
         for (shape, good) in [
             (Shape::Triage, "- DEP-001: accepted, high\n"),
             (Shape::Triage, "NO ACCEPTED FINDINGS\n"),
+            (Shape::Triage, "**NO ACCEPTED FINDINGS**: none reported\n"),
             (Shape::Audit, "## Test Findings\n- T1 tests/a.rs:3\n"),
             (
                 Shape::Audit,
@@ -219,6 +238,19 @@ mod tests {
             assert_eq!(problem(shape, good), None, "{good}");
             assert!(rejected(shape, CLOSING), "{shape:?}");
             assert_eq!(problem(shape, &format!("{good}\n\n{CLOSING}")), None);
+        }
+    }
+
+    #[test]
+    fn a_marker_inside_a_sentence_is_not_a_report() {
+        for (shape, narration) in [
+            (
+                Shape::Triage,
+                "I cannot say NO ACCEPTED FINDINGS yet; the report follows.",
+            ),
+            (Shape::Audit, "This is not a `Lean already. Ship.` case."),
+        ] {
+            assert!(rejected(shape, narration), "{narration}");
         }
     }
 

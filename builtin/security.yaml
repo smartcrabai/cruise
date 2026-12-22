@@ -112,7 +112,7 @@ steps:
 
       Give each candidate exactly one disposition: `accepted` (confirmed, in-scope, actionable for repair—not acceptance of risk), `rejected` (false positive, duplicate mapped to canonical ID, or out of scope with reason), or `blocked` (credible; required proof/safe prerequisite unavailable). For accepted items specify minimal complete fix, affected consumers, safe local before/after reproduction, meaningful regression assertion, and relevant native checks/scanners for later. Identify unsafe/actions needing explicit authorization; do not authorize implicitly. Do not execute/propose live exploitation, deployment, credential rotation, history rewrite, destructive migrations, blind suppression, weakened tests, broad upgrades, or unrelated hardening.
 
-      Save `security/worklist.md` with scope/coverage limits; every ID/disposition, source IDs/canonical mapping, evidence/severity; accepted-item repair/verification; rejected/blocked reasons and missing prerequisites; unavailable children; reviewed/excluded/unreviewed counts/status. If none accepted, state `NO ACCEPTED FINDINGS`, explain rejected/blocked items or none reported, and require no source changes. Do not claim health beyond scope.
+      Save `security/worklist.md` with scope/coverage limits; every ID/disposition, source IDs/canonical mapping, evidence/severity; accepted-item repair/verification; rejected/blocked reasons and missing prerequisites; unavailable children; reviewed/excluded/unreviewed counts/status. If none accepted, state `NO ACCEPTED FINDINGS` at the start of a line, explain rejected/blocked items or none reported, and require no source changes. Do not claim health beyond scope.
   fix:
     output_file: security/repairs.md
     permission: full

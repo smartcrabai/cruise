@@ -181,11 +181,12 @@ fn mutate(source: &[u8], mutation: Option<&Mutation>) -> Result<Vec<u8>> {
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(output: &str, what: &str) -> Result<T> {
+    // The size limit applies to the report, not to the rest of the turn.
+    let output = crate::step_report::json_object(output);
     if output.len() > MODEL_LIMIT {
         return Err(error(format!("Oversized {what}")));
     }
-    serde_json::from_str(crate::step_report::json_object(output))
-        .map_err(|err| error(format!("Invalid {what}: {err}")))
+    serde_json::from_str(output).map_err(|err| error(format!("Invalid {what}: {err}")))
 }
 
 /// Move `entry`'s sync commit to `head` in the coverage text.
@@ -464,6 +465,7 @@ mod tests {
         for output in [
             report.to_owned(),
             format!("Checked the model.\n\n{report}\n\nDone."),
+            format!("{}\n{report}", "Checked a case.\n".repeat(MODEL_LIMIT / 8)),
         ] {
             let parsed: Maintained =
                 parse(&output, "report").unwrap_or_else(|error| panic!("{error}"));

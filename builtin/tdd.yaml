@@ -338,7 +338,7 @@ groups:
 
           One line per unavailable child with name and observed condition; use `- none` if empty.
 
-          If no work survives, emit literal `EMPTY WORKLIST` and state apply must change no workspace files. Still include `## Dropped` and `## Unavailable sources`.
+          If no work survives, emit literal `EMPTY WORKLIST` at the start of a line and state apply must change no workspace files. Still include `## Dropped` and `## Unavailable sources`.
 
           Never ask the user; this step runs unattended.
         output_file: analysis/worklist.md

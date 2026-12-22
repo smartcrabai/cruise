@@ -73,8 +73,9 @@ struct Run {
     output: String,
     /// Every prompt the backend received, in order.
     prompts: Vec<String>,
-    /// `analysis/worklist.md` as the step after `apply` saw it.
-    worklist: Option<String>,
+    /// The file the command produced: for `exec`, `analysis/worklist.md` as the
+    /// step after `apply` saw it.
+    saved: Option<String>,
 }
 
 fn quote(path: &Path) -> String {
@@ -114,6 +115,15 @@ steps:
 
 /// Run the workflow with one list of assistant messages per turn.
 fn run(turns: &[&[&str]]) -> Run {
+    run_cli(
+        turns,
+        &["exec", "--rate-limit-retries", "0"],
+        "saved-worklist.md",
+    )
+}
+
+/// Run `cruise <args> --config workflow.yaml task` and read `saved` afterwards.
+fn run_cli(turns: &[&[&str]], args: &[&str], saved: &str) -> Run {
     // A short root also keeps SDK socket aliases below Unix path limits.
     let root = tempfile::Builder::new()
         .prefix("cm-")
@@ -135,7 +145,7 @@ fn run(turns: &[&[&str]]) -> Run {
     );
     fs::write(path("turns"), json!(turns).to_string()).unwrap_or_else(|error| panic!("{error}"));
     fs::write(repo.join("workflow.yaml"), workflow()).unwrap_or_else(|error| panic!("{error}"));
-    let (ok, output) = exec(&root, &repo);
+    let (ok, output) = exec(&root, &repo, args);
     let read = |file: PathBuf| fs::read_to_string(file).ok();
     Run {
         ok,
@@ -145,11 +155,11 @@ fn run(turns: &[&[&str]]) -> Run {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}")))
             .collect(),
-        worklist: read(repo.join("saved-worklist.md")),
+        saved: read(repo.join(saved)),
     }
 }
 
-fn exec(root: &TempDir, repo: &Path) -> (bool, String) {
+fn exec(root: &TempDir, repo: &Path, args: &[&str]) -> (bool, String) {
     let path = |name: &str| root.path().join(name);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cruise"));
     for (key, _) in std::env::vars_os() {
@@ -183,7 +193,7 @@ fn exec(root: &TempDir, repo: &Path) -> (bool, String) {
         .env("GIT_CONFIG_COUNT", "0")
         .env("CRUISE_TEST_TURNS", path("turns"))
         .env("CRUISE_TEST_PROMPTS", path("prompts"))
-        .args(["exec", "--rate-limit-retries", "0"])
+        .args(args)
         .args(["--config", "workflow.yaml", "task"])
         .stdin(Stdio::null())
         .stdout(open("stdout"))
@@ -217,7 +227,7 @@ fn a_worklist_before_a_closing_message_reaches_the_artifact_and_apply() {
     let run = run(&[&[FINDINGS], &[NARRATION, WORKLIST, CLOSING], &["applied"]]);
     assert!(run.ok, "{}", run.output);
     assert_eq!(
-        run.worklist.as_deref(),
+        run.saved.as_deref(),
         Some(format!("{NARRATION}\n\n{WORKLIST}\n\n{CLOSING}").as_str())
     );
     let [_, consolidate, apply] = run.prompts.as_slice() else {
@@ -235,7 +245,7 @@ fn an_empty_worklist_passes_and_a_single_message_is_saved_unchanged() {
         let run = run(&[&[FINDINGS], &[report], &["done"]]);
         assert!(run.ok, "{}", run.output);
         assert_eq!(run.prompts.len(), 3, "{}", run.output);
-        assert_eq!(run.worklist.as_deref(), Some(report));
+        assert_eq!(run.saved.as_deref(), Some(report));
     }
 }
 
@@ -249,7 +259,7 @@ fn a_report_without_a_worklist_is_retried_with_the_original_findings() {
     assert!(!first.contains("Quality gate failed"), "{first}");
     assert!(
         retry.contains("Quality gate failed")
-            && retry.contains("neither a `## Worklist` section nor `EMPTY WORKLIST`"),
+            && retry.contains("neither a `## Worklist` section nor a line that starts with"),
         "{retry}"
     );
     // `{prev.output}` must still be the joined findings, not the rejected text:
@@ -274,7 +284,31 @@ fn a_report_that_never_has_a_worklist_fails_before_apply() {
         "{}",
         run.output
     );
-    assert_eq!(run.worklist, None);
+    assert_eq!(run.saved, None);
+}
+
+/// `workflow generate` parses the reply as raw YAML: only the final message of
+/// a narrated turn is the reply, for the first attempt and for repairs.
+#[test]
+fn workflow_generation_reads_the_final_message_of_a_narrated_turn() {
+    const LOOK: &str = "Let me look at the repository first.";
+    const YAML: &str = "command: [cat]\nsteps:\n  build:\n    command: echo hi\n";
+    let args = ["workflow", "generate", "--name", "ci"];
+    for (turns, prompts) in [
+        (&[&[LOOK, YAML][..]][..], 1),
+        (&[&[LOOK, "steps: ["][..], &["Fixing it.", YAML][..]][..], 2),
+    ] {
+        let run = run_cli(turns, &args, ".cruise/ci.yaml");
+        assert!(run.ok, "{}", run.output);
+        assert_eq!(run.saved.as_deref(), Some(YAML));
+        assert_eq!(run.prompts.len(), prompts, "{}", run.output);
+        // The repair prompt quotes the rejected YAML, not the narration.
+        assert!(
+            !run.prompts.iter().any(|prompt| prompt.contains(LOOK)),
+            "{:?}",
+            run.prompts
+        );
+    }
 }
 
 fn event(value: Value) -> ApiEvent {

@@ -1083,7 +1083,7 @@ fn run_client_turn(
                     Some((reason, message)) => {
                         stop_chunk(reason, message, config.provider.as_deref())
                     }
-                    None => StreamChunk::Done(text.full_text()),
+                    None => text.done(tx),
                 });
             }
             ApiEvent::Error { code, message } => {

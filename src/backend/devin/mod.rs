@@ -754,7 +754,7 @@ impl Host {
                     }
                     let reason = response["stopReason"].as_str().unwrap_or("unknown");
                     return Ok(match reason {
-                        "end_turn" => (StreamChunk::Done(text.full_text()), true),
+                        "end_turn" => (text.done(tx), true),
                         "cancelled" if cancel_deadline.is_some() => {
                             (StreamChunk::Error("Devin turn cancelled".to_owned()), true)
                         }

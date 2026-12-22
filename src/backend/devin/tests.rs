@@ -97,6 +97,7 @@ struct Collected {
     unstarted: bool,
     /// The terminal chunk was [`StreamChunk::PromptLimit`], not `Limit`.
     prompt_limited: bool,
+    final_message: Option<String>,
 }
 
 fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
@@ -109,6 +110,7 @@ fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
             StreamChunk::Session(id) => collected.session = Some(id),
             StreamChunk::RetryBarrier => collected.barrier = true,
             StreamChunk::Usage(round) => collected.usage.push(round),
+            StreamChunk::FinalMessage(text) => collected.final_message = Some(text),
             StreamChunk::Done(text) => {
                 collected.done = true;
                 collected.terminal = Some(text);
@@ -234,6 +236,11 @@ fn messages_of_one_turn_are_joined_by_a_blank_line() {
         let collected = run(fixture.config(&json!({ "chunks": chunks })), "do it");
         assert!(collected.done, "{name}: {collected:?}");
         assert_eq!(collected.terminal.as_deref(), Some(expected), "{name}");
+        assert_eq!(
+            collected.final_message.as_deref(),
+            Some("Report delivered."),
+            "{name}"
+        );
     }
 }
 

@@ -41,6 +41,9 @@ pub enum StreamChunk {
     /// never send a part of the turn here (it may send an empty string if all
     /// text was already surfaced via `Delta`).
     Done(String),
+    /// The last assistant message of a turn that has several, sent before
+    /// `Done` (see [`TurnText::done`]) for callers that need the reply alone.
+    FinalMessage(String),
     /// The backend session id for this run (newly generated or resumed).
     /// Emitted once, before the terminal chunk, so consumers can persist it for
     /// a follow-up turn -- but not necessarily before the first `Delta`: a
@@ -120,6 +123,20 @@ impl TurnText {
         }
     }
 
+    /// The terminal chunk of a completed turn. Sends
+    /// [`StreamChunk::FinalMessage`] first when the turn has several messages.
+    pub(crate) fn done(&self, tx: &std::sync::mpsc::SyncSender<StreamChunk>) -> StreamChunk {
+        let mut nonblank = self
+            .messages
+            .iter()
+            .filter(|message| !message.text.trim().is_empty());
+        if let (Some(last), Some(_)) = (nonblank.next_back(), nonblank.next()) {
+            // A closed channel also drops the terminal chunk; nobody is waiting.
+            let _ = tx.send(StreamChunk::FinalMessage(last.text.clone()));
+        }
+        StreamChunk::Done(self.full_text())
+    }
+
     /// Every nonblank message of the turn in order, with one blank line between
     /// messages so a heading or marker that starts a message also starts a
     /// line. The text of a single-message turn is returned unchanged.
@@ -184,6 +201,8 @@ pub(crate) enum ChunkOutcome {
     /// The run completed with the given full text.
     Done {
         output: String,
+        /// The last message, when `output` joins several.
+        final_message: Option<String>,
         session: Option<String>,
     },
     /// The provider reported a rate/usage limit.
@@ -221,6 +240,7 @@ pub(crate) struct Folded {
 pub(crate) struct ChunkReducer {
     pub(crate) usage: crate::usage::UsageAccumulator,
     buf: String,
+    final_message: Option<String>,
     session: Option<String>,
     retry_barrier: bool,
 }
@@ -230,6 +250,7 @@ impl ChunkReducer {
         Self {
             usage: crate::usage::UsageAccumulator::default(),
             buf: String::new(),
+            final_message: None,
             session: None,
             retry_barrier: false,
         }
@@ -269,6 +290,10 @@ impl ChunkReducer {
                 self.session = Some(id);
                 None
             }
+            StreamChunk::FinalMessage(text) => {
+                self.final_message = Some(text);
+                None
+            }
             StreamChunk::Done(text) => {
                 let output = if text.is_empty() {
                     std::mem::take(&mut self.buf)
@@ -277,6 +302,7 @@ impl ChunkReducer {
                 };
                 Some(ChunkOutcome::Done {
                     output,
+                    final_message: self.final_message.take(),
                     session: self.session.take(),
                 })
             }
@@ -326,6 +352,7 @@ mod tests {
             reducer.step(StreamChunk::Done("x".into()), &mut |_| {}),
             Some(ChunkOutcome::Done {
                 output: "x".into(),
+                final_message: None,
                 session: None
             })
         );
@@ -389,6 +416,7 @@ mod tests {
             out,
             ChunkOutcome::Done {
                 output: "Hello world".to_string(),
+                final_message: None,
                 session: Some("sid-1".to_string()),
             }
         );
@@ -406,6 +434,7 @@ mod tests {
             out,
             ChunkOutcome::Done {
                 output: "FINAL".to_string(),
+                final_message: None,
                 session: None,
             }
         );
@@ -498,6 +527,40 @@ mod tests {
             let mut text = TurnText::default();
             text.append(Some("a".to_string()), message);
             assert_eq!(text.full_text(), message);
+        }
+    }
+
+    #[test]
+    fn a_turn_with_several_messages_also_reports_the_last_one() {
+        for (messages, expected) in [
+            (
+                &["Let me look.", "steps: {}\n", " \n"][..],
+                Some("steps: {}\n"),
+            ),
+            (&["steps: {}\n", ""][..], None),
+            (&[][..], None),
+        ] {
+            let mut text = TurnText::default();
+            for message in messages {
+                text.append(None, message);
+                text.finish_message(None);
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let done = text.done(&tx);
+            let mut reducer = ChunkReducer::new();
+            for chunk in rx.try_iter() {
+                assert!(reducer.step(chunk, &mut |_| {}).is_none());
+            }
+            let Some(ChunkOutcome::Done {
+                output,
+                final_message,
+                ..
+            }) = reducer.step(done, &mut |_| {})
+            else {
+                panic!("expected Done for {messages:?}");
+            };
+            assert_eq!(output, text.full_text());
+            assert_eq!(final_message.as_deref(), expected, "{messages:?}");
         }
     }
 
