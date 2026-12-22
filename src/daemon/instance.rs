@@ -127,9 +127,8 @@ pub(crate) fn process_has_exited(pid: u32) -> bool {
             return false;
         }
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = match i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) {
-            Ok(size) => size,
-            Err(_) => return false,
+        let Ok(size) = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+            return false;
         };
         let result = unsafe {
             libc::proc_pidinfo(
