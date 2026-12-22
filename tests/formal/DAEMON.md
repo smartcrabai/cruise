@@ -26,6 +26,9 @@ succeeds with zero discovered tests:
   `registryDisappearanceShutdownTest`, `registryTakeoverShutdownTest`,
   `unspecifiedPortFallbackTest`, `explicitPortStrictnessTest`,
   `versionMismatchIdleRestartTest`, `versionMismatchBusyRefusalTest`,
+  `explicitRestartTest`, `busyRestartIsRefusedTest`, `busyRestartNeedsForceTest`,
+  `forcedRestartTest`, `concurrentRestartKeepsNewInstanceTest`,
+  `forcedRestartKeepsNewInstanceTest`,
   `apiAuthorizationTest`, `loginNonceSingleUseTest`, and
   `webSessionSeparateFromApiTokenTest`.
 
@@ -36,7 +39,9 @@ instance. Registry disappearance and takeover remove the old owner. The Gherkin
 tests disappearance with a real daemon; takeover is model-only. The two bind
 outcomes abstract an unspecified default-port collision falling back to
 ephemeral binding and an explicit occupied port failing. A version mismatch
-atomically replaces an idle owner, while a busy owner is refused. An API
+atomically replaces an idle owner, while a busy owner is refused. An explicit
+restart replaces only the instance it observed before taking the lock, and a
+busy one only by force. An API
 request is accepted only when its supplied token matches the owner token. The
 WebUI auth abstracts an API-token-authenticated issuance and single-use
 consumption of one representative login nonce, plus a browser session ID

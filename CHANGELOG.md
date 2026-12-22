@@ -20,6 +20,8 @@
 
 ### Changed
 
+- `cruise daemon restart` now refuses while the daemon has active sessions, a batch run or Manager work, or when its status cannot be read. The error names the work; `--force` restarts anyway and cancels it. Simultaneous restarts replace the daemon once: the others keep the daemon that was just started, also with `--force`.
+- Start and stop lines in `daemon.log` carry the UTC time and PID, and shutdown lines name their cause. The next start records a previous daemon that was killed or crashed.
 - The built-in TDD review now checks behavioral findings against the task requirements and existing contracts. When a reviewer proposes a stronger guarantee than a defect requires, the worklist keeps the defect and narrows its fix.
 - Summarize completed Goals in Manager provider prompts without changing saved history or CLI and WebUI status.
 - Keep the built-in `e2e` flag on UI E2E tooling already in the repository. TDD now runs `e2e-baseline` before `e2e`, and refactor runs `prepare-e2e-baseline` and `e2e-final-baseline` before its E2E steps; a host guard gate retries an E2E step until it undoes changes to dependency manifests, lockfiles, toolchain pins, or CI configuration and any newly introduced E2E framework. TDD `e2e` (now saved as `e2e/report.md`) and refactor `e2e-final-check` reports must end with `E2E_STATUS: passed`, `blocked`, or `not-applicable`; `blocked` stops the session with the reported `## Blockers` preparation as its failure reason. Prepare and resume, or resume with `-f e2e=off`.
@@ -73,6 +75,9 @@
 
 ### Fixed
 
+- Recover a Manager Goal that stayed blocked with `has an interrupted or uncertain launch` or `has an interrupted resume dispatch` after the daemon was killed while a child ran. Once no process executes the child, `cruise manager resume GOAL` (or Resume in the WebUI) makes the Goal active again and `cruise manager resume GOAL TASK` continues the child in its worktree; nothing is relaunched automatically. If the owner is still alive, the command names its PID and changes nothing. Goals blocked by earlier versions recover the same way.
+- Shut the daemon down gracefully on SIGHUP and SIGQUIT, which previously ended it without a log line and left its runs behind. A SIGHUP that the parent process ignores, as with `nohup`, stays ignored.
+- Treat a killed process that its parent has not reaped yet as dead, so a killed daemon in a container without an init process no longer appears to be running.
 - Decide Devin ACP permission requests from the full `tool_call` update when Devin redacts the request to its id, so allowed shell commands such as test and browser runners are no longer rejected as unidentifiable while denied Git commands remain rejected.
 - Preserve the New Session selection history if it cannot be read or parsed, and keep selections from concurrent updates.
 - Put failing GitHub commit statuses and other apps' check runs (external CI) in the after-PR CI evidence as `External` checks with their name, state, description, and URL. Previously the evidence listed no check, so CI repair answered `wait` and the run stopped with `CI remains unresolved` even when the description named an in-scope fix. External checks are never retried, and a `wait` now names them.

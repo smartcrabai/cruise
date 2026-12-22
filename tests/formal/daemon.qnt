@@ -8,7 +8,7 @@ module daemon {
   type Record = { present: bool, pid: int, identity: int, instance: int }
   type State = { record: Record, procs: Set[Proc], lock: str,
     child: Proc, bound: bool, sessions: Set[str], workActive: bool,
-    versionMismatch: bool, ownerToken: int, requestToken: int,
+    versionMismatch: bool, seen: int, ownerToken: int, requestToken: int,
     requestAccepted: bool, loginNonce: int, nonceAvailable: bool,
     loginAccepted: bool, webSession: int,
     bindOutcome: str, clientOutcome: str }
@@ -34,13 +34,13 @@ module daemon {
   action init = all {
     s' = { record: emptyRecord, procs: Set(), lock: "free", child: noChild,
       bound: false, sessions: Set("planned", "suspended"), workActive: false,
-      versionMismatch: false, ownerToken: 0, requestToken: 0,
+      versionMismatch: false, seen: 0, ownerToken: 0, requestToken: 0,
       requestAccepted: false, loginNonce: 0, nonceAvailable: false,
       loginAccepted: false, webSession: 0,
       bindOutcome: "none", clientOutcome: "none" },
     before' = { record: emptyRecord, procs: Set(), lock: "free", child: noChild,
       bound: false, sessions: Set("planned", "suspended"), workActive: false,
-      versionMismatch: false, ownerToken: 0, requestToken: 0,
+      versionMismatch: false, seen: 0, ownerToken: 0, requestToken: 0,
       requestAccepted: false, loginNonce: 0, nonceAvailable: false,
       loginAccepted: false, webSession: 0,
       bindOutcome: "none", clientOutcome: "none" },
@@ -198,6 +198,41 @@ module daemon {
     signalPid' = 0, signalIdentity' = 0,
     s' = { ...s, clientOutcome: "refused" },
   }
+  action beginWork = all {
+    s.lock == "free", live(s.record, s.procs), not(s.workActive),
+    before' = s, event' = "beginWork", statusRunning' = false,
+    signalPid' = 0, signalIdentity' = 0, s' = { ...s, workActive: true },
+  }
+  // `cruise daemon restart` notes the running instance before it waits for the lock.
+  action observeInstance = all {
+    before' = s, event' = "observeInstance", statusRunning' = false,
+    signalPid' = 0, signalIdentity' = 0,
+    s' = { ...s, seen: if (live(s.record, s.procs)) s.record.instance else 0 },
+  }
+  // Under the lock it replaces only that instance, and a busy one only by force.
+  action explicitRestart(p: Proc, force: bool): bool = all {
+    s.lock == "free", live(s.record, s.procs), s.seen == s.record.instance,
+    force or not(s.workActive), pidFree(p.pid, s.procs), p.instance != s.record.instance,
+    before' = s, event' = if (force) "forcedRestart" else "explicitRestart",
+    statusRunning' = false, signalPid' = 0, signalIdentity' = 0,
+    s' = { ...s, record: ownRecord(p), ownerToken: p.instance,
+      loginNonce: 0, nonceAvailable: false, loginAccepted: false, webSession: 0,
+      procs: withoutOwner(s.procs, s.record).union(Set(p)),
+      versionMismatch: false, workActive: false, clientOutcome: "restarted" },
+  }
+  action explicitRestartRefused = all {
+    s.lock == "free", live(s.record, s.procs), s.seen == s.record.instance, s.workActive,
+    before' = s, event' = "explicitRestartRefused", statusRunning' = false,
+    signalPid' = 0, signalIdentity' = 0,
+    s' = { ...s, clientOutcome: "refused" },
+  }
+  // Another command started this instance meanwhile, so even a forced restart keeps it.
+  action explicitRestartKept = all {
+    s.lock == "free", live(s.record, s.procs), s.seen != s.record.instance,
+    before' = s, event' = "explicitRestartKept", statusRunning' = false,
+    signalPid' = 0, signalIdentity' = 0,
+    s' = { ...s, clientOutcome: "existing" },
+  }
   action apiRequest(token: int): bool = all {
     s.lock == "free", live(s.record, s.procs),
     before' = s, event' = "apiRequest", statusRunning' = false,
@@ -241,6 +276,8 @@ module daemon {
       registryDisappears, registryTakeover(p), unspecifiedPortBusyFallback,
       explicitPortBusyFailure, markVersionMismatch(true), markVersionMismatch(false),
       versionMismatchIdleRestart(p), versionMismatchBusyRefusal,
+      beginWork, observeInstance, explicitRestart(p, false), explicitRestart(p, true),
+      explicitRestartRefused, explicitRestartKept,
       apiRequest(0), apiRequest(1), apiRequest(2),
       requestLoginNonce(loginToken, nonce), consumeLoginNonce(nonce, session),
       reuseLoginNonce(nonce) }
@@ -272,6 +309,14 @@ module daemon {
   val mismatchBusyIsRefused = event == "versionMismatchBusyRefusal" implies
     before.versionMismatch and before.workActive and s.clientOutcome == "refused" and
       s.record == before.record and s.procs == before.procs
+  val restartReplacesOnlyTheObservedInstance =
+    Set("explicitRestart", "forcedRestart").contains(event) implies
+      before.seen != 0 and before.seen == before.record.instance
+  val restartInterruptsWorkOnlyByForce = event == "explicitRestart" implies
+    not(before.workActive)
+  val keptOrRefusedRestartChangesNothing =
+    Set("explicitRestartRefused", "explicitRestartKept").contains(event) implies
+      s == { ...before, clientOutcome: s.clientOutcome }
   val apiAuthorizationMatchesOwner = event == "apiRequest" implies
     (s.requestAccepted == (s.requestToken == before.ownerToken))
   val lifecycleLeavesSessionsUnchanged = s.sessions == before.sessions
@@ -290,7 +335,9 @@ module daemon {
     autostartUsesRegistryLock and stopSignalsOnlyIdentityMatch and
     registryChangeStopsOldOwner and unspecifiedBindFallsBack and
     explicitBindIsStrict and mismatchRestartsOnlyWhenIdle and
-    mismatchBusyIsRefused and apiAuthorizationMatchesOwner and
+    mismatchBusyIsRefused and restartReplacesOnlyTheObservedInstance and
+    restartInterruptsWorkOnlyByForce and keptOrRefusedRestartChangesNothing and
+    apiAuthorizationMatchesOwner and
     loginNonceIsSingleUse and loginSecretsAreSeparated and
     lifecycleLeavesSessionsUnchanged and statusMatchesIdentity
 
@@ -339,6 +386,24 @@ module daemon {
   run versionMismatchBusyRefusalTest = init.then(foregroundStart(candidate(1, 1, 1)))
     .then(markVersionMismatch(true)).then(versionMismatchBusyRefusal)
     .expect(mismatchBusyIsRefused and s.record.instance == 1 and safety)
+  run explicitRestartTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(observeInstance).then(explicitRestart(candidate(2, 2, 2), false))
+    .expect(s.record.instance == 2 and s.procs == Set(candidate(2, 2, 2)) and safety)
+  run busyRestartIsRefusedTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(beginWork).then(observeInstance).then(explicitRestartRefused)
+    .expect(s.record.instance == 1 and s.workActive and s.clientOutcome == "refused" and safety)
+  run busyRestartNeedsForceTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(beginWork).then(observeInstance).then(explicitRestart(candidate(2, 2, 2), false)).fail()
+  run forcedRestartTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(beginWork).then(observeInstance).then(explicitRestart(candidate(2, 2, 2), true))
+    .expect(s.record.instance == 2 and not(s.workActive) and safety)
+  run concurrentRestartKeepsNewInstanceTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(observeInstance).then(apiShutdown).then(startBegin(candidate(2, 2, 2)))
+    .then(childPublish).then(startFinish).then(explicitRestartKept)
+    .expect(s.record.instance == 2 and s.clientOutcome == "existing" and safety)
+  run forcedRestartKeepsNewInstanceTest = init.then(foregroundStart(candidate(1, 1, 1)))
+    .then(observeInstance).then(apiShutdown).then(foregroundStart(candidate(2, 2, 2)))
+    .then(explicitRestart(candidate(1, 1, 1), true)).fail()
   run apiAuthorizationTest = init.then(foregroundStart(candidate(1, 1, 1)))
     .then(apiRequest(0)).expect(not(s.requestAccepted) and apiAuthorizationMatchesOwner and safety)
     .then(apiRequest(1)).expect(s.requestAccepted and apiAuthorizationMatchesOwner and safety)

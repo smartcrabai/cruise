@@ -102,7 +102,7 @@ impl Fixture {
             .unwrap_or_else(|error| panic!("PTY test operation failed: {error}"));
         let output = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&output);
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let mut buf = [0; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
@@ -119,6 +119,7 @@ impl Fixture {
             child,
             writer,
             output,
+            reader,
             answered: [0; 3],
         }
     }
@@ -174,6 +175,7 @@ struct Terminal {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     output: Arc<Mutex<Vec<u8>>>,
+    reader: thread::JoinHandle<()>,
     answered: [usize; 3],
 }
 
@@ -228,7 +230,16 @@ impl Terminal {
                 .try_wait()
                 .unwrap_or_else(|error| panic!("PTY test operation failed: {error}"))
             {
-                panic!("exited {status:?} waiting for {needle:?}:\n{raw}");
+                // The reader can still hold output that the process wrote before it exited.
+                while !self.reader.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let raw = self.raw();
+                assert!(
+                    raw.contains(needle),
+                    "exited {status:?} waiting for {needle:?}:\n{raw}"
+                );
+                return;
             }
             thread::sleep(Duration::from_millis(25));
         }

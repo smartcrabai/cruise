@@ -22,6 +22,8 @@ struct StatusResponse {
     pid: u32,
     started_at: u64,
     active_operations: usize,
+    /// Session ID and operation of each session among `active_operations`.
+    active_sessions: Vec<(String, &'static str)>,
     batch_active: bool,
     origin: String,
 }
@@ -49,6 +51,7 @@ async fn status(State(state): State<WebState>) -> Response {
         started_at: record.started_at,
         active_operations: runtime.active_operations()
             + crate::manager_coordinator::active_operations(),
+        active_sessions: runtime.active_sessions(),
         batch_active: runtime.batch_active(),
         origin: record.origin,
     })

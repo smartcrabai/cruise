@@ -56,7 +56,7 @@ pub(crate) fn verify_process_identity(
     record_label: &str,
     process_label: &str,
 ) -> Result<bool> {
-    if process_definitely_absent(pid) {
+    if process_definitely_absent(pid) || process_has_exited(pid) {
         return Ok(false);
     }
     let expected = expected_identity.ok_or_else(|| {
@@ -78,7 +78,7 @@ pub(crate) fn verify_process_identity(
     }
     match process_start_time(pid) {
         Some(started_at) => Ok(process_started_at == started_at),
-        None if process_definitely_absent(pid) => Ok(false),
+        None if process_definitely_absent(pid) || process_has_exited(pid) => Ok(false),
         None => Err(CruiseError::Other(format!(
             "cannot verify {process_label} process start time for PID {pid}; record retained"
         ))),
@@ -111,6 +111,22 @@ impl ProcessTarget for InstanceRecord {
         "daemon"
     }
 }
+/// Whether the process has ended and only waits for its parent to reap it. In a container
+/// whose first process reaps nothing, a killed daemon stays in this state.
+pub(crate) fn process_has_exited(pid: u32) -> bool {
+    let Ok(mut system) = sysinfo::System::new() else {
+        return false;
+    };
+    let pid = sysinfo::Pid::from_u32(pid);
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).is_some_and(|process| {
+        matches!(
+            process.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        )
+    })
+}
+
 /// Return a process's OS start time, in Unix seconds, if it can be inspected.
 #[must_use]
 pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
@@ -310,6 +326,19 @@ impl Registry {
         Ok(RegistryLock(file))
     }
 
+    /// `None` while another command holds the lock.
+    pub(crate) fn try_lock(&self) -> Result<Option<RegistryLock>> {
+        self.prepare()?;
+        let file = private_open(&self.dir.join("instance.lock"), false)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(RegistryLock(file))),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn read(&self) -> Result<Option<InstanceRecord>> {
         let bytes = match fs::read(self.record_path()) {
             Ok(bytes) => bytes,
@@ -440,6 +469,33 @@ mod tests {
             log_path: None,
             started_at: 1,
         })
+    }
+
+    /// As a killed daemon in a container whose first process reaps nothing.
+    #[cfg(unix)]
+    #[test]
+    fn unreaped_process_is_not_live() -> Result<()> {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn()?;
+        let mut record = record()?;
+        record.pid = child.id();
+        record.process_started_at = process_start_time(child.id())
+            .ok_or_else(|| CruiseError::Other("child start time unavailable".into()))?;
+        record.process_identity = precise_identity(child.id());
+        let config = crate::session_config::SessionConfigRef::InlineSnapshot;
+        let mut session =
+            crate::session::SessionState::new("s".into(), ".".into(), config, "i".into());
+        session.set_runner_to_process(child.id());
+        assert!(record.verify_identity()? && session.is_runner_alive());
+        child.kill()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !process_has_exited(child.id()) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!record.verify_identity()?);
+        assert!(!session.is_runner_alive());
+        child.wait()?;
+        Ok(())
     }
 
     #[test]

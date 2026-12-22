@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::instance::{InstanceRecord, Registry};
+use super::log;
 use crate::daemon::{ServeOptions, StatusOptions, StopOptions};
 use crate::error::{CruiseError, Result};
 
@@ -89,25 +90,8 @@ fn start_locked(
         announce_webui_login(&record, announce, args.open)?;
         return Ok(());
     }
-    let root = registry.dir().to_path_buf();
-    fs::create_dir_all(&root)?;
     let log_path = registry.log_path();
-    rotate_log(&log_path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let log = options.open(&log_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        log.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(windows)]
-    crate::platform::set_owner_only_acl(&log_path)?;
+    let log = open_log(registry, &log_path)?;
     let id = uuid::Uuid::new_v4().to_string();
     let host = args.host.as_deref().unwrap_or("127.0.0.1");
     let mut child = spawn_daemon(
@@ -150,6 +134,14 @@ fn start_locked(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            log::append(
+                &log_path,
+                &format!(
+                    "PID {} was killed: it was not ready within {}s",
+                    child.id(),
+                    WAIT.as_secs()
+                ),
+            );
             return Err(error(format!(
                 "timed out starting daemon:\n{}",
                 log_tail(&log_path)
@@ -157,6 +149,27 @@ fn start_locked(
         }
         thread::sleep(POLL);
     }
+}
+
+fn open_log(registry: &Registry, log_path: &Path) -> Result<fs::File> {
+    fs::create_dir_all(registry.dir())?;
+    rotate_log(log_path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let log = options.open(log_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        log.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    crate::platform::set_owner_only_acl(log_path)?;
+    Ok(log)
 }
 
 fn announce_webui_login(record: &InstanceRecord, announce: bool, open: bool) -> Result<()> {
@@ -353,23 +366,14 @@ fn stop_locked(registry: &Registry, force: bool, announce: bool) -> Result<Optio
     };
     if !record.verify_identity()? {
         registry.remove_if_owned(&record.instance_id)?;
+        log::append(&registry.log_path(), &log::abandoned(&record));
         if announce {
             println!("daemon is not running (removed stale record)");
         }
         return Ok(None);
     }
     let agent = control_agent();
-    let mut origin = url::Url::parse(&record.origin)
-        .map_err(|parse_error| error(format!("invalid daemon origin: {parse_error}")))?;
-    match origin.host_str() {
-        Some("0.0.0.0") => origin.set_host(Some("127.0.0.1")),
-        Some("[::]" | "::") => origin.set_host(Some("[::1]")),
-        _ => Ok(()),
-    }
-    .map_err(|address_error| error(format!("invalid daemon control address: {address_error}")))?;
-    let url = origin
-        .join("api/v1/shutdown")
-        .map_err(|url_error| error(format!("invalid daemon shutdown URL: {url_error}")))?;
+    let url = control_url(&record, "api/v1/shutdown")?;
     let response = agent
         .post(url.as_str())
         .header("Authorization", &format!("Bearer {}", record.token))
@@ -432,12 +436,34 @@ fn stop_locked(registry: &Registry, force: bool, announce: bool) -> Result<Optio
     }
     if record.verify_identity()? {
         force_kill(&record)?;
+        log::append(
+            &registry.log_path(),
+            &format!(
+                "PID {} was killed by --force: it did not stop within {}s",
+                record.pid,
+                WAIT.as_secs()
+            ),
+        );
     }
     registry.remove_if_owned(&record.instance_id)?;
     if announce {
         println!("daemon forcibly stopped");
     }
     Ok(Some(record))
+}
+
+fn control_url(record: &InstanceRecord, path: &str) -> Result<url::Url> {
+    let mut origin = url::Url::parse(&record.origin)
+        .map_err(|parse_error| error(format!("invalid daemon origin: {parse_error}")))?;
+    match origin.host_str() {
+        Some("0.0.0.0") => origin.set_host(Some("127.0.0.1")),
+        Some("[::]" | "::") => origin.set_host(Some("[::1]")),
+        _ => Ok(()),
+    }
+    .map_err(|address_error| error(format!("invalid daemon control address: {address_error}")))?;
+    origin
+        .join(path)
+        .map_err(|url_error| error(format!("invalid daemon control URL: {url_error}")))
 }
 
 // A shutting-down daemon removes its record before exiting. On macOS it can
@@ -577,14 +603,33 @@ pub(crate) fn force_kill<T: crate::daemon::instance::ProcessTarget>(record: &T) 
     Ok(())
 }
 
-pub(crate) fn restart(mut args: ServeOptions) -> Result<()> {
+/// Replace the daemon that was running when the caller asked for it. `force` accepts that this
+/// cancels its work; it does not extend to a daemon that another command started meanwhile.
+pub(crate) fn restart(mut args: ServeOptions, force: bool) -> Result<()> {
     crate::daemon::legacy::ensure_stopped_before_start_at_state_dir()?;
     let registry = Registry::new()?;
-    let _lock = registry.lock()?;
+    let seen = registry.read().ok().flatten().map(|r| r.instance_id);
+    let (_lock, waited) = match registry.try_lock()? {
+        Some(lock) => (lock, false),
+        None => (registry.lock()?, true),
+    };
     let previous = registry.read()?;
     let mut requested_port = requested_port(&args)?;
     let mut port_explicit = args.port_explicit.unwrap_or(requested_port.is_some());
-    stop_locked(&registry, false, true)?;
+    if let Some(current) = &previous
+        && current.verify_identity()?
+    {
+        // The other command publishes its daemon before it releases the lock, so `seen` can
+        // already be the new one.
+        if seen.as_ref() != Some(&current.instance_id) || (waited && just_started(current)) {
+            println!("another command has just started the daemon; not restarting it again");
+            return start_locked(&args, &registry, requested_port, port_explicit, false, true);
+        }
+        if !force {
+            ensure_idle(current)?;
+        }
+    }
+    stop_locked(&registry, force, true)?;
     if let Some(previous) = previous {
         if args.host.is_none() {
             args.host = Some(previous.host.clone());
@@ -602,15 +647,73 @@ pub(crate) fn restart(mut args: ServeOptions) -> Result<()> {
 struct DaemonStatus {
     version: String,
     active_operations: usize,
+    /// Absent from daemons of earlier versions.
+    #[serde(default)]
+    active_sessions: Vec<(String, String)>,
     batch_active: bool,
 }
 
+impl DaemonStatus {
+    fn is_idle(&self) -> bool {
+        self.active_operations == 0 && !self.batch_active
+    }
+
+    fn work(&self) -> String {
+        let mut work: Vec<_> = self
+            .active_sessions
+            .iter()
+            .map(|(id, operation)| format!("{} {id}", operation.replace('_', " ")))
+            .collect();
+        let others = self
+            .active_operations
+            .saturating_sub(self.active_sessions.len());
+        if others > 0 {
+            work.push(format!(
+                "{others} {}operation(s)",
+                if work.is_empty() { "" } else { "other " }
+            ));
+        }
+        if self.batch_active {
+            work.push("a batch run".into());
+        }
+        work.join(", ")
+    }
+}
+
+fn just_started(record: &InstanceRecord) -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| now.as_secs().saturating_sub(record.started_at) <= WAIT.as_secs())
+}
+
+/// Refuse to replace a daemon that is working, or that does not tell whether it is.
+fn ensure_idle(record: &InstanceRecord) -> Result<()> {
+    // The Manager coordinator counts as active during its short periodic scans.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let status = read_daemon_status(record).map_err(|cause| {
+            error(format!(
+                "cannot determine whether the running daemon (PID {}, {}) has active work: {cause}; it was not restarted. Try again, or run `cruise daemon restart --force` to restart it and cancel any work",
+                record.pid, record.origin
+            ))
+        })?;
+        if status.is_idle() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(error(format!(
+                "the daemon (PID {}, {}) has active work: {}; it was not restarted. Wait until the work has finished (`cruise list` shows sessions), or run `cruise daemon restart --force` to cancel it",
+                record.pid,
+                record.origin,
+                status.work()
+            )));
+        }
+        thread::sleep(POLL);
+    }
+}
+
 fn read_daemon_status(record: &InstanceRecord) -> Result<DaemonStatus> {
-    let origin = url::Url::parse(&record.origin)
-        .map_err(|parse_error| error(format!("invalid daemon origin: {parse_error}")))?;
-    let url = origin
-        .join("api/v1/status")
-        .map_err(|url_error| error(format!("invalid daemon status URL: {url_error}")))?;
+    let url = control_url(record, "api/v1/status")?;
     let mut response = control_agent()
         .get(url.as_str())
         .header("Authorization", &format!("Bearer {}", record.token))
@@ -648,7 +751,7 @@ pub(crate) fn restart_outdated_autostart(
     if status.version == env!("CARGO_PKG_VERSION") {
         return Ok(false);
     }
-    if status.active_operations != 0 || status.batch_active {
+    if !status.is_idle() {
         return Err(error(format!(
             "daemon is running cruise {} with active work; run 'cruise daemon restart' when idle",
             status.version
