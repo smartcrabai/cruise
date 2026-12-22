@@ -114,6 +114,37 @@ impl ProcessTarget for InstanceRecord {
 /// Whether the process has ended and only waits for its parent to reap it. In a container
 /// whose first process reaps nothing, a killed daemon stays in this state.
 pub(crate) fn process_has_exited(pid: u32) -> bool {
+    // sysinfo on macOS does not list zombie processes
+    // (GuillaumeGomez/sysinfo#1838), but `proc_pidinfo` fails with zero for
+    // them, which is the same signal upstream uses. Checking it here keeps the
+    // caller working without waiting on the crate.
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(native_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if native_pid <= 0 {
+            return false;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = match i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) {
+            Ok(size) => size,
+            Err(_) => return false,
+        };
+        let result = unsafe {
+            libc::proc_pidinfo(
+                native_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if result <= 0 {
+            return unsafe { libc::kill(native_pid, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        }
+    }
     let Ok(mut system) = sysinfo::System::new() else {
         return false;
     };

@@ -75,6 +75,7 @@
 
 ### Fixed
 
+- Treat a killed-but-unreaped process as dead on macOS too: sysinfo does not list zombies there ([sysinfo#1838](https://github.com/GuillaumeGomez/sysinfo/issues/1838)), so a daemon killed in a container without an init process still appeared to be running.
 - Count executable-bit and symlink-target changes as file changes in `if.file-changed` and the read-only guard, and report an error instead of silently skipping tracked files when `git ls-files` fails.
 - Treat a provider's `unsupported_api_for_model` refusal (for example a spent subscription rerouted to a provider that cannot serve the model) as a missing model, so it enters the fallback cooldown. Chains containing Devin or a command still do not resend a prompt that was already submitted through Jcode.
 - Let Devin ACP switch to a permitted fallback after a proven effect-free usage-limit refusal. If it cannot switch, it retries the same model only after the full explicit positive reset delay, within the configured maximum and retry budget. Unproven quiet refusals with an unchanged tree and reaped process still require the default-off opt-in and can only switch models. With a retry policy, named models that hit a classified rate limit enter a shared 30-minute cooldown even when replay is blocked, without gating ordinary scalars that have no retry policy. Run notices explain the switch, wait, or stop and list candidate unavailability on exhaustion without replacing the last failure.
