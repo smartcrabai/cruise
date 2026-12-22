@@ -49,14 +49,14 @@ Command 候选项使用现有的 argv resolver：`{model}` 替换或自动添加
 
 保留传统兼容性：标量、单个字符串以及顶层 `command` 下仅含字符串的模型列表继续使用原有行为。字符串列表只使用第一项，并执行既有的同模型限流重试。包含候选对象的数组会按顺序选择候选项。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` 会替换整个字段；`CRUISE_SDK` / `CRUISE_COMMAND` 仅选择候选项继承的后端。workflow > project `default.yaml` > user `default.yaml` > app config 的优先级仍作用于整个字段。File-backed session 会重新读取配置；snapshot 保存已解析配置，且仅在内存中应用允许的请求环境覆盖，不会改写 snapshot。
 
-未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；Devin identity 使用精确的模型字符串；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝或外部执行状态不明的情况。
+未设置或为空的 `plan_model` 会继承 `model` 列表。`steps.*.model` 仍是字符串：仅当生效的顶层后端与首个候选项的 backend/model identity 匹配时，才保留整个候选列表和窗口并替换首项；否则会变成顶层后端上的单一候选项。Jcode identity 会规范化模型引用并忽略 effort；Devin identity 使用精确的模型字符串；command identity 使用完整配置 argv 和不变的模型字符串。重复、时间窗口和冷却按包含后端的 identity 判断。候选项的 argv 不会写入诊断或 telemetry。冷却仅在进程内生效30分钟，不适用于身份验证、配置、权限错误、普通请求拒绝。
 
 启动前，Cruise 会检查整个已选候选列表，包括会因时间窗口或冷却而跳过的候选项。混合列表中存在 command 候选项时，仍会拒绝显式 `disallowed_tools`、启用的 advisor、MCP 或 computer-use 要求、`subagent_model`，以及除 `skip_step` 以外必需 SDK tools 的组合。`read-only` / `edit` 提示会跳过 command 候选项，并按顺序尝试剩余的 jcode 或 Devin 候选项；如果没有剩余候选项，则不会启动后端并会失败。Devin 候选项支持权限模式、`disallowed_tools`、advisor 步骤、工作流 `mcp_servers` 和交互式规划，但不支持 `computer_use` 或 `subagent_model`。`if.no-file-changes` 在所有后端上都由 host 检查 workspace 变更：SDK 尝试可以用 `skip_step` 声明有意不变更，command 候选项则使用 `NO_CHANGES_INTENTIONAL:` 输出标记。
 
 启动时的 OAuth 过期检查只检查适用的 jcode 候选项，不会把 command 或 devin 候选项解析或探测为 SDK 模型引用。通过 `disabled_during` / 冷却进行的初次选择与失败后的回退是分开的，不消耗重试预算。尝试开始后，失败切换遵循 `retry.model_fallback` 和现有重试预算。
 
-混合模式下，只有在重试预算允许，且有证据表明前一次尝试已结束、未发送 prompt 也未产生副作用时才能切换。Jcode 可在 SDK worker 启动前发生 `WouldBlock`，或创建新会话时超时或断开连接且清理成功时切换。发送 prompt 后的错误（包括 `429`）不能证明可以安全重放。Command 只有在 spawn 错误证明子进程未启动时（Unix 上的 `WouldBlock`）才能切换。非零退出后的空 stdout 或 stderr 中的 `429` 不能作为证据。身份验证或权限错误、取消、输出、已观察到的效果，或发送或清理状态不确定时，都会返回原始错误而不启动下一次尝试。
-传统 SDK-only 和纯 command 路径保留原有重试行为；但恢复中的 SDK 尝试不会重放或切换。
+混合模式下，通常只有在重试预算允许，且有证据表明前一次尝试已结束、未发送 prompt 也未产生副作用时才能切换。Jcode 可在 SDK worker 启动前发生 `WouldBlock`，或创建新会话时超时或断开连接且清理成功时切换。发送 prompt 后的错误（包括 `429`）通常不能证明可以安全重放；唯一的例外是请求侧拒绝（除身份验证与 `429` 之外的 HTTP 4xx，或提供方报告模型缺失，例如订阅被静默转发到无法提供该模型的提供方）且没有任何流式输出，因为生成从未开始。Command 只有在 spawn 错误证明子进程未启动时（Unix 上的 `WouldBlock`）才能切换。非零退出后的空 stdout 或 stderr 中的 `429` 不能作为证据。身份验证或权限错误、取消、输出、已观察到的效果，或发送或清理状态不确定时，都会返回原始错误而不启动下一次尝试。 Devin ACP 的例外见[用量上限重试](#devin-usage-limit-retry)。
+仅含 jcode 的路径和传统纯 command 路径保留原有重试行为。恢复中的 SDK 尝试不会重放或切换。
 
 恢复仅对 SDK-only 候选链使用现有 SDK session ID 和 attach 路径；恢复中的尝试不会切换候选项。Ask、planning tools 和 SDK ID 不会传给 command。新的普通混合后端 `plan` / fix planning 仅支持 `interactive_planning: false`。交互式规划、Ask、`--grill`、resume 和保持 SDK conversation 的 Verify 仍仅支持 SDK；Manager conversation 则要求 jcode 后端。既有 command-only planning 保持不变。`advisor_model` 和 `subagent_model` 不增加候选对象语法。`retry.fallback_chains` 仍为字符串 DSL；若适用于含 command 候选项的列表，会报错而不是默默丢弃其中一条链。
 
@@ -135,7 +135,20 @@ Devin 可能先发送完整的 `tool_call` 会话更新，然后把权限请求�
 
 **不支持的功能。** `computer_use` 仅支持 jcode，使用 Devin 时会报错 `computer_use requires the jcode backend and cannot be used with the command or devin backend`；devin 后端不支持 `subagent_model`。在 `require_bubblewrap: true` 的严格混合链规则下，Devin 候选项与 command 候选项一样会被移除；只命名 command 或 devin 候选项的 `retry.fallback_chains` 会报错。非严格隔离请求会显示警告并在未隔离的情况下运行。
 
-**流式输出、取消与用量。** assistant 文本像 jcode 一样逐行流式输出；不会打印工具或思考更新。取消时发送 `session/cancel`，最多等待 5 秒，然后终止 Devin 进程组（包括 MCP 子进程）。除了步骤的 `timeout` 外，没有单次提示超时。提示一旦发送即成为重试屏障，不会再次发送。若 ACP prompt 响应中的 draft 字段 `usage` 提供 token 数，则记录该数据；若 `usage_update` 提供累计美元费用，则记录该轮的费用增量；否则用量为 `not_reported`。以 `end_turn` 以外的 stop reason 结束会使轮次失败；Devin 错误中的限流措辞会归为限流重试类别。
+**流式输出、取消与用量。** assistant 文本像 jcode 一样逐行流式输出；不会打印工具或思考更新。取消时发送 `session/cancel`，最多等待 5 秒，然后终止 Devin 进程组（包括 MCP 子进程）。除了步骤的 `timeout` 外，没有单次提示超时。提示发送后通常会触发重试屏障。例外见 [Devin ACP 用量上限](#devin-usage-limit-retry)。若 ACP prompt 响应中的 draft 字段 `usage` 提供 token 数，则记录该数据；若 `usage_update` 提供累计美元费用，则记录该轮的费用增量；否则用量为 `not_reported`。以 `end_turn` 以外的 stop reason 结束会使轮次失败；Devin 错误中的限流措辞会归为限流重试类别。
+
+<a id="devin-usage-limit-retry"></a>
+### Devin ACP 用量上限重试
+
+**Devin ACP 用量上限。** `session/prompt` 发出后，只有全新会话中的回合未观测到活动、有明确的零副作用报告（工具调用、文件变更和命令执行均为零）、工作树经核实未变化且进程已回收，才将用量上限拒绝视为可安全重试。若允许回退且还有重试预算，Cruise 会优先切换到下一个可用候选项。否则，仅在有明确为正的重置提示、完整等待时长不超过 `retry.max_delay_ms` 且还有重试预算时，才等待并在全新会话中重试同一模型。不会截短等待时长，也不会改用指数退避。 支持的重置提示包括 `reset in N seconds|minutes|hours`、`Retry-After` 和 `Retry-After-Ms`。重试预算由 `--rate-limit-retries` 设置，不是工作流循环上限 `max_retries`。对于含 Devin 候选项的列表，`retry.model_fallback: false` 禁止失败后切换，但证据和重置提示满足条件时，仍可重试同一模型。即使没有 `retry:` 策略，单个 Devin 模型也可按 300,000 ms 的默认上限重试同一模型。
+
+这里的「未观测到活动」指只收到已知的管理通知、bridge 调用次数和费用均未变化且回合未取消。要证明无副作用，至少需要收到一条属于当前会话的 `_cognition.ai/agent_stopped` 报告，首条符合条件的报告可以在清理期间收到。在清理之前或期间收到的属于该会话的每条此类报告，其三个计数都必须是数值零。
+
+默认关闭的 `retry.devin_prompt_limit_resend` 是独立的兼容选项，仅适用于全新会话中未观测到活动、但无法证明无副作用的用量上限拒绝。仍须核实工作树不变且进程已回收。它只能切换到另一个符合条件的候选项，绝不会等待后重发给同一模型。原 prompt 可能已在无通知的情况下执行，因此只有能够接受重复执行时才应开启。已观测到活动、工作树有变更或无法比较、清理状态不明、恢复会话、取消、认证错误和普通的 `unavailable` 均不适用。
+
+在重试策略生效时，具名模型被判定为限流后会进入 30 分钟冷却，同一进程内的会话共享此冷却，即使重放屏障阻止重试也一样。后续启用策略的请求和显式候选列表可在选择时跳过冷却中的模型。没有重试策略的普通标量不受冷却限制。冷却独立于提供商的重置提示，不会阻止经证实可安全等待后重试同一模型。
+
+运行日志、CLI 和 WebUI 会显示触发限流的模型，以及切换目标、等待时长或停止原因。如果所有候选项均不可用，运行通知会列出每个候选项及其原因（适用时包括剩余冷却时间）。如果初次选择时没有可用候选项，Cruise 不会尝试启动后端，而是返回候选项不可用的错误。如果在尝试后耗尽候选项，通知会包含最后一次失败，Cruise 通常会返回该错误，即使最后一次失败发生在启动阶段。对混合候选链强制执行隔离时，也可能改为返回 `no isolatable candidate available` 或 `isolation unavailable on host`。
 
 <a id="computer-use"></a>
 #### 计算机使用

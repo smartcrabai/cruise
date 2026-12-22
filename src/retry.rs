@@ -27,6 +27,7 @@
 //! can still move to the next entry because no request was sent.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -155,6 +156,10 @@ const MODEL_MISSING_MARKERS: &[&str] = &[
     "model not supported",
     "model is not supported",
     "unsupported openai model",
+    // jcode routes a spent subscription to a different provider, which then
+    // answers for the requested model in the original provider's name.
+    "unsupported_api_for_model",
+    "not accessible via",
     "model_not_found",
     "model not found",
     "not_found_error",
@@ -288,7 +293,7 @@ impl RetryPolicy {
     fn start_cooldown(_format: ModelReferenceFormat, model: &str) {
         Self::start_backend_cooldown(&Sdk::Jcode.into(), model);
     }
-    fn start_backend_cooldown(backend: &PromptBackend, model: &str) {
+    pub(crate) fn start_backend_cooldown(backend: &PromptBackend, model: &str) {
         let mut map = MODEL_COOLDOWNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -305,6 +310,13 @@ impl RetryPolicy {
         Self::is_backend_cooling(&Sdk::Jcode.into(), model)
     }
     fn is_backend_cooling(backend: &PromptBackend, model: &str) -> bool {
+        Self::backend_cooldown_remaining(backend, model).is_some()
+    }
+
+    pub(crate) fn backend_cooldown_remaining(
+        backend: &PromptBackend,
+        model: &str,
+    ) -> Option<Duration> {
         let mut map = MODEL_COOLDOWNS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -313,8 +325,8 @@ impl RetryPolicy {
             models.retain(|_, until| *until > now);
             !models.is_empty()
         });
-        map.get(backend)
-            .is_some_and(|models| models.contains_key(backend.identity(model)))
+        let until = map.get(backend)?.get(backend.identity(model))?;
+        Some(until.duration_since(now))
     }
 }
 
@@ -448,6 +460,8 @@ pub(crate) enum Failure<'a> {
     /// have run; only an explicit `retry.devin_prompt_limit_resend` lets it reach
     /// the next candidate, and never a same-model retry.
     PromptLimited(&'a str),
+    /// Devin refused a prompt whose lack of effects was established by the caller.
+    EffectFreeLimit(&'a str),
 }
 impl<'a> Failure<'a> {
     /// The reported failure text.
@@ -457,7 +471,8 @@ impl<'a> Failure<'a> {
             | Failure::Failed(message)
             | Failure::Unusable(message)
             | Failure::Unstarted(message)
-            | Failure::PromptLimited(message) => message,
+            | Failure::PromptLimited(message)
+            | Failure::EffectFreeLimit(message) => message,
         }
     }
 }
@@ -711,7 +726,7 @@ fn has_status_code(lower: &str, code: &str) -> bool {
         let url_port = before == Some(b':') && after == Some(b'/');
         let standalone = before.is_none_or(|b| !b.is_ascii_alphanumeric())
             && after.is_none_or(|b| !b.is_ascii_alphanumeric());
-        if standalone && !source_position && !url_port {
+        if standalone && !source_position && !url_port && !is_delay_value(&lower[..at]) {
             let mut start = at.saturating_sub(STATUS_MARKER_WINDOW);
             while !lower.is_char_boundary(start) {
                 start += 1;
@@ -726,6 +741,41 @@ fn has_status_code(lower: &str, code: &str) -> bool {
         from = end;
     }
     false
+}
+
+/// Whether the text before a number names it as a wait duration (a
+/// `Retry-After` value or "reset in N"), which is never an HTTP status.
+fn is_delay_value(prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches([' ', ':', '=', '"']);
+    [
+        "retry-after",
+        "retry_after",
+        "retry after",
+        "retry-after-ms",
+        "retry_after_ms",
+        "reset in",
+    ]
+    .iter()
+    .any(|marker| prefix.ends_with(marker))
+}
+
+/// Whether a Devin error message itself names a rate limit: the limit wordings,
+/// or `429` in a status position. Error data and reset durations are not
+/// consulted, so an unrelated number cannot authorize a model switch.
+pub(crate) fn names_rate_limit(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    !is_permanent(&lower)
+        && ([
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "usage limit",
+            "session limit",
+        ]
+        .iter()
+        .any(|wording| lower.contains(wording))
+            || lower.starts_with("429")
+            || has_status_code(&lower, "429"))
 }
 
 /// Notice detail for a model switch: the HTTP status code that produced
@@ -764,6 +814,91 @@ pub(crate) fn parse_retry_after(text: &str) -> Option<Duration> {
         }
     }
     None
+}
+
+/// The full positive Devin reset duration, without the generic header clamp.
+/// Prefer the longest hint; an invalid numeric hint makes the wait unknown.
+pub(crate) fn parse_usage_reset(text: &str) -> Option<Duration> {
+    let lower = text.to_ascii_lowercase();
+    let head = provider_head(&lower);
+    [
+        ("retry-after-ms", 1),
+        ("retry_after_ms", 1),
+        ("retry-after", 1_000),
+        ("retry_after", 1_000),
+        ("retry after", 1_000),
+        ("reset in", 0),
+        ("resets in", 0),
+    ]
+    .into_iter()
+    .flat_map(|(marker, scale)| {
+        head.match_indices(marker).filter_map(move |(at, _)| {
+            if head[..at]
+                .ends_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+            {
+                return None;
+            }
+            let after = &head[at + marker.len()..];
+            if !after.starts_with([' ', '\t', ':', '=', '"', '\'']) {
+                return None;
+            }
+            let value = after.trim_start_matches([' ', '\t', ':', '=', '"', '\'']);
+            let end = value.bytes().take_while(u8::is_ascii_digit).count();
+            if end == 0 {
+                return (value.starts_with(['+', '-', '.'])
+                    && value.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+                .then_some(Err(()));
+            }
+            let amount = value[..end].parse::<u64>();
+            let tail = &value[end..];
+            if scale != 0 {
+                // Reject fractional/malformed numbers rather than retrying early.
+                let boundary = tail.is_empty()
+                    || tail.starts_with([' ', '\t', '\r', '\n', '"', '\'', ';', ')', '}', ']'])
+                    || tail.strip_prefix(',').is_some_and(|rest| {
+                        !rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    })
+                    || tail.strip_prefix('.').is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    });
+                return Some(if boundary {
+                    amount.map_err(|_| ()).map(if scale == 1 {
+                        Duration::from_millis
+                    } else {
+                        Duration::from_secs
+                    })
+                } else {
+                    Err(())
+                });
+            }
+            if !tail.starts_with(char::is_whitespace) {
+                return Some(Err(()));
+            }
+            let unit = tail.trim_start();
+            let end = unit.bytes().take_while(u8::is_ascii_alphabetic).count();
+            if unit[end..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_') {
+                return Some(Err(()));
+            }
+            let seconds = match &unit[..end] {
+                "second" | "seconds" => 1,
+                "minute" | "minutes" => 60,
+                "hour" | "hours" => 3_600,
+                _ => return Some(Err(())),
+            };
+            Some(
+                amount
+                    .ok()
+                    .and_then(|amount| amount.checked_mul(seconds))
+                    .map(Duration::from_secs)
+                    .ok_or(()),
+            )
+        })
+    })
+    .try_fold(Duration::ZERO, |longest, delay| {
+        delay.map(|delay| longest.max(delay))
+    })
+    .ok()
+    .filter(|delay| !delay.is_zero())
 }
 
 /// The first integer following `marker`, if it starts within
@@ -993,18 +1128,23 @@ fn expand_entry(entry: &str, base: Option<&str>, effort: Option<&str>) -> Option
 
 #[derive(Debug, Clone)]
 pub(crate) enum Unavailable {
-    CoolingDown,
+    CoolingDown(Duration),
     TimeWindow(String),
 }
+
+pub(crate) type PermissionRejections = Vec<(usize, ModelCandidate, &'static str)>;
 
 /// Per-run retry state: which model the next attempt uses, what is left of the
 /// fallback chain, and how much of the retry budget the current model spent.
 pub(crate) struct FallbackEngine {
-    backend: PromptBackend,
     policy: Option<Arc<RetryPolicy>>,
     max_retries: usize,
-    model: Option<String>,
-    chain: VecDeque<ModelCandidate>,
+    effective: ModelCandidates,
+    current_index: usize,
+    next_index: usize,
+    unusable: HashMap<usize, &'static str>,
+    permission_rejections: PermissionRejections,
+    primary_checks_cooldown: bool,
     /// Retries spent on the current model.
     attempts: usize,
     /// Retries spent across every model, for notices.
@@ -1085,29 +1225,28 @@ impl FallbackEngine {
         let config = policy.as_ref().map(|p| &p.config);
         let switch_after_failure = config.is_some_and(|config| config.model_fallback);
         let primary = &candidates[0];
-        let model = primary
-            .model
-            .as_ref()
-            .filter(|model| !model.is_empty())
-            .cloned();
-        let chain = if config.is_some() || explicit_backends {
+        let effective = if config.is_some() || explicit_backends {
             effective_candidates(
                 config.filter(|c| !explicit_backends || c.model_fallback),
                 candidates,
                 base,
             )
-            .into_iter()
-            .skip(1)
-            .collect()
         } else {
-            VecDeque::new()
+            vec![ModelCandidate {
+                backend: primary.backend.clone(),
+                model: primary.model.clone().filter(|model| !model.is_empty()),
+            }]
         };
+        let primary_checks_cooldown = policy.is_some() || explicit_backends;
         let mut engine = Self {
-            backend: primary.backend.clone(),
             policy,
             max_retries,
-            model,
-            chain,
+            effective,
+            current_index: 0,
+            next_index: 1,
+            unusable: HashMap::new(),
+            permission_rejections: Vec::new(),
+            primary_checks_cooldown,
             attempts: 0,
             total: 0,
             budget: 0,
@@ -1117,21 +1256,28 @@ impl FallbackEngine {
             startup_reason: None,
             startup_blocked: false,
         };
-        if let Some(current) = engine.model.clone() {
+        if let Some(current) = engine.model() {
             let reason = engine
                 .availability
-                .disabled_by(&engine.backend, &current, unix_seconds())
+                .disabled_by(engine.backend(), current, unix_seconds())
                 .map(|window| Unavailable::TimeWindow(window.to_owned()))
                 .or_else(|| {
-                    ((engine.policy.is_some() || explicit_backends)
-                        && RetryPolicy::is_backend_cooling(&engine.backend, &current))
-                    .then_some(Unavailable::CoolingDown)
+                    if engine.primary_checks_cooldown {
+                        RetryPolicy::backend_cooldown_remaining(engine.backend(), current)
+                            .map(Unavailable::CoolingDown)
+                    } else {
+                        None
+                    }
                 });
             if let Some(reason) = reason {
+                let previous = engine.current_index;
                 engine.startup_reason = Some(reason);
-                if let Some(next) = engine.take_candidate() {
-                    engine.model = Some(next.clone());
-                    engine.startup_switch = Some((current, next));
+                if engine.select_candidate() {
+                    engine.startup_switch = engine.effective[previous]
+                        .model
+                        .as_ref()
+                        .zip(engine.model())
+                        .map(|(from, to)| (from.clone(), to.to_owned()));
                 } else {
                     engine.startup_blocked = true;
                 }
@@ -1141,7 +1287,7 @@ impl FallbackEngine {
         // for every chain entry, its switch and its own `max_retries` retries.
         engine.budget = max_retries
             .saturating_add(1)
-            .saturating_mul(1 + engine.chain.len())
+            .saturating_mul(1 + engine.effective.len() - engine.next_index)
             .saturating_sub(1);
         engine
     }
@@ -1149,16 +1295,16 @@ impl FallbackEngine {
     /// The model reference the next attempt must run with.
     #[must_use]
     pub(crate) fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+        self.effective[self.current_index].model.as_deref()
     }
     pub(crate) fn backend(&self) -> &PromptBackend {
-        &self.backend
+        &self.effective[self.current_index].backend
     }
 
     #[cfg(test)]
     fn sdk(&self) -> Sdk {
-        match self.backend {
-            PromptBackend::Sdk(sdk) => sdk,
+        match self.backend() {
+            PromptBackend::Sdk(sdk) => *sdk,
             PromptBackend::Command(_) => panic!("expected SDK"),
         }
     }
@@ -1177,6 +1323,10 @@ impl FallbackEngine {
     #[must_use]
     pub(crate) fn startup_blocked(&self) -> bool {
         self.startup_blocked
+    }
+
+    pub(crate) fn set_permission_rejections(&mut self, rejections: PermissionRejections) {
+        self.permission_rejections = rejections;
     }
 
     /// Decide what to do after a failed turn. `streamed` reports whether the
@@ -1201,16 +1351,37 @@ impl FallbackEngine {
         failure: Failure<'_>,
         streamed: bool,
     ) -> (RetryAction, Option<RetryClass>) {
+        match failure {
+            Failure::Unstarted(_) => {
+                self.unusable
+                    .insert(self.current_index, "unusable: backend did not start");
+            }
+            Failure::Unusable(_) => {
+                self.unusable
+                    .insert(self.current_index, "unusable model reference");
+            }
+            _ => {}
+        }
         let Some(class) = self.classify(failure) else {
             return (RetryAction::GiveUp, None);
         };
         let message = failure.message();
+        // A Devin worker records each typed prompt limit at receipt, before
+        // teardown. Settlement must not move that hit's deadline.
+        let record_cooldown = !matches!(
+            (self.backend(), failure),
+            (
+                PromptBackend::Sdk(Sdk::Devin),
+                Failure::PromptLimited(_) | Failure::EffectFreeLimit(_)
+            )
+        );
 
         // Nothing was sent, so there is no delay to serve and no budget to
         // spend: the only useful move is the next chain entry.
         if matches!(failure, Failure::Unusable(_)) {
             return (
-                self.switch(class, message).unwrap_or(RetryAction::GiveUp),
+                self.switch(class, message, record_cooldown)
+                    .unwrap_or(RetryAction::GiveUp),
                 Some(class),
             );
         }
@@ -1224,7 +1395,7 @@ impl FallbackEngine {
         if self.max_retries > 0
             && self.switch_after_failure
             && !streamed
-            && let Some(action) = self.switch(class, message)
+            && let Some(action) = self.switch(class, message, record_cooldown)
         {
             return (action, Some(class));
         }
@@ -1232,7 +1403,25 @@ impl FallbackEngine {
         // The refused prompt was already sent: re-sending it to the same model
         // is not part of the opt-in, so without a next candidate it stops here.
         if matches!(failure, Failure::PromptLimited(_)) {
-            return (self.give_up(class), Some(class));
+            return (self.give_up(class, record_cooldown), Some(class));
+        }
+
+        if matches!(failure, Failure::EffectFreeLimit(_)) {
+            if record_cooldown {
+                self.cool_down(class);
+            }
+            let action = if !streamed
+                && self.attempts < self.max_retries
+                && let Some(delay) = self.effect_free_delay(message)
+            {
+                // A skipped candidate may leave cooldown or its time window
+                // while we wait. Recheck only the entries after this model.
+                self.next_index = self.current_index + 1;
+                self.backoff(delay, class)
+            } else {
+                RetryAction::GiveUp
+            };
+            return (action, Some(class));
         }
 
         // Failures reach this path only when no usable fallback can be
@@ -1245,31 +1434,137 @@ impl FallbackEngine {
         ) && self.attempts < self.max_retries
             && let Some(delay) = self.delay_for(message, self.attempts + 1)
         {
-            self.attempts += 1;
-            self.total += 1;
-            return (
-                RetryAction::Backoff {
-                    delay,
-                    class,
-                    attempt: self.total,
-                    of: self.of(),
-                },
-                Some(class),
-            );
+            return (self.backoff(delay, class), Some(class));
         }
 
-        (self.give_up(class), Some(class))
+        (self.give_up(class, record_cooldown), Some(class))
+    }
+
+    fn backoff(&mut self, delay: Duration, class: RetryClass) -> RetryAction {
+        self.attempts += 1;
+        self.total += 1;
+        RetryAction::Backoff {
+            delay,
+            class,
+            attempt: self.total,
+            of: self.of(),
+        }
     }
 
     /// Stop retrying, cooling the current model down when `class` calls for it.
-    fn give_up(&self, class: RetryClass) -> RetryAction {
-        if self.policy.is_some()
-            && class.cools_down()
-            && let Some(model) = self.model.as_deref()
-        {
-            RetryPolicy::start_backend_cooldown(&self.backend, model);
+    fn give_up(&self, class: RetryClass, record_cooldown: bool) -> RetryAction {
+        if record_cooldown {
+            self.cool_down(class);
         }
         RetryAction::GiveUp
+    }
+
+    pub(crate) fn cooldown_applies(&self, class: RetryClass, model: Option<&str>) -> bool {
+        self.policy.is_some() && class.cools_down() && model.is_some_and(|model| !model.is_empty())
+    }
+
+    /// Record a shared cooldown even when replay is blocked by the caller.
+    pub(crate) fn cool_down(&self, class: RetryClass) -> bool {
+        self.cool_candidate(self.backend(), self.model(), class)
+    }
+
+    fn cool_candidate(
+        &self,
+        backend: &PromptBackend,
+        model: Option<&str>,
+        class: RetryClass,
+    ) -> bool {
+        if let Some(model) = model.filter(|model| self.cooldown_applies(class, Some(model))) {
+            RetryPolicy::start_backend_cooldown(backend, model);
+            return true;
+        }
+        false
+    }
+
+    /// List every effective candidate's reason if none are currently usable.
+    pub(crate) fn exhaustion_detail(&self) -> Option<String> {
+        let now = unix_seconds();
+        let mut details = String::new();
+        let mut rejected = self.permission_rejections.iter().peekable();
+        let mut position = 0;
+        let write_model = |details: &mut String, candidate: &ModelCandidate| {
+            if !details.is_empty() {
+                details.push_str(", ");
+            }
+            write!(
+                details,
+                "{} '{}' (",
+                candidate.backend.label(),
+                candidate.model.as_deref().unwrap_or("backend default"),
+            )
+            .ok()
+        };
+        for (index, candidate) in self.effective.iter().enumerate() {
+            while rejected
+                .peek()
+                .is_some_and(|(original, _, _)| *original <= position)
+            {
+                let (_, candidate, reason) = rejected.next()?;
+                write_model(&mut details, candidate)?;
+                write!(details, "{reason})").ok()?;
+                position += 1;
+            }
+            let model = candidate.model.as_deref();
+            let window = model.and_then(|model| {
+                self.availability
+                    .disabled_by(&candidate.backend, model, now)
+            });
+            write_model(&mut details, candidate)?;
+            if let Some(window) = window {
+                write!(details, "disabled during `{window}`)").ok()?;
+            } else if let Some(reason) = self.unusable.get(&index) {
+                write!(details, "{reason})").ok()?;
+            } else {
+                let remaining = model
+                    .filter(|_| index > 0 || self.primary_checks_cooldown)
+                    .and_then(|model| {
+                        RetryPolicy::backend_cooldown_remaining(&candidate.backend, model)
+                    })?;
+                write!(
+                    details,
+                    "cooling down ({}s remaining))",
+                    remaining
+                        .as_secs()
+                        .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                )
+                .ok()?;
+            }
+            position += 1;
+        }
+        for (_, candidate, reason) in rejected {
+            write_model(&mut details, candidate)?;
+            write!(details, "{reason})").ok()?;
+        }
+        Some(details)
+    }
+
+    /// Why an already-proved or legacy refusal stopped rather than replaying.
+    pub(crate) fn limit_stop_reason(&self, failure: Failure<'_>) -> &'static str {
+        match failure {
+            Failure::PromptLimited(_) => "no permitted fallback for an unproven refusal",
+            Failure::EffectFreeLimit(_) if self.attempts >= self.max_retries => {
+                "retry budget exhausted"
+            }
+            Failure::EffectFreeLimit(message) if parse_usage_reset(message).is_none() => {
+                "no usable reset hint"
+            }
+            Failure::EffectFreeLimit(_) => "reset exceeds maximum delay",
+            _ => "no permitted retry",
+        }
+    }
+
+    fn effect_free_delay(&self, message: &str) -> Option<Duration> {
+        let delay = parse_usage_reset(message)?;
+        let max_delay_ms = self.policy.as_ref().map_or_else(
+            || RetryConfig::default().max_delay_ms,
+            |policy| policy.config.max_delay_ms,
+        );
+        (delay <= Duration::from_millis(max_delay_ms)).then_some(delay)
     }
 
     /// Whether the workflow opted into re-sending a Devin prompt refused for a
@@ -1294,6 +1589,12 @@ impl FallbackEngine {
             // The backend tagged this as a limit; context/output exhaustion
             // must not inherit the retryable default. Otherwise classify the
             // provider wording so overloaded errors retain their server label.
+            Failure::EffectFreeLimit(_) => Some(RetryClass::RateLimit),
+            Failure::PromptLimited(_) | Failure::Limited(_)
+                if matches!(self.backend(), PromptBackend::Sdk(Sdk::Devin)) =>
+            {
+                Some(RetryClass::RateLimit)
+            }
             Failure::Limited(message) | Failure::PromptLimited(message) => {
                 classify_limited_message(message)
             }
@@ -1325,16 +1626,22 @@ impl FallbackEngine {
     /// Move to the next usable chain entry, cooling down the model left behind
     /// — except after a [`RetryClass::ClientError`] (see
     /// [`FallbackEngine::next_with_class`]).
-    fn switch(&mut self, class: RetryClass, message: &str) -> Option<RetryAction> {
-        let previous = self.backend.clone();
-        let to = self.take_candidate()?;
-        let from = self.model.replace(to.clone());
-        if self.policy.is_some()
-            && class.cools_down()
-            && let Some(previous_model) = from.as_deref()
-        {
-            RetryPolicy::start_backend_cooldown(&previous, previous_model);
+    fn switch(
+        &mut self,
+        class: RetryClass,
+        message: &str,
+        record_cooldown: bool,
+    ) -> Option<RetryAction> {
+        let previous = self.current_index;
+        if !self.select_candidate() {
+            return None;
         }
+        let previous = &self.effective[previous];
+        if record_cooldown {
+            self.cool_candidate(&previous.backend, previous.model.as_deref(), class);
+        }
+        let from = previous.model.clone();
+        let to = self.model()?.to_owned();
         self.attempts = 0;
         self.total += 1;
         Some(RetryAction::Switch {
@@ -1347,22 +1654,24 @@ impl FallbackEngine {
     }
 
     /// Next chain entry that is neither disabled nor cooling down.
-    fn take_candidate(&mut self) -> Option<String> {
-        while let Some(candidate) = self.chain.pop_front() {
-            let Some(model) = candidate.model else {
+    fn select_candidate(&mut self) -> bool {
+        while let Some(candidate) = self.effective.get(self.next_index) {
+            let index = self.next_index;
+            self.next_index += 1;
+            let Some(model) = candidate.model.as_deref() else {
                 continue;
             };
-            if !RetryPolicy::is_backend_cooling(&candidate.backend, &model)
+            if !RetryPolicy::is_backend_cooling(&candidate.backend, model)
                 && self
                     .availability
-                    .disabled_by(&candidate.backend, &model, unix_seconds())
+                    .disabled_by(&candidate.backend, model, unix_seconds())
                     .is_none()
             {
-                self.backend = candidate.backend;
-                return Some(model);
+                self.current_index = index;
+                return true;
             }
         }
-        None
+        false
     }
 
     /// Notice denominator: the run's retry budget, never below the retries
@@ -1917,6 +2226,35 @@ mod tests {
     }
 
     #[test]
+    fn real_world_429_shapes_are_rate_limits() {
+        // Shapes observed in provider and harness output; each must classify
+        // as a rate limit, while delay numerals in the same text must not.
+        for text in [
+            "HTTP 429 Too Many Requests",
+            "error code: 429",
+            "status=429",
+            r#"{"code":429, "message":"slow down"}"#,
+            "API Error: 429 rate limit exceeded",
+            "upstream returned 429",
+            "error: 429",
+        ] {
+            assert!(
+                names_rate_limit(text) || classify_retryable(text) == Some(RetryClass::RateLimit),
+                "for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reset_duration_is_not_a_status_code() {
+        assert!(!is_auth_failure("HTTP status 429; retry-after: 401"));
+        assert!(names_rate_limit("HTTP status 429; retry-after: 401"));
+        assert!(!names_rate_limit(
+            "error: unavailable, reset in 429 seconds"
+        ));
+    }
+
+    #[test]
     fn retry_after_hint_is_parsed_and_clamped_to_a_minute() {
         assert_eq!(
             parse_retry_after("429; retry-after: 12"),
@@ -2073,6 +2411,34 @@ mod tests {
             disabled.next_with_class(limit, false).0,
             RetryAction::GiveUp
         );
+    }
+
+    #[test]
+    fn devin_minute_reset_backoff_uses_full_duration() {
+        let mut engine = FallbackEngine::from_candidates(
+            ModelAvailability::default(),
+            Some(Arc::new(RetryPolicy::new(crate::config::RetryConfig {
+                max_delay_ms: 120_000,
+                ..Default::default()
+            }))),
+            Sdk::Devin.into(),
+            &[ModelCandidate {
+                backend: Sdk::Devin.into(),
+                model: Some("test-devin-minute-reset".into()),
+            }],
+            1,
+            false,
+        );
+        let (action, _) = engine.next_with_class(
+            Failure::EffectFreeLimit(
+                "Reached free model rate limit. Your limit will reset in 2 minutes.",
+            ),
+            false,
+        );
+        let RetryAction::Backoff { delay, .. } = action else {
+            panic!("unexpected action: {action:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(120));
     }
 
     #[test]
@@ -2426,6 +2792,31 @@ mod tests {
                 "test-missing/spare".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn a_rerouted_subscription_refusal_is_a_missing_model() {
+        // jcode silently forwards a spent `openai` subscription to Copilot,
+        // which answers `unsupported_api_for_model` for the *requested* model.
+        // Cruise cannot wait out a quota it cannot see, so the refusal must
+        // send the chain onward like any other missing model.
+        for (message, expected) in [
+            (
+                concat!(
+                    "Internal: Copilot API error (HTTP 400 Bad Request): ",
+                    "{\"error\":{\"message\":\"model \\\"gpt-6.2-sol\\\" ",
+                    "is not accessible via the /chat/completions endpoint\",",
+                    "\"code\":\"unsupported_api_for_model\"}}"
+                ),
+                Some(RetryClass::ModelMissing),
+            ),
+            (
+                "HTTP 429 Too Many Requests: upstream quota",
+                Some(RetryClass::RateLimit),
+            ),
+        ] {
+            assert_eq!(classify_retryable(message), expected, "for {message}");
+        }
     }
 
     #[test]

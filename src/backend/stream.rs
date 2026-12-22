@@ -28,6 +28,14 @@ impl std::fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
+/// Evidence from Devin after a quiet prompt was refused. The executor still
+/// has to verify that the request was fresh and the worktree did not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevinRefusal {
+    ZeroEffectReport,
+    CleanupFailed,
+}
+
 /// One event from a running prompt.
 #[derive(Debug)]
 pub enum StreamChunk {
@@ -59,6 +67,9 @@ pub enum StreamChunk {
     /// limit before reporting any turn activity. The prompt was sent; this is
     /// not evidence that it did not run (see `retry.devin_prompt_limit_resend`).
     PromptLimit(LimitError),
+    /// A quiet Devin refusal with a zero-effect report and confirmed shutdown,
+    /// or with failed shutdown (which also disables legacy opt-in replay).
+    DevinLimit(LimitError, DevinRefusal),
     /// Any other error (provider error, transport error, ...) -- stringified.
     Error(String),
 }
@@ -116,8 +127,8 @@ pub(crate) enum ChunkOutcome {
     },
     /// No prompt was sent and cleanup completed.
     Unstarted(String),
-    /// [`StreamChunk::PromptLimit`]: a sent prompt refused for a usage limit.
-    PromptLimited(String),
+    /// A quiet Devin refusal, optionally carrying evidence from host teardown.
+    DevinLimited(String, Option<DevinRefusal>),
     /// The run failed with a non-limit error.
     Failed {
         message: String,
@@ -208,7 +219,10 @@ impl ChunkReducer {
                 message: e.to_string(),
                 session: self.session.take(),
             }),
-            StreamChunk::PromptLimit(e) => Some(ChunkOutcome::PromptLimited(e.to_string())),
+            StreamChunk::PromptLimit(e) => Some(ChunkOutcome::DevinLimited(e.to_string(), None)),
+            StreamChunk::DevinLimit(e, refusal) => {
+                Some(ChunkOutcome::DevinLimited(e.to_string(), Some(refusal)))
+            }
             StreamChunk::Error(msg) => Some(ChunkOutcome::Failed {
                 message: msg,
                 session: self.session.take(),

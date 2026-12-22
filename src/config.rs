@@ -932,14 +932,13 @@ fn default_max_delay_ms() -> u64 {
     300_000
 }
 
-/// How the jcode SDK handles retryable failures (rate limit, 4xx other than
-/// 429, 5xx, and network failures).
+/// How SDK backends handle retryable failures and choose fallback models.
 ///
-/// Opt-in: declaring `retry:`, or using a workflow-level model array with
-/// fallback entries, enables the fallback engine in [`crate::retry`]. The
-/// number of retries stays the existing
-/// `--rate-limit-retries` / [`WorkflowConfig::max_retries`] budget; this block
-/// only decides how long to wait and which model to move to.
+/// Declaring `retry:`, or using a workflow-level model array with fallback
+/// entries, enables retry policy in [`crate::retry`]. The budget for prompt
+/// retries comes from `--rate-limit-retries`; [`WorkflowConfig::max_retries`]
+/// is the separate workflow loop limit. Devin can retry a proven effect-free
+/// refusal on the same model without a policy, using the default delay cap.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RetryConfig {
@@ -948,28 +947,32 @@ pub struct RetryConfig {
     #[serde(default = "default_base_delay_ms")]
     pub base_delay_ms: u64,
 
-    /// Longest delay cruise will wait before a retry. The computed backoff is
-    /// already capped at 8s, so this only binds a server `Retry-After` hint: a
-    /// hinted delay above it moves the run to its next fallback model, or fails
-    /// the step when there is none.
+    /// Longest delay Cruise will wait before a retry under this policy.
+    /// Jcode compares its computed backoff or clamped `Retry-After` to this
+    /// cap. Devin compares the full explicit reset delay without clamping
+    /// or substituting backoff, and waits only when no permitted fallback
+    /// is usable for a proven effect-free refusal.
     #[serde(default = "default_max_delay_ms")]
     pub max_delay_ms: u64,
 
-    /// Whether a retryable failure may switch to a fallback model.
+    /// Whether a retryable failure may switch to a fallback model. This does
+    /// not disable same-model retries or startup filtering on windows and
+    /// cooldowns. Jcode-only arrays retain their legacy auto-enable behavior.
     #[serde(default = "default_true")]
     pub model_fallback: bool,
 
-    /// Devin ACP only, default off: when Devin answers the `session/prompt`
-    /// of a fresh session with a usage limit before any observed turn
-    /// activity, send the same prompt to the next fallback candidate. The
-    /// prompt was already sent and may have run without any notification, so
-    /// enabling this accepts that the request can execute twice.
+    /// Devin ACP only, default off: allow switching after an unproven quiet
+    /// usage-limit refusal in a fresh session with an unchanged working tree
+    /// and a reaped process. The prompt may have run silently, so enabling
+    /// this accepts possible duplicate execution. Proven effect-free refusals
+    /// do not require this opt-in, which never allows a same-model resend.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub devin_prompt_limit_resend: bool,
 
-    /// Fallback chains keyed by `provider/model`, `provider/*`, or `default`,
-    /// each listing the model references to try next. A `provider/*` entry
-    /// keeps the failing model id and swaps only the provider.
+    /// Fallback chains keyed by `provider/model`, `provider/*`, a bare model
+    /// name, or `default`, each listing the model references to try next.
+    /// A `provider/*` entry keeps the failing model id and swaps only the
+    /// provider.
     #[serde(default)]
     pub fallback_chains: HashMap<String, Vec<String>>,
 }
@@ -1129,7 +1132,8 @@ impl WorkflowConfig {
         serde_yaml::from_str(yaml)
     }
 
-    /// Derive fallback policy for arrays without overriding an explicit mixed-list policy.
+    /// Derive fallback policy for arrays, keeping the explicit policy for
+    /// ordered command lists and lists that can dispatch to Devin.
     fn resolve_model_fallbacks(&mut self) {
         let model_specs = [
             self.model.as_ref(),
@@ -1147,8 +1151,13 @@ impl WorkflowConfig {
         let has_ordered_commands = model_specs[..2].iter().flatten().any(|spec| {
             spec.uses_candidate_backends(base_is_command) && spec.includes_command(base_is_command)
         });
+        let executor = crate::executor::Executor::new(self.sdk.as_deref(), &self.command);
+        let has_devin = model_specs
+            .into_iter()
+            .flatten()
+            .any(|spec| executor.step_includes_devin(None, Some(spec)));
         let retry = self.retry.get_or_insert_with(RetryConfig::default);
-        if !has_ordered_commands {
+        if !has_ordered_commands && !has_devin {
             retry.model_fallback = true;
         }
     }

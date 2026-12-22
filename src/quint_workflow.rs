@@ -287,6 +287,7 @@ pub(crate) struct Agent<'a> {
     pub(crate) token: &'a CancellationToken,
     pub(crate) session: &'a str,
     pub(crate) retries: usize,
+    pub(crate) on_log: &'a crate::step::command::StepLogCallback<'a>,
 }
 
 impl Agent<'_> {
@@ -315,6 +316,10 @@ impl Agent<'_> {
         let result = {
             let env = guard.as_ref().map_or(&workflow.env, |guard| guard.env());
             let token = self.token.child_token();
+            let on_notice = |message: &str| {
+                crate::status_eprintln!("  {}", console::style(message).dim());
+                (self.on_log)("info", message);
+            };
             let run = executor.run_with_jcode_access(
                 PromptRun {
                     usage: Some(crate::usage::UsageScope {
@@ -328,7 +333,7 @@ impl Agent<'_> {
                     max_retries: self.retries,
                     env,
                     mcp_servers: &mcp_servers,
-                    on_notice: None,
+                    on_notice: Some(&on_notice),
                     cancel_token: Some(&token),
                     working_dir: Some(self.workspace),
                     stream: None,
@@ -415,6 +420,170 @@ impl Agent<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn draft_logs_model_notice_without_changing_candidate() -> Result<()> {
+        let _lock = crate::test_support::lock_process();
+        let root = tempfile::tempdir()?;
+        let source = "module model { val ready = true }";
+        let command = root.path().join("draft");
+        crate::test_support::write_executable_script(
+            &command,
+            &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '```quint' '{source}' '```'\n"),
+        );
+        let config = crate::config::WorkflowConfig::from_yaml(&format!(
+            "command: [{}]\nmodel: quint-draft-fixture\nsteps:\n  main:\n    command: 'true'\n",
+            command.display()
+        ))
+        .map_err(|err| error(err.to_string()))?;
+        let workflow = crate::workflow::compile(config)?;
+        let execution = uuid::Uuid::new_v4().to_string();
+        let files = Files::new(root.path(), Some(&execution))?;
+        let mut vars = crate::variable::VariableStore::new("Draft a model".into());
+        vars.set_named_file(crate::session::PLAN_VAR, root.path().join("plan.md"));
+        let logs = std::sync::Mutex::new(Vec::new());
+        let on_log = |stream: &str, text: &str| {
+            logs.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((stream.to_owned(), text.to_owned()));
+        };
+        let token = CancellationToken::new();
+        let agent = Agent {
+            workflow: &workflow,
+            workspace: root.path(),
+            token: &token,
+            session: &execution,
+            retries: 0,
+            on_log: &on_log,
+        };
+
+        let status = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_output = std::sync::Arc::clone(&status);
+        crate::console_mode::scope_status_sink(
+            std::sync::Arc::new(move |text: &str| {
+                status_output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(text.to_owned());
+            }),
+            agent.draft(&vars, &files, None),
+        )
+        .await?;
+
+        let logs = logs
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            logs,
+            [("info".to_owned(), "Model: quint-draft-fixture".to_owned())]
+        );
+        let status = status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            status
+                .iter()
+                .filter(|text| text.contains(logs[0].1.as_str()))
+                .count(),
+            1
+        );
+        assert_eq!(files.prior_candidate().trim(), source);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_turn_routes_effect_free_devin_fallback_notice_once() -> Result<()> {
+        use crate::test_support::fake_acp;
+        use std::sync::{Arc, Mutex};
+
+        let _lock = crate::test_support::lock_process();
+        let root = tempfile::tempdir()?;
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        crate::test_support::init_git_repo(&repo);
+        let stub = fake_acp::write_devin_stub(
+            root.path(),
+            &std::env::current_exe()?,
+            "backend::devin::tests::fake_devin_agent",
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let primary = format!("quint-{id}");
+        let mut config = crate::config::WorkflowConfig::from_yaml(&format!(
+            "model:\n  - {{model: {primary}, sdk: devin}}\n  - {{model: quint-spare, command: [/bin/sh, -c, /bin/cat, '{{model}}']}}\nsteps:\n  main:\n    command: 'true'\n"
+        ))
+        .map_err(|err| error(err.to_string()))?;
+        let frames = root.path().join("frames.jsonl");
+        let mut scenario = fake_acp::observed_usage_limit("Your limit will reset in 36 seconds.");
+        scenario["sessionModel"] = serde_json::json!(primary);
+        config
+            .env
+            .insert(fake_acp::SCENARIO_ENV.into(), scenario.to_string());
+        config
+            .env
+            .insert(fake_acp::LOG_ENV.into(), frames.display().to_string());
+        let workflow = crate::workflow::compile(config)?;
+        let log = root.path().join("run.log");
+        let logger = crate::session::SessionLogger::new(log.clone());
+        let on_log = |stream: &str, text: &str| logger.write(&format!("[{stream}] {text}"));
+        let token = CancellationToken::new();
+        let agent = Agent {
+            workflow: &workflow,
+            workspace: &repo,
+            token: &token,
+            session: &id,
+            retries: 1,
+            on_log: &on_log,
+        };
+        let status = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&status);
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            crate::executor::DEVIN_TEST_BINARY.scope(
+                stub,
+                crate::console_mode::scope_status_sink(
+                    Arc::new(move |text: &str| {
+                        captured
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(text.to_owned());
+                    }),
+                    crate::retry::with_active_policy(
+                        crate::retry::policy_for_config(
+                            Some(crate::config::RetryConfig::default()),
+                        ),
+                        agent.run("fixture final report", "quint-final", false, Vec::new()),
+                    ),
+                ),
+            ),
+        )
+        .await
+        .map_err(|_| error("scripted Quint turn timed out"))??;
+        assert!(output.contains("fixture final report"), "{output}");
+        assert_eq!(
+            fake_acp::methods(&frames)
+                .iter()
+                .filter(|method| method.as_str() == "session/prompt")
+                .count(),
+            1
+        );
+        let persisted = std::fs::read_to_string(log)?;
+        let attached = status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n");
+        for notice in [
+            &format!("Model: {primary}"),
+            "Model: quint-spare",
+            "Fallback:",
+            "provider reset in 36s",
+        ] {
+            assert_eq!(persisted.matches(notice).count(), 1, "{persisted}");
+            assert_eq!(attached.matches(notice).count(), 1, "{attached}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn formal_mode_cannot_change_until_reset() -> std::result::Result<(), Box<dyn std::error::Error>>

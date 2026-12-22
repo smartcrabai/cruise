@@ -2039,7 +2039,11 @@ pub(crate) async fn run_prompt_step(
                 Err(_elapsed) => {
                     prompt_cancel_token.cancel();
                     let result = run_future.await;
-                    if advisor && result.as_ref().is_err_and(is_read_only_guard_error) {
+                    if result
+                        .as_ref()
+                        .is_err_and(CruiseError::prompt_replay_blocked)
+                        || (advisor && result.as_ref().is_err_and(is_read_only_guard_error))
+                    {
                         result
                     } else if advisor && cancel_token.is_some_and(CancellationToken::is_cancelled) {
                         Err(CruiseError::Interrupted)
@@ -6640,6 +6644,46 @@ steps:
         assert!(
             msg.contains("loop protection"),
             "expected loop protection after retries, got: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_step_timeout_preserves_replay_barrier_across_the_graph_deadline() {
+        // A candidate-object command prompt that provably started (it wrote a
+        // marker) must never be re-dispatched after the step timeout, even
+        // with `if.fail.retry`: the drained replay barrier beats the timeout
+        // conversion, and the engine aborts instead of looping.
+        let dir = tempfile::TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let marker = dir.path().join("marker");
+        let yaml = format!(
+            "model:\n  - {{model: timeout-primary, command: [/bin/sh, -c, 'printf x >> \"{marker}\"; sleep 30']}}\nsteps:\n  slow:\n    prompt: do it\n    timeout: \"1\"\n    if:\n      fail:\n        retry: true\n  done:\n    command: \"echo done\"\n",
+            marker = marker.display()
+        );
+        let result = run_config_inner(
+            &yaml,
+            "",
+            None,
+            dir.path().to_path_buf(),
+            3,
+            0,
+            None,
+            None,
+            &NoOpOptionHandler,
+            &[],
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("a replay-blocked timeout must not complete the workflow")
+        };
+        assert!(
+            error.prompt_replay_blocked(),
+            "timeout conversion dropped the replay barrier: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&marker).unwrap_or_default().len(),
+            1,
+            "the started prompt was dispatched again: {error}"
         );
     }
 

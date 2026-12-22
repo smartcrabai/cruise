@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use self::bridge::{ToolBridge, ToolSet};
 use self::rpc::{Connection, Incoming, METHOD_NOT_FOUND, RpcError};
-use crate::backend::stream::{LimitError, StreamChunk};
+use crate::backend::stream::{DevinRefusal, LimitError, StreamChunk};
 use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::config::{McpServers, PermissionMode};
@@ -150,18 +150,34 @@ pub(crate) fn resolve_binary(
         })
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_DEVIN_REAP: Arc<std::sync::atomic::AtomicBool>;
+}
+
 /// Run one attempt on a dedicated thread. The zero-capacity channel ensures the
 /// session id reaches the caller before a tool handler can block on the user.
 pub(crate) fn stream_agent(
     config: DevinRunnerConfig,
     prompt: String,
+    cooldown_model: Option<String>,
 ) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
     let (tx, rx) = sync_channel(0);
+    #[cfg(test)]
+    let fail_reap = FAIL_DEVIN_REAP.try_with(Arc::clone).ok();
     match std::thread::Builder::new()
         .name("cruise-devin".into())
         .spawn(move || {
-            let (terminal, finished) = run_attempt(&config, &prompt, &tx);
-            // Report the result first; tearing Devin down can take seconds.
+            let (terminal, finished) = run_attempt(
+                &config,
+                &prompt,
+                &tx,
+                cooldown_model.as_deref(),
+                #[cfg(test)]
+                fail_reap.as_deref(),
+            );
+            // Close replayable refusals before reporting them. Other results
+            // can be delivered first because teardown can take seconds.
             let _ = tx.send(terminal);
             if let Some(host) = finished {
                 host.close();
@@ -212,6 +228,8 @@ fn run_attempt(
     config: &DevinRunnerConfig,
     prompt: &str,
     tx: &SyncSender<StreamChunk>,
+    cooldown_model: Option<&str>,
+    #[cfg(test)] fail_reap: Option<&std::sync::atomic::AtomicBool>,
 ) -> (StreamChunk, Option<Host>) {
     let held = config.resume_session_id.as_deref().and_then(take_host);
     let mut host = match held {
@@ -233,7 +251,39 @@ fn run_attempt(
             }
         }
     };
-    match host.run_turn(config, prompt, tx) {
+    let bridge_calls_before = host.bridge.as_ref().map(ToolBridge::tool_calls);
+    let mut activity = TurnActivity::default();
+    let result = host.run_turn(config, prompt, tx, bridge_calls_before, &mut activity);
+    if matches!(
+        &result,
+        Ok((StreamChunk::Limit(_) | StreamChunk::PromptLimit(_), _))
+    ) && let Some(model) = cooldown_model
+    {
+        crate::retry::RetryPolicy::start_backend_cooldown(
+            &crate::model_selection::Sdk::Devin.into(),
+            model,
+        );
+    }
+    match result {
+        Ok((StreamChunk::PromptLimit(limit), _)) => {
+            // Both the proof and the legacy opt-in require the old host to
+            // be gone before the executor can start another attempt.
+            let (closed, bridge_calls_after) = host.close_observing(
+                Some(&mut activity),
+                #[cfg(test)]
+                fail_reap,
+            );
+            let chunk = if activity.observed || bridge_calls_after != bridge_calls_before {
+                StreamChunk::Limit(limit)
+            } else if !closed {
+                StreamChunk::DevinLimit(limit, DevinRefusal::CleanupFailed)
+            } else if activity.zero_effect_report == Some(true) {
+                StreamChunk::DevinLimit(limit, DevinRefusal::ZeroEffectReport)
+            } else {
+                StreamChunk::PromptLimit(limit)
+            };
+            (chunk, None)
+        }
         Ok((chunk, true)) if config.keep_session => {
             park(host);
             (chunk, None)
@@ -252,6 +302,44 @@ enum Launch {
     Unstarted(String),
     Failed(String),
     Interrupted,
+}
+
+#[derive(Default)]
+struct TurnActivity {
+    observed: bool,
+    zero_effect_report: Option<bool>,
+}
+
+impl TurnActivity {
+    fn observe_stop(&mut self, active_session: &str, report: &rpc::StopReport) {
+        // Preserve an activity signal even if the peer mis-scoped its report.
+        self.observed |= report.counts.contains(&Some(false));
+        if report.session_id.as_deref() == Some(active_session) {
+            self.zero_effect_report =
+                Some(self.zero_effect_report != Some(false) && report.counts == [Some(true); 3]);
+        }
+    }
+
+    fn observe_notification(&mut self, method: &str, params: &Value) {
+        match method {
+            "session/update" => {
+                self.observed |= !matches!(
+                    params["update"]["sessionUpdate"].as_str(),
+                    Some(
+                        "usage_update"
+                            | "config_option_update"
+                            | "session_info_update"
+                            | "available_commands_update"
+                    )
+                );
+            }
+            "_cognition.ai/connection_retry"
+            | "_cognition.ai/turn_stats"
+            | "_cognition.ai/output"
+            | "_cognition.ai/mcp/serversChanged" => {}
+            _ => self.observed = true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -325,6 +413,14 @@ struct Host {
     last_used: Instant,
 }
 
+impl DevinRunnerConfig {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
 impl Host {
     fn launch(config: &DevinRunnerConfig) -> std::result::Result<Self, Launch> {
         let config_dir = private_dir().map_err(|error| {
@@ -363,6 +459,10 @@ impl Host {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if config.is_cancelled() {
+            remove_dir(&config_dir);
+            return Err(Launch::Interrupted);
+        }
         let mut child = match command.group_spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -623,7 +723,13 @@ impl Host {
                 }
                 // Other handshake updates (including `session/load` history
                 // replay) are not output of the coming turn.
-                None | Some(Incoming::Notification { .. } | Incoming::Response { .. }) => {}
+                None
+                | Some(
+                    Incoming::Notification { .. }
+                    | Incoming::StopReport(_)
+                    | Incoming::Response { .. }
+                    | Incoming::Unknown,
+                ) => {}
             }
         }
     }
@@ -664,6 +770,8 @@ impl Host {
         config: &DevinRunnerConfig,
         prompt: &str,
         tx: &SyncSender<StreamChunk>,
+        bridge_calls_before: Option<usize>,
+        activity: &mut TurnActivity,
     ) -> std::result::Result<(StreamChunk, bool), String> {
         self.tools
             .write()
@@ -704,8 +812,6 @@ impl Host {
         // Absence proves nothing about what Devin did; it only rules out a
         // refusal after activity Cruise already saw. A cost increase proves
         // the model spent tokens on this prompt, so it is never quiet either.
-        let mut activity = false;
-        let bridge_calls = self.bridge.as_ref().map(ToolBridge::tool_calls);
         loop {
             if cancel_deadline.is_none()
                 && (violation.is_some()
@@ -733,11 +839,16 @@ impl Host {
                     let response = match result {
                         Ok(response) => response,
                         Err(error) => {
-                            let quiet = !activity
+                            let quiet = !activity.observed
                                 && cancel_deadline.is_none()
+                                && !config
+                                    .cancel
+                                    .as_ref()
+                                    .is_some_and(CancellationToken::is_cancelled)
                                 && config.resume_session_id.is_none()
                                 && self.cost_usd == cost_before
-                                && self.bridge.as_ref().map(ToolBridge::tool_calls) == bridge_calls;
+                                && self.bridge.as_ref().map(ToolBridge::tool_calls)
+                                    == bridge_calls_before;
                             return Ok((prompt_error(&error, quiet), false));
                         }
                     };
@@ -766,19 +877,14 @@ impl Host {
                         ),
                     });
                 }
-                Incoming::Response { .. } => {}
+                Incoming::Response { .. } | Incoming::Unknown => activity.observed = true,
+                Incoming::StopReport(report) => activity.observe_stop(&self.session_id, &report),
                 Incoming::Notification { method, params } => {
+                    activity.observe_notification(&method, &params);
                     if method != "session/update" {
-                        activity = true;
                         continue;
                     }
                     let update = &params["update"];
-                    if !matches!(
-                        update["sessionUpdate"].as_str(),
-                        Some("usage_update" | "config_option_update")
-                    ) {
-                        activity = true;
-                    }
                     match update["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") => {
                             if update["content"]["type"] == "text"
@@ -812,12 +918,15 @@ impl Host {
                                 observed_tool_calls.remove(id);
                             }
                         }
-                        Some("usage_update" | "config_option_update") => self.track_update(update),
+                        Some("usage_update" | "config_option_update") => {
+                            self.track_update(update);
+                            activity.observed |= self.cost_usd != cost_before;
+                        }
                         _ => {}
                     }
                 }
                 Incoming::Request { id, method, params } => {
-                    activity = true;
+                    activity.observed = true;
                     let reply = if method == "session/request_permission" {
                         let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
                         let requested = &params["toolCall"];
@@ -864,7 +973,22 @@ impl Host {
     }
 
     /// Orderly shutdown: `session/close` when advertised, then EOF, then kill.
-    fn close(mut self) {
+    fn close(self) {
+        self.close_observing(
+            None,
+            #[cfg(test)]
+            None,
+        );
+    }
+
+    /// Return whether shutdown and reaping succeeded and the final tool count.
+    fn close_observing(
+        mut self,
+        mut activity: Option<&mut TurnActivity>,
+        #[cfg(test)] fail_reap: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (bool, Option<usize>) {
+        let cost_before = self.cost_usd;
+        let mut closed = !self.caps.close;
         if self.caps.close
             && let Ok(id) = self
                 .conn
@@ -873,21 +997,103 @@ impl Host {
             let deadline = Instant::now() + CLOSE_TIMEOUT;
             while Instant::now() < deadline {
                 match self.conn.recv_timeout(POLL) {
-                    Some(Incoming::Response { id: got, .. }) if got == id => break,
+                    Some(Incoming::Response { id: got, result }) if got == id => {
+                        closed = result.is_ok();
+                        break;
+                    }
                     Some(Incoming::Closed) => break,
-                    _ => {}
+                    Some(message) => {
+                        if let Some(activity) = activity.as_deref_mut() {
+                            self.observe_closing_frame(message, activity, cost_before);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
-        self.conn.close_output();
+        closed &= self.conn.close_output().is_ok();
+        #[cfg(test)]
+        let fail_reap = fail_reap.filter(|_| self.caps.close && closed);
         let deadline = Instant::now() + CLOSE_TIMEOUT;
+        let mut reaped = false;
         while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            #[cfg(test)]
+            if fail_reap.is_some() {
                 break;
             }
-            std::thread::sleep(POLL);
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(POLL),
+                Err(_) => break,
+            }
         }
-        self.kill();
+        // Still stop any MCP descendants. ESRCH is expected on Unix if the
+        // reaped host was the last member of the group.
+        let killed = match self.child.kill() {
+            Ok(()) => true,
+            #[cfg(unix)]
+            Err(error) if reaped && error.raw_os_error() == Some(libc::ESRCH) => true,
+            Err(_) => false,
+        };
+        let reaped = reaped
+            || (killed && {
+                let status = self.child.wait();
+                #[cfg(test)]
+                let status = status.and_then(|status| {
+                    if let Some(reached_wait) = fail_reap {
+                        // The fixture child is already reaped. Only the confirmation fails.
+                        reached_wait.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err(std::io::Error::other("injected Devin child wait failure"));
+                    }
+                    Ok(status)
+                });
+                status.is_ok()
+            });
+        if closed
+            && killed
+            && reaped
+            && let Some(activity) = activity
+        {
+            // A response and child exit do not mean all queued frames were read.
+            let deadline = Instant::now() + CLOSE_TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.conn.recv_timeout(remaining) {
+                    Some(Incoming::Closed) => break,
+                    Some(message) if !remaining.is_zero() => {
+                        self.observe_closing_frame(message, activity, cost_before);
+                    }
+                    _ => {
+                        closed = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let bridge_calls = self.release_resources();
+        (closed && killed && reaped, bridge_calls)
+    }
+
+    fn observe_closing_frame(
+        &mut self,
+        message: Incoming,
+        activity: &mut TurnActivity,
+        cost_before: Option<f64>,
+    ) {
+        match message {
+            Incoming::StopReport(report) => activity.observe_stop(&self.session_id, &report),
+            Incoming::Notification { method, params } => {
+                activity.observe_notification(&method, &params);
+                if method == "session/update" {
+                    self.track_update(&params["update"]);
+                    activity.observed |= self.cost_usd != cost_before;
+                }
+            }
+            _ => activity.observed = true,
+        }
     }
 
     /// Tear down after a failed handshake: a session this process created is
@@ -917,10 +1123,13 @@ impl Host {
     fn kill(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(bridge) = self.bridge.take() {
-            bridge.stop();
-        }
+        self.release_resources();
+    }
+
+    fn release_resources(&mut self) -> Option<usize> {
+        let bridge_calls = self.bridge.take().map(ToolBridge::stop);
         remove_dir(&self.config_dir);
+        bridge_calls
     }
 }
 
@@ -996,7 +1205,7 @@ fn prompt_error(error: &RpcError, quiet: bool) -> StreamChunk {
         return StreamChunk::Error(AUTH_HINT.to_owned());
     }
     let detail = error.to_string();
-    if crate::retry::classify_retryable(&detail) == Some(crate::retry::RetryClass::RateLimit) {
+    if crate::retry::names_rate_limit(&error.message) {
         let limit = LimitError {
             provider: "devin".to_owned(),
             detail,

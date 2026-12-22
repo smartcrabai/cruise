@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- Let Devin ACP switch to a permitted fallback after a proven effect-free usage-limit refusal. If it cannot switch, it retries the same model only after the full explicit positive reset delay, within the configured maximum and retry budget. Unproven quiet refusals with an unchanged tree and reaped process still require the default-off opt-in and can only switch models. With a retry policy, named models that hit a classified rate limit enter a shared 30-minute cooldown even when replay is blocked, without gating ordinary scalars that have no retry policy. Run notices explain the switch, wait, or stop and list candidate unavailability on exhaustion without replacing the last failure.
 - Decide Devin ACP permission requests from the full `tool_call` update when Devin redacts the request to its id, so allowed shell commands such as test and browser runners are no longer rejected as unidentifiable while denied Git commands remain rejected.
 - Preserve the New Session selection history if it cannot be read or parsed, and keep selections from concurrent updates.
 - Put failing GitHub commit statuses and other apps' check runs (external CI) in the after-PR CI evidence as `External` checks with their name, state, description, and URL. Previously the evidence listed no check, so CI repair answered `wait` and the run stopped with `CI remains unresolved` even when the description named an in-scope fix. External checks are never retried, and a `wait` now names them.

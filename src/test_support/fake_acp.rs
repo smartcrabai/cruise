@@ -16,7 +16,16 @@
 //! `chunks`, `usage`, `costUsd`, `stopReason`, `promptError`,
 //! `promptErrorAfterTurn` (send `promptError` after permissions, tool calls
 //! and chunks instead of at once), `costBeforeError` (a `usage_update` with
-//! that USD cost sent before `promptError`), `modeEscape`,
+//! that USD cost sent before `promptError`), `promptFrames` (wire frames sent
+//! before the prompt reply), `promptFile` (a path in the agent's working
+//! directory to write before replying), `promptChmod` (toggle its owner execute bit),
+//! `promptSymlink` (replace `[link, target]`), `promptCorruptIndex` (damage the test index),
+//! `refuseOnce` (only the first prompt
+//! in the shared log gets `promptError`), `chunksAfterRefusal` (text emitted
+//! on a successful retry), `closeGate` (wait for this file before replying),
+//! `beforeCloseFrames` (send before close acknowledgment),
+//! `closeError` (RPC error when closing), `afterCloseFrames`
+//! (wire frames after the close reply), `modeEscape`,
 //! `hang`, `ignoreCancel`, `exitMidPrompt`, `configOptions` (returned verbatim
 //! from session setup), `configUpdate` (sent as `config_option_update` while
 //! answering `session/set_mode`), `mcpSequence` (MCP client steps run on
@@ -30,6 +39,46 @@ use serde_json::{Value, json};
 
 pub const SCENARIO_ENV: &str = "CRUISE_FAKE_ACP";
 pub const LOG_ENV: &str = "CRUISE_FAKE_ACP_LOG";
+
+/// Usage-limit refusal observed from Devin 3000.17.27, with a configurable
+/// reset hint. The peer's reporting frames precede the JSON-RPC error.
+#[must_use]
+pub fn observed_usage_limit(reset_hint: &str) -> Value {
+    let detail = format!(
+        "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. {reset_hint}"
+    );
+    let update = |update: Value| {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-1", "update": update,
+        }})
+    };
+    let retry = |attempt: u32, max_attempts: u32, stream: bool| {
+        json!({"jsonrpc": "2.0", "method": "_cognition.ai/connection_retry", "params": {
+            "sessionId": "sess-1", "attempt": attempt, "maxAttempts": max_attempts,
+            "isStreamRetry": stream,
+        }})
+    };
+    json!({
+        "close": true,
+        "promptErrorAfterTurn": true,
+        "promptFrames": [
+            update(json!({"sessionUpdate": "session_info_update", "title": "New session"})),
+            update(json!({"sessionUpdate": "session_info_update", "_meta": {"cognition.ai/daemon/sessionStatus": "running"}})),
+            update(json!({"sessionUpdate": "session_info_update", "title": "Fixture prompt"})),
+            retry(0, 0, true), retry(1, 3, false), retry(2, 3, false),
+            {"jsonrpc": "2.0", "method": "_cognition.ai/turn_stats", "params": {
+                "sessionId": "sess-1", "turnClientMessageId": "fixture-turn",
+            }},
+            {"jsonrpc": "2.0", "method": "_cognition.ai/agent_stopped", "params": {
+                "sessionId": "sess-1", "cause": "error", "errorMessage": detail,
+                "stats": {"toolCalls": 0, "filesChanged": 0, "commandsRun": 0, "modelLabel": "SWE-2.1 Max"},
+            }},
+        ],
+        "promptError": {"code": -32010, "message": detail, "data": {
+            "cognition.ai/errorKind": "unavailable", "cognition.ai/retryable": true,
+        }},
+    })
+}
 
 /// Connects the fake agent, as an MCP client, to one `mcpServers` entry.
 pub type McpConnector = dyn Fn(&Value) -> (Box<dyn Write + Send>, Box<dyn BufRead + Send>);
@@ -262,9 +311,23 @@ impl Agent {
     }
 
     fn send(&mut self, frame: &Value) {
+        self.send_raw(&frame.to_string());
+    }
+
+    fn send_raw(&mut self, line: &str) {
         let mut out = self.out.lock();
-        writeln!(out, "{frame}").unwrap_or_else(|error| panic!("{error}"));
+        writeln!(out, "{line}").unwrap_or_else(|error| panic!("{error}"));
         out.flush().unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn send_scripted_frames(&mut self, key: &str) {
+        for frame in self.scenario[key].as_array().cloned().unwrap_or_default() {
+            if let Some(raw) = frame.as_str() {
+                self.send_raw(raw);
+            } else {
+                self.send(&frame);
+            }
+        }
     }
 
     fn reply(&mut self, id: &Value, result: &Value) {
@@ -341,14 +404,7 @@ impl Agent {
         }
     }
 
-    fn prompt(&mut self, id: &Value) {
-        let error = self.scenario.get("promptError").cloned();
-        if let Some(error) = &error
-            && !self.flag("promptErrorAfterTurn")
-        {
-            self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
-            return;
-        }
+    fn request_permissions(&mut self) {
         for tool_call in self.scenario["permissions"]
             .as_array()
             .cloned()
@@ -382,6 +438,28 @@ impl Agent {
             };
             self.permission(&request_call);
         }
+    }
+
+    fn prompt(&mut self, id: &Value) {
+        let error = self
+            .scenario
+            .get("promptError")
+            .filter(|_| {
+                !self.flag("refuseOnce")
+                    || frames(Path::new(&std::env::var_os(LOG_ENV).unwrap_or_default()))
+                        .iter()
+                        .filter(|frame| frame["method"] == "session/prompt")
+                        .count()
+                        == 1
+            })
+            .cloned();
+        if let Some(error) = &error
+            && !self.flag("promptErrorAfterTurn")
+        {
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
+            return;
+        }
+        self.request_permissions();
         for call in self.scenario["toolCalls"]
             .as_array()
             .cloned()
@@ -394,7 +472,12 @@ impl Agent {
                 .call("tools/call", &call);
             self.record(&json!({"toolResult": result}));
         }
-        for chunk in self.scenario["chunks"]
+        let chunks = if self.flag("refuseOnce") && error.is_none() {
+            "chunksAfterRefusal"
+        } else {
+            "chunks"
+        };
+        for chunk in self.scenario[chunks]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -407,7 +490,17 @@ impl Agent {
         if let Some(cost) = self.scenario["costBeforeError"].as_f64() {
             self.update(&json!({"sessionUpdate": "usage_update", "size": 1000, "used": 10, "cost": {"amount": cost, "currency": "USD"}}));
         }
+        if let Some(path) = self.scenario["promptFile"].as_str() {
+            std::fs::write(path, "changed by ACP peer").unwrap_or_else(|error| panic!("{error}"));
+        }
+        #[cfg(unix)]
+        self.change_prompt_metadata();
+        if self.flag("promptCorruptIndex") {
+            std::fs::write(".git/index", "invalid fixture index")
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
         if let Some(error) = error {
+            self.send_scripted_frames("promptFrames");
             self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
             return;
         }
@@ -489,13 +582,46 @@ impl Agent {
                     }
                     self.reply(&id, &json!({}));
                 }
-                "session/close" => self.reply(&id, &json!({})),
+                "session/close" => {
+                    self.send_scripted_frames("beforeCloseFrames");
+                    if let Some(gate) = self.scenario["closeGate"].as_str() {
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while !Path::new(gate).exists() && std::time::Instant::now() < until {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    if let Some(error) = self.scenario.get("closeError").cloned() {
+                        self.send(&json!({"jsonrpc": "2.0", "id": id, "error": error}));
+                    } else {
+                        self.reply(&id, &json!({}));
+                    }
+                    self.send_scripted_frames("afterCloseFrames");
+                }
                 "session/prompt" => self.prompt(&id),
                 _ if !id.is_null() => {
                     self.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "nope"}}));
                 }
                 _ => {}
             }
+        }
+    }
+
+    #[cfg(unix)]
+    fn change_prompt_metadata(&self) {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        if let Some(path) = self.scenario["promptChmod"].as_str() {
+            let mut permissions = std::fs::metadata(path)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .permissions();
+            permissions.set_mode(permissions.mode() ^ 0o100);
+            std::fs::set_permissions(path, permissions).unwrap_or_else(|error| panic!("{error}"));
+        }
+        if let Some(link) = self.scenario["promptSymlink"][0].as_str()
+            && let Some(target) = self.scenario["promptSymlink"][1].as_str()
+        {
+            std::fs::remove_file(link).unwrap_or_else(|error| panic!("{error}"));
+            symlink(target, link).unwrap_or_else(|error| panic!("{error}"));
         }
     }
 }
