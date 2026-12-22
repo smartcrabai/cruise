@@ -7,6 +7,13 @@ produces the synthetic model without a provider. It covers session navigation
 and operations during review, image reattachment,
 approve, reject, revise, stale preview, and flag-off. CI uploads its screenshots.
 
+`node tests/webui/quint-recovery.mjs` has the same requirements plus Python 3 for a
+terminal. It covers recovery from final-check mismatches: code fixes, a proposed model,
+a rejected one, used-up rounds answered from the CLI and the WebUI, "Fix the model"
+during a fix and a check, restarts, and sessions failed by an older version. A local
+bare repository and a stand-in `gh` prove that nothing is published before the check
+passes. Name scenarios to run only those, for example `quint-recovery.mjs rounds during`.
+
 ## Manager browser workflow
 
 From the repository root, install the pinned Playwright package and Chromium, build the production daemon, then run:

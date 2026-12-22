@@ -1,5 +1,6 @@
 mod evidence;
 mod maintain;
+mod recovery;
 mod tools;
 
 use std::path::{Path, PathBuf};
@@ -16,8 +17,12 @@ use crate::executor::{Executor, PromptRun};
 use crate::session::SessionState;
 use crate::workflow::CompiledWorkflow;
 
+pub(crate) use evidence::Finished;
 pub(crate) use evidence::publication_evidence;
 pub(crate) use maintain::maintain;
+pub(crate) use recovery::{
+    Cause, Decision, MAX_ROUNDS, Pause, Recovery, change_review, summary, unrecorded_list,
+};
 pub(crate) use tools::Tools;
 
 pub(crate) const FLAG: &str = "formal_methods";
@@ -29,7 +34,12 @@ pub(crate) const MODEL_LIMIT: usize = 64 * 1024;
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub(crate) enum Run {
     Off,
-    On { stage: Stage },
+    On {
+        stage: Stage,
+        /// Present once a final check has found mismatches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<Box<Recovery>>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -57,6 +67,20 @@ pub(crate) enum Stage {
     },
     Rejected {
         preview: Preview,
+    },
+    /// The final check listed mismatches and the AI may still start a fix.
+    Mismatched {
+        preview: Preview,
+    },
+    /// The AI is fixing the code; an interrupted fix resumes here in the same round.
+    Fixing {
+        preview: Preview,
+        notes: Option<String>,
+    },
+    /// Only a person can leave this state.
+    Paused {
+        preview: Preview,
+        pause: Pause,
     },
 }
 
@@ -110,15 +134,16 @@ impl Run {
                 stage: Stage::Running {
                     finalizing: true,
                     ..
-                } | Stage::Verified { .. }
+                } | Stage::Verified { .. },
+                ..
             }
-        )
+        ) || self.in_recovery()
     }
 
     pub(crate) fn stage(&self) -> Option<&Stage> {
         match self {
             Self::Off => None,
-            Self::On { stage } => Some(stage),
+            Self::On { stage, .. } => Some(stage),
         }
     }
 }
@@ -129,6 +154,7 @@ pub(crate) fn configure(config: &WorkflowConfig, state: &mut SessionState) -> Re
     match state.quint_run.as_ref() {
         Some(Run::On {
             stage: Stage::Rejected { .. },
+            ..
         }) => {
             return Err(error(
                 "Quint model was rejected; reset the session to start a new execution",
@@ -142,6 +168,7 @@ pub(crate) fn configure(config: &WorkflowConfig, state: &mut SessionState) -> Re
             state.quint_run = Some(if enabled {
                 Run::On {
                     stage: Stage::Draft { feedback: None },
+                    recovery: None,
                 }
             } else {
                 Run::Off
@@ -264,13 +291,63 @@ impl Files {
     }
 
     pub(crate) fn approved_bytes(&self, preview: &Preview) -> Result<Vec<u8>> {
-        let bytes = self.read_model(&format!("{}.qnt", preview.model_sha256))?;
+        let bytes = self
+            .read_model(&format!("{}.qnt", preview.model_sha256))
+            .map_err(|cause| {
+                error(format!(
+                    "Approved Quint model cannot be read; restore it or reset the session for a new review: {cause}"
+                ))
+            })?;
         if sha256(&bytes) != preview.model_sha256 {
             return Err(error(
                 "Approved Quint model changed; reset the execution for a new review",
             ));
         }
         Ok(bytes)
+    }
+
+    /// Save the newest mismatch list. The digest-named copy is what every fix reads, so
+    /// a later report cannot replace the list that a saved session refers to.
+    pub(crate) fn save_mismatches(&self, list: &str) -> Result<String> {
+        let digest = sha256(list.as_bytes());
+        self.write(
+            &format!("mismatches-{digest}.json"),
+            list.as_bytes(),
+            MODEL_LIMIT,
+        )?;
+        self.write("final-agent.json", list.as_bytes(), MODEL_LIMIT)?;
+        Ok(digest)
+    }
+
+    /// Set aside the report of an earlier final check when the main workflow ran again, so
+    /// that it is never taken for the result of the next one.
+    pub(crate) fn archive_report(&self) -> Result<()> {
+        let Ok(report) = self.read_model("final-agent.json") else {
+            return Ok(());
+        };
+        let name = format!("final-agent-{}.json", sha256(&report));
+        self.write(&name, &report, MODEL_LIMIT)?;
+        artifacts::remove(&self.root, &self.name("final-agent.json"))
+    }
+
+    fn mismatch_list(&self, digest: &str) -> Result<String> {
+        let bytes = self.read_model(&format!("mismatches-{digest}.json"))?;
+        if sha256(&bytes) != digest {
+            return Err(error(
+                "The saved Quint mismatch list changed; restore it or reset the session",
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| error("The saved Quint mismatch list is not UTF-8"))
+    }
+
+    /// Changed lines between an approved model and the current candidate.
+    fn change_from(&self, approved: &Preview) -> Result<String> {
+        self.approved_bytes(approved)?;
+        crate::trusted_git::text_diff(
+            &self.root.join(&self.prefix),
+            &format!("{}.qnt", approved.model_sha256),
+            "candidate.qnt",
+        )
     }
 
     pub(crate) fn prior_candidate(&self) -> String {
@@ -367,11 +444,15 @@ impl Agent<'_> {
         vars: &crate::variable::VariableStore,
         files: &Files,
         feedback: Option<&str>,
+        recovery: Option<&Recovery>,
     ) -> Result<String> {
         let plan = vars
             .named_file(crate::session::PLAN_VAR)
             .filter(|path| path.is_file());
         let mut prompt = vars.resolve(include_str!("../prompts/quint-draft.md"))?;
+        if let Some(recovery) = recovery {
+            prompt.push_str(&recovery::change_context(files, recovery)?);
+        }
         if let Some(feedback) = feedback {
             use std::fmt::Write as _;
             let _ = write!(
@@ -403,11 +484,7 @@ impl Agent<'_> {
         files.store_candidate(&block.source)
     }
 
-    pub(crate) async fn finish(
-        &self,
-        files: &Files,
-        preview: &Preview,
-    ) -> Result<evidence::Receipt> {
+    pub(crate) async fn finish(&self, files: &Files, preview: &Preview) -> Result<Finished> {
         evidence::finish(self, files, preview).await
     }
 }
@@ -437,7 +514,8 @@ mod tests {
         assert!(matches!(
             state.quint_run,
             Some(Run::On {
-                stage: Stage::Draft { .. }
+                stage: Stage::Draft { .. },
+                ..
             })
         ));
         state.flags.insert(FLAG.into(), false);

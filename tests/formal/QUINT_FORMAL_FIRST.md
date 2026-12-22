@@ -4,9 +4,8 @@
 show its picture to a person, implement only after approval, then check the
 implementation against the approved model before anything is published.
 
-**Status:** the recovery paths below are a design awaiting approval. The Rust code
-does not implement them yet. Today a mismatch fails the session, and a rerun
-repeats the same final check.
+**Status:** implemented. `src/quint_workflow/recovery.rs` has one method for each recovery
+action of the model, and `src/application/quint.rs` runs them.
 
 ![Flow when the final check finds mismatches, in Japanese](quint_final_recovery.png)
 
@@ -142,5 +141,27 @@ instance().then(viz => {
   check with its own approval and repair limit; it is unchanged. `checkpoint.qnt` and
   `manager_quint_file.qnt` are unchanged too. While a source model is being changed it
   has no approval, so Manager must not bind it.
-- `.cruise/formal-coverage.toml` maps this model to the Rust code. Until the recovery
-  is implemented, the model is deliberately ahead of that code.
+- `.cruise/formal-coverage.toml` maps this model to the Rust code.
+
+## Where the Rust code does this
+
+| Model | Production |
+| --- | --- |
+| `Mismatches listed`, `Fix implementation`, the two pauses | Saved `Stage` values; a read-only agent judges code or model in between |
+| `Fix interrupted` | `Stage::Fixing` in a stopped session; resuming starts the same fix again |
+| `Final verification blocked` | `Stage::Running` in a failed session; resuming starts the same check again |
+| `list`, `input` | `Recovery::list` and its digest; a fix reads the digest-named copy of `final-agent.json` |
+| `lastApproved`, `rounds`, `unattended`, `reason` | The same fields of `Recovery`, checked before every step and publication |
+| `humanFixesModel` during work | The run stops its own agent, saves the choice, then drafts; there is never a second agent |
+
+`tests/webui/quint-recovery.mjs` runs these paths through the real daemon, WebUI and CLI.
+
+**Sessions failed by an older Cruise** have `Running` with `finalizing: true` and no
+`Recovery`. Resuming one takes its saved list as list 1. These cases differ:
+
+| Saved session | What happens |
+| --- | --- |
+| `final-agent.json` is missing, unreadable, or names another model | The same check runs again and writes a new list; no code is changed first |
+| The worktree is missing | Refused with the path to restore. A new worktree would silently drop uncommitted code |
+| The approved model file is missing or changed | Refused; reset. No one can tell what a person approved |
+| Repository models under review by `formal_drift.qnt` stopped the run | Not a mismatch; the run repeats that review |

@@ -34,7 +34,10 @@ fn source<'a>(session: &'a SessionState, repository: &Path) -> Result<(&'a str, 
         Stage::Approved { preview }
         | Stage::Running { preview, .. }
         | Stage::MainFailed { preview }
-        | Stage::Verified { preview, .. },
+        | Stage::Verified { preview, .. }
+        | Stage::Mismatched { preview }
+        | Stage::Fixing { preview, .. }
+        | Stage::Paused { preview, .. },
     ) = session.quint_run.as_ref().and_then(Run::stage)
     else {
         return Err(CruiseError::Other(

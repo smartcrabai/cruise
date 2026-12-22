@@ -37,6 +37,8 @@
 - Leave OpenTelemetry span status unset and omit `error.type` for `paused` and `cancelled` operations; `cruise.outcome` and operation metrics still carry these outcomes. Failures and timeouts remain errors.
 - Accept `if.fail` as a named jump on `after-pr` command steps, not only on native `squash-merge: true`. Prompt steps and `{ retry: true }` are still rejected in `after-pr`.
 
+- With `formal_methods`, a final check that finds mismatches no longer ends in a failure that only repeats. Cruise saves the list, the AI fixes the code against the approved model, and the check runs again. A changed model always needs a new approval, shown with its reason, the list, and the difference, and then goes straight to the final check. After 3 AI fixes, or when a change is rejected, the session pauses for your choice, keeps the code, and publishes nothing. Interrupted fixes and pauses survive a restart, and sessions failed by an earlier version continue from their saved list. Use **Fix the model** in the WebUI or `cruise fix-model <session>` to change the model at any time after the first mismatch.
+
 ### Added
 
 - Allow `model` and `plan_model` candidate objects to select `sdk: jcode` or a command argv, with ordered backend identity, availability windows, and evidence-gated fallback; legacy string lists keep their behavior.

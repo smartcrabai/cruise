@@ -353,6 +353,14 @@ impl DaemonClient {
         Ok(response.cancelled)
     }
 
+    /// Choose "fix the model" for a session with final-check mismatches. `true` means the
+    /// running session acts on it now.
+    pub(crate) async fn fix_model(&self, session_id: &str) -> Result<bool> {
+        let path = format!("sessions/{session_id}/fix-model");
+        let response: Value = self.post_json(&path, &Value::Null).await?;
+        Ok(response["running"] == true)
+    }
+
     /// Pause a prompt-driven operation after the user leaves its prompt unanswered.
     pub(crate) async fn pause(&self, session_id: &str) -> Result<()> {
         let path = format!("sessions/{session_id}/pause");

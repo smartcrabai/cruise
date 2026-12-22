@@ -336,6 +336,17 @@ struct ClaimRecord {
     token: CancellationToken,
     terminal: bool,
     pause_requested: bool,
+    model_fix: Option<ModelFix>,
+}
+
+/// Open while a run works on final-check mismatches: a person may then stop that work and
+/// have the model fixed instead. Only the run that opened it acts on the request, after
+/// its own agent has stopped, so two agents never work at once.
+struct ModelFix {
+    token: CancellationToken,
+    requested: bool,
+    /// The check has passed, so there is nothing left to choose.
+    closed: bool,
 }
 struct PendingRequest {
     session_id: String,
@@ -1076,6 +1087,7 @@ impl ApplicationRuntime {
                 token: token.clone(),
                 terminal: false,
                 pause_requested: false,
+                model_fix: None,
             },
         );
         Ok(OperationClaim {
@@ -1111,6 +1123,105 @@ impl ApplicationRuntime {
                 !(request.session_id == session_id && request.claim_identity == identity)
             });
         }
+    }
+
+    /// Token for the next piece of recovery work, cancelled with the claim or by
+    /// [`Self::request_model_fix`] while `accept` allows that choice.
+    fn recovery_token(&self, claim: &OperationClaim, accept: bool) -> CancellationToken {
+        let mut claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = claims
+            .get_mut(&claim.session_id)
+            .filter(|record| record.identity == claim.identity)
+        else {
+            return claim.token.child_token();
+        };
+        if !accept {
+            record.model_fix = None;
+            return claim.token.child_token();
+        }
+        record
+            .model_fix
+            .get_or_insert_with(|| ModelFix {
+                token: claim.token.child_token(),
+                requested: false,
+                closed: false,
+            })
+            .token
+            .clone()
+    }
+
+    /// Take a person's request, if one was made. Without one, `finished` ends the choice.
+    fn take_model_fix(&self, claim: &OperationClaim, finished: bool) -> bool {
+        let mut claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = claims
+            .get_mut(&claim.session_id)
+            .filter(|record| record.identity == claim.identity)
+        else {
+            return false;
+        };
+        if record.model_fix.as_ref().is_some_and(|fix| fix.requested) {
+            record.model_fix = None;
+            return true;
+        }
+        if finished {
+            record.model_fix = Some(ModelFix {
+                token: claim.token.child_token(),
+                requested: false,
+                closed: true,
+            });
+        }
+        false
+    }
+
+    /// Ask the active run to stop its recovery work and fix the model. `false` means no
+    /// operation is active, so the caller may change the saved session itself.
+    fn request_model_fix(&self, session_id: &str) -> Result<bool> {
+        let mut claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(record) = claims.get_mut(session_id) else {
+            return Ok(false);
+        };
+        let busy = || {
+            CruiseError::Busy(format!(
+                "session {session_id} is not working on final-check mismatches now"
+            ))
+        };
+        if record.terminal
+            || record.token.is_cancelled()
+            || !matches!(
+                record.operation,
+                OperationKind::Run | OperationKind::BatchRun
+            )
+        {
+            return Err(busy());
+        }
+        // A run that is still starting has not opened the choice, but its saved state says
+        // whether it will.
+        if record.model_fix.is_none()
+            && quint::can_fix_model(&self.manager, &self.manager.load(session_id)?)
+        {
+            record.model_fix = Some(ModelFix {
+                token: record.token.child_token(),
+                requested: false,
+                closed: false,
+            });
+        }
+        let fix = record
+            .model_fix
+            .as_mut()
+            .filter(|fix| !fix.closed)
+            .ok_or_else(busy)?;
+        fix.requested = true;
+        fix.token.cancel();
+        Ok(true)
     }
 
     fn pause_requested(&self, session_id: &str, identity: u64) -> bool {
@@ -1652,6 +1763,7 @@ impl BatchClaim {
                     token: token.clone(),
                     terminal: false,
                     pause_requested: false,
+                    model_fix: None,
                 },
             );
             reserved.push(OperationClaim {
@@ -1890,6 +2002,7 @@ pub enum SessionAction {
     StageLocalMerge,
     MergeLocally,
     ViewDiff,
+    FixModel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3717,6 +3830,35 @@ impl CruiseApplication {
         }
         self.runtime.pause_session(id)
     }
+
+    /// Choose "fix the model" for a session whose final Quint check has found mismatches.
+    ///
+    /// Returns `true` when the running session stops its current work and drafts the
+    /// change itself, and `false` when the choice was saved for the next resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before the first mismatch, while a changed model is already being
+    /// drafted or reviewed, or when the session cannot be saved.
+    pub fn fix_model(&self, id: &str) -> Result<bool> {
+        self.runtime.ensure_not_managed(id)?;
+        if self.runtime.request_model_fix(id)? {
+            return Ok(true);
+        }
+        let _claim = self.runtime.try_begin(id, OperationKind::Mutate)?;
+        let mut state = self.manager.load_saved(id, "fixing the Quint model")?;
+        ensure_no_live_foreign_runner(&state)?;
+        quint::fix_saved_model(&self.manager, &mut state)?;
+        self.manager.save(&state)?;
+        Ok(false)
+    }
+
+    /// Whether [`Self::fix_model`] currently applies to `state`.
+    #[must_use]
+    pub fn can_fix_model(&self, state: &SessionState) -> bool {
+        state.managed_child.is_none() && quint::can_fix_model(&self.manager, state)
+    }
+
     #[must_use]
     pub fn cancel_run_all(&self) -> bool {
         self.runtime.cancel_batch(None)
@@ -3743,7 +3885,11 @@ impl CruiseApplication {
             return if live_foreign_runner || self.runtime.active_identity(&state.id).is_some() {
                 Vec::new()
             } else {
-                vec![SessionAction::Resume, SessionAction::Delete]
+                let mut actions = vec![SessionAction::Resume, SessionAction::Delete];
+                if self.can_fix_model(state) {
+                    actions.insert(1, SessionAction::FixModel);
+                }
+                actions
             };
         }
         let usable_plan =
@@ -3836,6 +3982,9 @@ impl CruiseApplication {
                         | SessionAction::Retry
                 )
             });
+        }
+        if !live_foreign_runner && self.can_fix_model(state) {
+            actions.push(SessionAction::FixModel);
         }
         if self.has_planning_claim(state) && !actions.contains(&SessionAction::Cancel) {
             actions.push(SessionAction::Cancel);
@@ -5376,6 +5525,7 @@ fn setup_run_blocking(
     }
     let after_pr = state.execution_stage == crate::session::SessionExecutionStage::AfterPr;
     let workspace_mode = execution_workspace_mode(&state, options.requested_mode);
+    quint::ensure_written_code(&state, workspace_mode)?;
     ensure_run_agent_auth(manager, &state, &config, workspace_mode, &state.flags)?;
     let graph = prepare_run_graph(
         manager,
@@ -5985,17 +6135,27 @@ async fn execute_run(
             on_step_start: &on_start,
             instructions,
         };
-        run_engine_steps(
-            &ctx,
-            setup.retry_policy.as_ref(),
-            &mut inputs.vars,
-            &mut inputs.tracker,
-            &mut setup.dag,
-            &on_node_start,
-            setup.state.exec,
-        )
-        .with_context(workflow.context())
-        .await
+        // The main workflow is over once its final check has found mismatches.
+        if quint::in_recovery(&setup.state) {
+            Ok(crate::engine::ExecutionResult {
+                run: 0,
+                skipped: 0,
+                failed: 0,
+                reloaded_workflow: None,
+            })
+        } else {
+            run_engine_steps(
+                &ctx,
+                setup.retry_policy.as_ref(),
+                &mut inputs.vars,
+                &mut inputs.tracker,
+                &mut setup.dag,
+                &on_node_start,
+                setup.state.exec,
+            )
+            .with_context(workflow.context())
+            .await
+        }
     };
     match &execution {
         Ok(result) if result.failed > 0 => {
@@ -6010,6 +6170,7 @@ async fn execute_run(
             manager,
             claim,
             setup,
+            inputs,
             result.failed,
             &handlers.option,
             &on_start,
@@ -9005,6 +9166,62 @@ steps:
         assert!(!runtime.is_idle());
         drop(batch);
         assert!(runtime.is_idle());
+    }
+
+    #[test]
+    fn fixing_the_model_stops_only_the_recovery_work_of_its_run()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let manager = SessionManager::new(temp.path().join("data"));
+        let id = SessionManager::new_session_id();
+        let mut state = SessionState::new(
+            id.clone(),
+            temp.path().to_path_buf(),
+            crate::session_config::SessionConfigRef::InlineSnapshot,
+            "task".to_string(),
+        );
+        state.phase = SessionPhase::Running;
+        let mut run: crate::quint_workflow::Run = serde_json::from_value(serde_json::json!({
+            "mode": "on",
+            "stage": {"status": "running", "finalizing": true, "preview":
+                {"model_sha256": "m", "image": {"name": "p.png", "sha256": "p"}}}
+        }))?;
+        state.quint_run = Some(run.clone());
+        manager.create(&state)?;
+        let runtime = Arc::new(ApplicationRuntime::new(manager));
+        assert!(!runtime.request_model_fix(&id)?, "nothing is running");
+        let claim = runtime.try_begin(&id, OperationKind::Run)?;
+        assert!(
+            runtime.request_model_fix(&id).is_err(),
+            "the first check has found nothing yet"
+        );
+
+        run.mismatch_found("list".into())?;
+        run.ai_fixes_code()?;
+        state.quint_run = Some(run);
+        runtime.manager.save(&state)?;
+        // The run is still starting, then opens work that is already stopped.
+        assert!(runtime.request_model_fix(&id)?);
+        assert!(runtime.recovery_token(&claim, true).is_cancelled());
+        assert!(runtime.take_model_fix(&claim, false));
+
+        let fixing = runtime.recovery_token(&claim, true);
+        assert!(!fixing.is_cancelled());
+        assert!(!runtime.take_model_fix(&claim, false));
+        assert!(runtime.request_model_fix(&id)?);
+        assert!(fixing.is_cancelled());
+        assert!(!claim.token().is_cancelled(), "the run itself continues");
+        // A request made while the last check was passing still counts.
+        assert!(runtime.take_model_fix(&claim, true));
+        assert!(!runtime.recovery_token(&claim, true).is_cancelled());
+        assert!(!runtime.take_model_fix(&claim, true));
+        assert!(runtime.request_model_fix(&id).is_err(), "the check passed");
+
+        let checking = runtime.recovery_token(&claim, true);
+        assert!(runtime.cancel_session(&id));
+        assert!(checking.is_cancelled());
+        assert!(runtime.request_model_fix(&id).is_err());
+        Ok(())
     }
 
     #[test]

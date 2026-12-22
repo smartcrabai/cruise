@@ -119,6 +119,29 @@ pub(crate) fn diff_paths(cwd: &Path, before: &str, after: &str) -> Result<Vec<St
     Ok(nul_paths(&output.stdout))
 }
 
+/// Unified difference between two files in `dir`, without the file header.
+pub(crate) fn text_diff(dir: &Path, before: &str, after: &str) -> Result<String> {
+    let args = [
+        "diff",
+        "--no-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+        before,
+        after,
+    ];
+    let output = git_command(dir, &args, None)?;
+    // Git reports "files differ" as exit 1.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(git_failure(&args, &output));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .find("\n@@")
+        .map_or_else(String::new, |start| text[start + 1..].to_owned()))
+}
+
 fn nul_paths(stdout: &[u8]) -> Vec<String> {
     stdout
         .split(|byte| *byte == 0)
