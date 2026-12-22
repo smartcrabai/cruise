@@ -1,0 +1,78 @@
+// Plain-language picture of the recovery paths in quint_formal_first.qnt.
+// Positions are pinned (neato). Regenerate the PNG with the command in QUINT_FORMAL_FIRST.md.
+digraph quint_final_recovery {
+  graph [layout=neato, splines=true, pad=0.35, bgcolor="white", fontname="Arial", fontsize=24, labelloc=t,
+    label="What happens when the final check finds mismatches\n "];
+  node [shape=box, style="rounded,filled", color="#5f7188", fillcolor="#f2f6fc", fontcolor="#121c2c", fontname="Arial", fontsize=15, margin="0.22,0.14", penwidth=1.4];
+  edge [color="#526278", fontcolor="#344359", fontname="Arial", fontsize=14, arrowsize=0.9, penwidth=1.6];
+
+  // First pass
+  draft     [pos="1.4,12!", label="1. AI writes the model\n(a precise description of\nhow the change must behave)"];
+  gate      [pos="6.0,12!", shape=diamond, style=filled, fillcolor="#fff1c9", color="#b7860b", margin="0.02,0.02", label="2. A person decides:\napprove this model?"];
+  build     [pos="10.6,12!", label="3. AI writes the code"];
+  rejected1 [pos="6.0,13.9!", label="STOPPED: model rejected\nNothing is published.", fillcolor="#fbdcdc", color="#a82a2a"];
+  check     [pos="10.6,9.6!", label="4. FINAL CHECK\nDoes the code match the\nlast model a person approved?", fillcolor="#dfeaff", color="#2f5fb3", penwidth=2.4];
+  verified  [pos="15.4,9.6!", label="VERIFIED\nWork may be published.", fillcolor="#dcf3e1", color="#2c7a43", penwidth=2.4];
+  draft -> gate;
+  a1        [pos="6.0,10.75!", shape=point, width=0.02];
+  a2        [pos="1.4,10.75!", shape=point, width=0.02];
+  gate -> a1 [arrowhead=none];
+  a1 -> a2 [arrowhead=none];
+  a2 -> draft;
+  gate -> build;
+  gate -> rejected1 [color="#a82a2a"];
+  build -> check;
+  check -> verified [color="#2c7a43", penwidth=2.4];
+
+  // Mismatch, bounded rounds
+  mismatch  [pos="10.6,7.2!", shape=diamond, style=filled, fillcolor="#fff1c9", color="#b7860b", margin="0.02,0.02", label="5. Mismatch list saved.\nFix rounds left? (max 3)"];
+  exhausted [pos="15.4,7.2!", label="STOPPED: fix rounds used up\nNothing is published.\nThe last mismatch list is kept.\nOnly a full reset starts over.", fillcolor="#fbdcdc", color="#a82a2a", penwidth=2.4];
+  route     [pos="10.6,4.9!", label="6. Choose what is wrong\n(this uses one fix round)", fillcolor="#fff1c9", color="#b7860b"];
+  check -> mismatch [color="#a82a2a", penwidth=2.4];
+  mismatch -> exhausted [color="#a82a2a"];
+  mismatch -> route;
+
+  // Fix the code, same model
+  fixcode   [pos="5.4,4.9!", label="7a. AI fixes the CODE\nusing the mismatch list\n(approved model unchanged)", fillcolor="#fdebdc", color="#b8611b"];
+  b1        [pos="5.4,9.35!", shape=point, width=0.02, color="#2f5fb3"];
+  route -> fixcode;
+  fixcode -> b1 [arrowhead=none, color="#2f5fb3", penwidth=2.4];
+  b1 -> check:w [color="#2f5fb3", penwidth=2.4];
+
+  // Fix the model, approve again
+  fixmodel  [pos="10.6,2.3!", label="7b. AI fixes the MODEL\nusing the mismatch list\n(old approval is cancelled)", fillcolor="#fdebdc", color="#b8611b"];
+  regate    [pos="5.4,2.3!", shape=diamond, style=filled, fillcolor="#fff1c9", color="#b7860b", margin="0.02,0.02", penwidth=2.8, label="8. A person decides AGAIN:\napprove the changed model?"];
+  rejected2 [pos="5.4,0.3!", label="STOPPED: model rejected\nNothing is published.", fillcolor="#fbdcdc", color="#a82a2a"];
+  b2        [pos="1.4,2.3!", shape=point, width=0.02, color="#2f5fb3"];
+  b3        [pos="1.4,9.85!", shape=point, width=0.02, color="#2f5fb3"];
+  route -> fixmodel;
+  fixmodel -> regate;
+  a3        [pos="5.4,3.35!", shape=point, width=0.02];
+  a4        [pos="9.75,3.35!", shape=point, width=0.02];
+  regate -> a3 [arrowhead=none];
+  a3 -> a4 [arrowhead=none];
+  a4 -> fixmodel;
+  regate -> rejected2 [color="#a82a2a"];
+  regate -> b2 [arrowhead=none, color="#2f5fb3", penwidth=2.4];
+  b2 -> b3 [arrowhead=none, color="#2f5fb3", penwidth=2.4];
+  b3 -> check [color="#2f5fb3", penwidth=2.4];
+
+  rule      [pos="15.4,3.1!", shape=note, style=filled, fillcolor="#fffbe6", color="#b7860b", penwidth=2, label="ALWAYS TRUE (approval cannot be bypassed)\l \l- The final check only accepts the last model\l  a person approved. Any other is refused.\l- A changed model cannot reach the final\l  check without a new approval.\l- At most 3 fix rounds in total, code and\l  model fixes combined.\l"];
+
+  // Arrow labels, placed by hand beside their arrows
+  node [shape=plaintext, style="", margin="0,0", fontsize=14];
+  l1  [pos="8.35,12.2!", label="approve", fontcolor="#344359"];
+  l2  [pos="3.7,10.93!", label="ask for changes", fontcolor="#344359"];
+  l3  [pos="6.45,13.1!", label="reject", fontcolor="#a82a2a"];
+  l4  [pos="13.15,9.8!", label="matches", fontcolor="#2c7a43"];
+  l5  [pos="11.35,8.4!", label="does not match", fontcolor="#a82a2a"];
+  l6  [pos="13.25,7.4!", label="no", fontcolor="#a82a2a"];
+  l7  [pos="10.9,5.95!", label="yes", fontcolor="#344359"];
+  l8  [pos="7.95,5.1!", label="the code is wrong", fontcolor="#344359"];
+  l9  [pos="11.5,3.85!", label="the model is wrong", fontcolor="#344359"];
+  l10 [pos="6.5,7.6!", label="check again with the\nSAME approved model", fontcolor="#2f5fb3"];
+  l11 [pos="2.55,6.4!", label="check again with the\nNEWLY approved model", fontcolor="#2f5fb3"];
+  l12 [pos="2.1,2.5!", label="approve", fontcolor="#2f5fb3"];
+  l13 [pos="7.6,3.53!", label="ask for changes", fontcolor="#344359"];
+  l14 [pos="5.85,1.15!", label="reject", fontcolor="#a82a2a"];
+}
