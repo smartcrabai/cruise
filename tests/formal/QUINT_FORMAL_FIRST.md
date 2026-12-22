@@ -8,7 +8,7 @@ implementation against the approved model before anything is published.
 does not implement them yet. Today a mismatch fails the session, and a rerun
 repeats the same final check.
 
-![What happens when the final check finds mismatches](quint_final_recovery.png)
+![Flow when the final check finds mismatches, in Japanese](quint_final_recovery.png)
 
 ## Recovery design
 
@@ -16,47 +16,64 @@ The final check has two different kinds of failure.
 
 | Result | Model state | What follows |
 | --- | --- | --- |
-| The check finished and reports mismatches or a failing command | `Mismatches listed` | The list (`final-agent.json`) is saved, then one of the two fixes below starts |
+| The check finished and reports mismatches or a failing command | `Mismatches listed`, or `Paused: fix rounds used up` when no round is left | The list (`final-agent.json`) is saved, then a fix starts or a person decides |
 | The check itself could not finish, or was given a model other than the approved one (tool, report or workspace error) | `Final verification blocked` | The same check is retried; there is no list and no fix round is used |
 
-After a mismatch there are two routes:
+**Default: fix the code, ask nobody.** The approved model is assumed right. The AI
+fixes the code from the newest list and the final check runs again against the same
+approved model.
 
-1. **The code is wrong** (`Fix implementation`). The fix receives the newest list.
-   The approved model is untouched, and the final check runs again against it.
-2. **The model is wrong** (`Draft Quint model`). The old approval is withdrawn first,
-   and the draft receives the newest list. The changed model goes through the usual
-   typecheck, tests, picture and human decision. Only a new approval leads to the
-   final check. Main workflow steps do not run again: if the code must follow the
-   changed model, the next check lists that and the next round fixes the code.
+**Exception: the AI judges the model wrong.** It drafts a changed model and its reason.
+The old approval is withdrawn while the proposal is open. The proposal goes through the
+usual typecheck, tests and picture, then waits for a person. When in doubt, the AI must
+fix the code.
 
-**Bound.** One execution has at most `maxRounds = 3` fix rounds, shared by both
-routes, so the final check can report mismatches at most four times. A round is
-counted when its fix starts. Resuming an interrupted fix keeps the same round and
-list. Asking for changes during model review does not use another round, because a
-person drives it.
+**A person can choose "fix the model" at any time** after the first mismatch, also while
+the AI is fixing code or checking. The same review and approval follow.
 
-**Exhaustion.** A mismatch after the third round ends in `Fix rounds used up: stop`.
-The session is failed, nothing is published, and the last list stays available. That
-execution cannot fix or check again. Only a session reset starts over, with a new
-execution, no approval and a new count.
+After approval of a changed model the final check runs directly; main workflow steps do
+not run again. If the code must follow the changed model, that check lists it and the AI
+fixes the code.
 
-**Rejection.** Rejecting the changed model stops the run, as rejecting the first one
-does. It does not fall back to the earlier model.
+**Fix rounds.** The AI may start at most `maxRounds = 3` fixes, code fixes and model
+proposals together, before a person must decide again. Resuming an interrupted fix keeps
+the same round and list. Only these human actions renew the rounds:
+
+- "continue for 3 more rounds" after they are used up;
+- "fix the code instead" after rejecting a changed model (this fix is the first of the three);
+- approving a changed model.
+
+Choosing "fix the model" does not renew them by itself; approving the result does.
+
+**Pauses instead of dead ends.** Both pauses publish nothing, keep the code and the
+newest list, survive a restart and wait for a person. The AI cannot leave them.
+
+| Pause | Human choices |
+| --- | --- |
+| `Paused: fix rounds used up` | Continue for 3 more rounds, or fix the model |
+| `Paused: changed model rejected` | Fix the code instead, against the model approved before, or fix the model again |
+
+A session reset stays possible but is no longer needed. Rejecting the *first* model still
+ends the run as today, because no code exists yet.
 
 ## Safety properties
 
-`invSafety` combines the existing gate, preview and evidence properties with these:
+`invSafety` combines the existing preview and evidence properties with these:
 
 | Property | Promise |
 | --- | --- |
-| `invGate` | Implementation, final check, fixes and publication require that the current model revision is the one last approved by a person |
-| `invVerified` | A formal run finishes only if the final check compared against the last human-approved model; before that, nothing counts as verified |
-| `invRounds` | Never more than `maxRounds` fixes; every fix used the newest list; a new list always needs a new decision |
-| `invExhausted` | An exhausted run used every round, verified nothing and published nothing |
+| `invGate` | Implementation, checks, fixes, pauses and publication rest on the model a person last approved |
+| `invVerified` | A formal run finishes only if the final check compared against that model |
+| `invRounds` | The AI starts at most `maxRounds` fixes without a human action, and a run without rounds is paused, not stuck |
+| `invInput` | Every fix uses the newest mismatch list |
+| `invStops` | Only `PR created` is published; every stop, pause or block publishes nothing |
+| `invCodeKept` | Written code is never lost once a check has found mismatches |
 
-`lastApproved` is written only by the human `approve` answer, so `invGate` does not
-rely on the workflow's own `approved` field. `step` also offers the final check
-older and never-shown models, which must be refused.
+Two fields keep these honest. `lastApproved` is written only by the human `approve`
+answer, from the picture that was shown. `unattended` counts AI-started fixes separately
+from `rounds` and is cleared only by human actions, so renewing `rounds` anywhere else
+breaks `invRounds`. `step` also offers the final check rejected, replaced and never-shown
+models, and approvals of revisions that were not shown; all must be refused.
 
 ## Checks
 
@@ -65,30 +82,40 @@ bash scripts/setup_formal.sh
 bash scripts/check_quint_formal_first.sh
 ```
 
-The existing CI step runs this script: typecheck, 29 witnesses, 1,000 seeded
+The existing CI step runs this script: typecheck, 37 witnesses, 1,000 seeded
 executions of up to 16 transitions, and a PNG drawn from the witnesses.
 `manager_quint_file.qnt` imports this model, so also run
 `bash scripts/check_manager_specs.sh` after changing it.
 
-Reaching exhaustion takes at least 16 transitions, so seeded runs of that length
-rarely get there; the `exhausted*` witnesses cover it directly. These extra local
-checks go deeper and are not part of CI:
+These extra local checks go deeper and are not part of CI. A person can renew the rounds
+again and again, so no depth limit covers every run. `quint_formal_first_inductive.qnt`
+closes that gap: the start state satisfies the properties, and one step from *any* state
+that satisfies them keeps them, so they hold for runs of any length in this model.
 
 ```sh
 source target/formal-tools/env.sh
-Q=tests/formal/node_modules/.bin/quint
-"$Q" run tests/formal/quint_formal_first.qnt --backend typescript --seed 57 \
+Q=../../tests/formal/node_modules/.bin/quint
+A='--backend apalache --apalache-version 0.62.1'
+cd target/formal-reports  # keeps Apalache's own output out of the repository root
+"$Q" run ../../tests/formal/quint_formal_first.qnt --backend typescript --seed 57 \
   --max-samples 20000 --max-steps 40 --invariant invSafety
-# From target/, so Apalache's own output stays out of the repository root.
-(cd target/formal-reports && ../../"$Q" verify ../../tests/formal/quint_formal_first.qnt \
-  --invariant invSafety --max-steps 18 --backend apalache --apalache-version 0.62.1)
+"$Q" verify ../../tests/formal/quint_formal_first.qnt --invariant invSafety --max-steps 18 $A
+"$Q" verify ../../tests/formal/quint_formal_first_inductive.qnt \
+  --init firstState --step oneStep --invariant inductive --max-steps 0 $A
+"$Q" verify ../../tests/formal/quint_formal_first_inductive.qnt \
+  --init anyState --step oneStep --invariant preserved --max-steps 1 $A
 ```
 
-Quint 0.33.0 and Apalache 0.62.1 found no violation in either. Twelve temporary
-one-guard breaks (for example: keep the old approval, accept any model, remove the
-bound) each made at least one witness fail.
+Quint 0.33.0 and Apalache 0.62.1 found no violation in any of them. Sixteen temporary
+one-guard breaks (for example: accept any model, renew rounds without a person, publish
+from a pause, discard code on rejection) each made at least one witness fail. The
+inductive check also caught all but one: re-running the main workflow after approval is
+wasteful, not unsafe.
 
-Regenerate the picture from `quint_final_recovery.dot`:
+The picture is in Japanese for its approver. Regenerate it from
+`quint_final_recovery.dot` with the Noto Sans CJK JP font installed (Debian or Ubuntu:
+`apt-get install fonts-noto-cjk`). Box sizes and positions are fixed because Graphviz
+cannot measure Japanese text, so look at the PNG after changing a label:
 
 ```sh
 cd tests/formal && node -e '
@@ -103,16 +130,17 @@ instance().then(viz => {
 
 ## Limits and notes for the implementation
 
-- The model is bounded and is not a proof of the Rust code. It says a person approved
-  the changed model, not that the model is strong enough. The review should therefore
-  show the mismatch list and the difference from the previous approved model.
-- The model allows either route after a mismatch and does not say who chooses. The
-  safety properties hold either way. The recommended design asks a person.
-- The route, round count and list must survive a restart. Selecting another workflow
-  step must not restore used rounds.
+- The model covers the design, not the Rust code. It says a person approved the changed
+  model, not that the model is strong enough. The review should therefore show the reason,
+  the mismatch list and the difference from the previous approved model.
+- Whether the AI judges code or model correctly is outside the model. Safety holds either way.
+- A model proposal waits for a person, so it stops unattended progress. The AI should
+  propose one only when fixing the code cannot satisfy the approved model.
+- Approved model, round count, list, reason and pause must survive a restart. Selecting
+  another workflow step must not renew the rounds.
 - `formal_drift.qnt` (repository models kept in step with code) runs before each final
   check with its own approval and repair limit; it is unchanged. `checkpoint.qnt` and
-  `manager_quint_file.qnt` are unchanged too. While a source model is being fixed it
+  `manager_quint_file.qnt` are unchanged too. While a source model is being changed it
   has no approval, so Manager must not bind it.
 - `.cruise/formal-coverage.toml` maps this model to the Rust code. Until the recovery
   is implemented, the model is deliberately ahead of that code.
