@@ -1320,6 +1320,9 @@ const INTERRUPTED_LAUNCH: &str =
     "Child child has an interrupted or uncertain launch; explicit review is required";
 const INTERRUPTED_RESUME: &str =
     "Child child has an interrupted resume dispatch; explicit review is required";
+// Earlier versions blocked the Goal with these after a single failed read.
+const UNREADABLE: &str = "Cannot recover child child: session not found: child";
+const UNACCOUNTED: &str = "Manager dispatch requires attention: cannot account for Manager child child: session not found: child";
 
 fn edit_child(fixture: &Fixture, edit: impl FnOnce(&mut SessionState)) {
     let mut child = fixture
@@ -1462,6 +1465,9 @@ async fn persisted_interruption_blocks_recover_in_every_saved_form() {
         (INTERRUPTED_LAUNCH, false, false, true),
         (INTERRUPTED_RESUME, true, true, true),
         (INTERRUPTED_RESUME, true, false, false),
+        (UNREADABLE, false, true, false),
+        (UNREADABLE, true, true, true),
+        (UNACCOUNTED, false, true, false),
     ] {
         let fixture = Fixture::new("blocked", false, starting);
         edit_goal(&fixture, |goal| {
@@ -1490,6 +1496,77 @@ async fn persisted_interruption_blocks_recover_in_every_saved_form() {
             }
         }
         recover_and_continue(&fixture, &instance, 0).await;
+    }
+}
+
+fn rename(from: &Path, to: &Path) {
+    fs::rename(from, to).unwrap_or_else(|error| panic!("rename {}: {error}", from.display()));
+}
+
+/// The reported dead end: the child keeps running, but its state file was not found.
+#[tokio::test]
+async fn unreadable_child_is_reattached_without_a_second_launch() {
+    for (legacy, finished) in [(false, false), (true, true)] {
+        let fixture = Fixture::new("active", false, false);
+        let instance = fixture.start().await;
+        assert!(manager(&fixture, &["resume", "g", "task"]).status.success());
+        wait_for_child_marker(&fixture, &instance).await;
+
+        let state = fixture.sessions.state_path("child");
+        let hidden = fixture.home.path().join("hidden");
+        rename(&state, &hidden);
+        eventually(|| fixture.goal()["status"] == "blocked").await;
+        let blocked = fixture.goal();
+        let reason = blocked["reason"].as_str().unwrap_or_default();
+        assert!(reason.starts_with(UNREADABLE), "{blocked}");
+        assert!(reason.contains("still running the child"), "{blocked}");
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("still cannot be read"),
+            "{output:?}"
+        );
+        assert_eq!(fixture.goal(), blocked);
+        rename(&hidden, &state);
+        if legacy {
+            edit_goal(&fixture, |goal| goal["reason"] = json!(UNREADABLE));
+        }
+        let release = || {
+            fs::write(fixture.home.path().join("release"), "")
+                .unwrap_or_else(|error| panic!("release child: {error}"));
+        };
+        let phase = || {
+            fixture
+                .sessions
+                .load("child")
+                .unwrap_or_else(|error| panic!("load child: {error}"))
+                .phase
+        };
+        if finished {
+            release();
+            eventually(|| phase() == SessionPhase::Completed).await;
+            assert_eq!(fixture.goal()["status"], "blocked");
+        }
+
+        let output = manager(&fixture, &["resume", "g"]);
+        assert!(output.status.success(), "{output:?}");
+        if !finished {
+            // The coordinator inspects the running child again and leaves it alone.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let goal = fixture.goal();
+            assert_eq!(goal["status"], "active", "{goal}");
+            assert_eq!(goal["reason"], Value::Null, "{goal}");
+            assert_eq!(phase(), SessionPhase::Running);
+            release();
+        }
+        eventually(|| fixture.goal()["execution"]["attempts"][0]["integrated"] == true).await;
+        let goal = fixture.goal();
+        assert_eq!(
+            goal["execution"]["attempts"].as_array().map(Vec::len),
+            Some(1),
+            "{goal}"
+        );
+        assert_eq!(launches(&fixture), 1);
     }
 }
 

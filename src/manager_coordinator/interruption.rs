@@ -1,5 +1,6 @@
-//! The block for a child whose process stopped without recording a result, and the explicit
-//! Goal resume that leaves it. Recovery only makes the child resumable; it starts nothing.
+//! The blocks for a child whose process stopped without recording a result and for a child
+//! whose saved session could not be read, and the explicit Goal resume that leaves them.
+//! Recovery makes a stopped child resumable and leaves any other as it is; it starts nothing.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,9 +15,24 @@ use crate::session::{SessionPhase, SessionState};
 const LAUNCH: &str = " has an interrupted or uncertain launch; explicit review is required";
 const RESUME: &str = " has an interrupted resume dispatch; explicit review is required";
 const DISPATCH: &str = " has an uncertain interrupted launch; review required";
+const DISPATCH_PREFIX: &str = "Manager dispatch requires attention: ";
+const UNREADABLE: &str = "Cannot recover child ";
+const UNACCOUNTED: &str = "cannot account for Manager child ";
 
-/// The interrupted child a Goal is blocked for, also when it was paused after the block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Interrupted,
+    /// The state of the child is unknown; it may be running or have finished.
+    Unreadable,
+}
+
+/// The child a Goal is blocked for, if a Goal resume can leave the block, also when it was
+/// paused after the block.
 pub(crate) fn blocked_child(goal: &Goal) -> Option<&str> {
+    block_cause(goal).map(|(child, _)| child)
+}
+
+fn block_cause(goal: &Goal) -> Option<(&str, Cause)> {
     let reason = match goal.status {
         GoalStatus::Blocked => goal.reason.as_deref()?,
         GoalStatus::Paused if goal.execution.paused_from == Some(GoalStatus::Blocked) => {
@@ -24,25 +40,89 @@ pub(crate) fn blocked_child(goal: &Goal) -> Option<&str> {
         }
         _ => return None,
     };
-    let (child, _) =
-        if let Some(rest) = reason.strip_prefix("Manager dispatch requires attention: ") {
-            rest.strip_prefix("Manager child ")?.split_once(DISPATCH)?
-        } else {
-            let rest = reason.strip_prefix("Child ")?;
-            rest.split_once(LAUNCH)
-                .or_else(|| rest.split_once(RESUME))?
-        };
-    Some(child)
+    if let Some(child) = unreadable_child(reason) {
+        return Some((child, Cause::Unreadable));
+    }
+    let (child, _) = if let Some(rest) = reason.strip_prefix(DISPATCH_PREFIX) {
+        rest.strip_prefix("Manager child ")?.split_once(DISPATCH)?
+    } else {
+        let rest = reason.strip_prefix("Child ")?;
+        rest.split_once(LAUNCH)
+            .or_else(|| rest.split_once(RESUME))?
+    };
+    Some((child, Cause::Interrupted))
+}
+
+/// Only a failed read of the session itself, wherever it happened. Earlier versions blocked
+/// the Goal with the same beginnings after one such read.
+fn unreadable_child(reason: &str) -> Option<&str> {
+    let (child, error) = if let Some(rest) = reason.strip_prefix(UNREADABLE).or_else(|| {
+        reason
+            .strip_prefix(DISPATCH_PREFIX)?
+            .strip_prefix(UNACCOUNTED)
+    }) {
+        rest.split_once(": ")?
+    } else {
+        let rest = reason.strip_prefix("Child ")?;
+        rest.split_once(" finalization requires attention: ")
+            .or_else(|| rest.split_once(" integration requires attention: "))?
+    };
+    [
+        "session not found: ",
+        "session error: failed to load session ",
+        "session error: failed to parse session ",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+    .then_some(child)
 }
 
 /// Appended to errors of task commands that need an active Goal.
 pub(super) fn hint(goal: &Goal) -> String {
-    blocked_child(goal).map_or_else(String::new, |child| {
+    block_cause(goal).map_or_else(String::new, |(child, cause)| {
+        let problem = match cause {
+            Cause::Interrupted => "was interrupted",
+            Cause::Unreadable => "could not be read",
+        };
         format!(
-            ": child {child} was interrupted; run `cruise manager resume {}` first",
+            ": child {child} {problem}; run `cruise manager resume {}` first",
             goal.id
         )
     })
+}
+
+fn reattach(goal_id: &str) -> String {
+    format!(
+        "Nothing was relaunched. Once the session can be read again, `cruise manager resume {goal_id}` reattaches to it without starting it again"
+    )
+}
+
+pub(super) fn unaccounted_error(goal_id: &str, child: &str, error: &CruiseError) -> CruiseError {
+    CruiseError::Other(format!(
+        "{UNACCOUNTED}{child}: {error}. {}",
+        reattach(goal_id)
+    ))
+}
+
+/// Block the Goal for a child whose session stayed unreadable. The caller holds `CONTROL`.
+pub(super) fn block_unreadable(
+    anchor: &Path,
+    goal: &Goal,
+    attempt: &TaskAttempt,
+    error: &CruiseError,
+    running: bool,
+) -> Result<Option<String>> {
+    let reason = format!(
+        "{UNREADABLE}{}: {error}.{} {}.",
+        attempt.session_id,
+        if running {
+            " This daemon is still running the child."
+        } else {
+            ""
+        },
+        reattach(&goal.id)
+    );
+    save_block(anchor, goal, attempt, reason)
 }
 
 pub(super) fn dispatch_error(goal: &Goal, attempt: &TaskAttempt) -> CruiseError {
@@ -73,10 +153,19 @@ pub(super) fn block(
         attempt.session_id,
         if resume { RESUME } else { LAUNCH },
     );
-    manager::update_goal(anchor, goal_id, |current| {
+    save_block(anchor, goal, attempt, reason)
+}
+
+fn save_block(
+    anchor: &Path,
+    goal: &Goal,
+    attempt: &TaskAttempt,
+    reason: String,
+) -> Result<Option<String>> {
+    manager::update_goal(anchor, &goal.id, |current| {
         // `goal` was read before the caller took `CONTROL`.
         let same = current
-            .latest_attempt(task)
+            .latest_attempt(&attempt.task_id)
             .is_some_and(|latest| latest.session_id == attempt.session_id);
         if current.status != GoalStatus::Active || !same {
             return Ok(None);
@@ -133,11 +222,11 @@ fn other<T>(message: String) -> Result<T> {
 }
 
 /// Suspend every interrupted child of the Goal, the `named` one first. The returned claims
-/// keep them from starting.
+/// keep them from starting. Without `named`, any child may be running or have finished.
 fn suspend_interrupted<'a>(
     application: &CruiseApplication,
     goal: &'a Goal,
-    named: &str,
+    named: Option<&str>,
 ) -> Result<(Vec<&'a TaskAttempt>, Vec<OperationClaim>)> {
     let mut claims = Vec::new();
     let mut interrupted: Vec<&TaskAttempt> = Vec::new();
@@ -152,21 +241,26 @@ fn suspend_interrupted<'a>(
         {
             continue;
         }
-        let mut child = application.read_session(&attempt.session_id)?;
+        let store = application.managed_session_store();
+        let mut child = store.load_saved(&attempt.session_id, "resuming a Goal")?;
         if child.managed_child.as_ref() != Some(&owner(goal, attempt)) {
             return other(format!("Child {} has a different owner", child.id));
         }
-        let is_named = child.id == named;
+        let is_named = named == Some(child.id.as_str());
         if let Some(pid) = possible_owner(application, &child)? {
             if is_named {
                 return other(format!(
-                    "Child {named} is still running in PID {pid}; nothing was changed. Wait for it to finish or stop it, then run `cruise manager resume {}` again",
-                    goal.id
+                    "Child {} is still running in PID {pid}; nothing was changed. Wait for it to finish or stop it, then run `cruise manager resume {}` again",
+                    child.id, goal.id
                 ));
             }
             continue;
         }
-        if !is_named && !attempt.resume_starting && !stopped_while_running(&child) {
+        // The owner may have saved its outcome between the read and the check.
+        child = store.load_saved(&attempt.session_id, "resuming a Goal")?;
+        let resume_interrupted =
+            attempt.resume_starting && !matches!(child.phase, SessionPhase::Completed);
+        if !is_named && !resume_interrupted && !stopped_while_running(&child) {
             continue;
         }
         if attempt.result_sha.is_some()
@@ -186,7 +280,7 @@ fn suspend_interrupted<'a>(
         if stopped_while_running(&child) {
             child.phase = SessionPhase::Suspended;
             child.clear_runner();
-            application.managed_session_store().save(&child)?;
+            store.save(&child)?;
         }
         if is_named {
             interrupted.insert(0, attempt);
@@ -198,11 +292,22 @@ fn suspend_interrupted<'a>(
 }
 
 /// Make a Goal blocked for an interruption active again and its interrupted children
-/// resumable, once no process executes them. The caller holds `CONTROL`.
+/// resumable, once no process executes them. After an unreadable session, the coordinator
+/// continues with a child that is running or has finished. The caller holds `CONTROL`.
 pub(super) fn recover(application: &CruiseApplication, cwd: &Path, goal: &Goal) -> Result<Goal> {
-    let Some(named) = blocked_child(goal) else {
-        return other("Goal is not blocked for an interrupted child".into());
+    let Some((child, cause)) = block_cause(goal) else {
+        return other("Goal is not blocked for an interrupted or unreadable child".into());
     };
+    let named = (cause == Cause::Interrupted).then_some(child);
+    if named.is_none()
+        && let Err(error) = application
+            .managed_session_store()
+            .load_saved(child, "resuming a Goal")
+    {
+        return other(format!(
+            "Child {child} still cannot be read, so the Goal stays blocked and nothing was changed: {error}"
+        ));
+    }
     // As for a retry, validate the attempt identities although the Goal is blocked.
     let mut validation = goal.clone();
     validation.status = GoalStatus::Active;
@@ -210,14 +315,15 @@ pub(super) fn recover(application: &CruiseApplication, cwd: &Path, goal: &Goal) 
     // The claims are held until the Goal is saved.
     let (interrupted, _claims) = suspend_interrupted(application, goal, named)?;
     // A dispatch block can name the child of another Goal, which is recovered on its own.
-    let own = goal
-        .execution
-        .attempts
-        .iter()
-        .any(|a| a.session_id == named);
-    if own && interrupted.first().is_none_or(|a| a.session_id != named) {
+    let own = named.is_some_and(|named| {
+        goal.execution
+            .attempts
+            .iter()
+            .any(|a| a.session_id == named)
+    });
+    if own && interrupted.first().is_none_or(|a| a.session_id != child) {
         return other(format!(
-            "Child {named} is no longer the current attempt of its task; explicit review is required"
+            "Child {child} is no longer the current attempt of its task; explicit review is required"
         ));
     }
     let reason = interrupted.split_first().map(|(first, rest)| {

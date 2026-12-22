@@ -90,6 +90,7 @@ pub mod sdk_tools;
 pub mod session;
 pub mod session_config;
 pub mod session_edit;
+mod session_read;
 mod ssh_cmd;
 pub mod step;
 pub mod telemetry;

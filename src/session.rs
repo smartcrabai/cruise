@@ -660,6 +660,30 @@ impl SessionState {
     }
 }
 
+/// Why a state file could not be loaded, with the underlying error.
+pub(crate) enum StateReadError {
+    InvalidId(CruiseError),
+    Io(std::io::Error),
+    Parse(serde_json::Error),
+}
+
+impl StateReadError {
+    pub(crate) fn into_error(self, id: &str) -> CruiseError {
+        match self {
+            Self::InvalidId(error) => error,
+            Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                CruiseError::SessionNotFound(id.to_owned())
+            }
+            Self::Io(error) => {
+                CruiseError::SessionError(format!("failed to load session {id}: {error}"))
+            }
+            Self::Parse(error) => {
+                CruiseError::SessionError(format!("failed to parse session {id}: {error}"))
+            }
+        }
+    }
+}
+
 /// Manages sessions stored under `<base>/sessions/`.
 #[derive(Clone)]
 pub struct SessionManager {
@@ -961,7 +985,7 @@ impl SessionManager {
                     )));
                 }
                 if dir.join("state.json").exists() {
-                    let existing = self.load(&state.id)?;
+                    let existing = self.load_saved(&state.id, "publishing a Manager child")?;
                     if existing.managed_child.as_ref() != Some(owner) {
                         return Err(CruiseError::Other(format!(
                             "session {} owner mismatch",
@@ -1071,18 +1095,17 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> Result<(SessionState, SessionStateFingerprint)> {
-        validate_session_id(id)?;
-        let path = self.state_path(id);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CruiseError::SessionNotFound(id.to_owned())
-            } else {
-                CruiseError::SessionError(format!("failed to load session {id}: {e}"))
-            }
-        })?;
+        self.read_state(id).map_err(|error| error.into_error(id))
+    }
+
+    pub(crate) fn read_state(
+        &self,
+        id: &str,
+    ) -> std::result::Result<(SessionState, SessionStateFingerprint), StateReadError> {
+        validate_session_id(id).map_err(StateReadError::InvalidId)?;
+        let bytes = std::fs::read(self.state_path(id)).map_err(StateReadError::Io)?;
         let fingerprint = SessionStateFingerprint::from_bytes(&bytes);
-        let state = serde_json::from_slice(&bytes)
-            .map_err(|e| CruiseError::SessionError(format!("failed to parse session {id}: {e}")))?;
+        let state = serde_json::from_slice(&bytes).map_err(StateReadError::Parse)?;
         Ok((state, fingerprint))
     }
 

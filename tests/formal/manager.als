@@ -100,13 +100,14 @@ pred resume[a,b: State] {
   unchanged[a,b] and b.event = Resume
 }
 pred fail[a,b: State] { a.phase = Active and b.phase = Blocked and unchanged[a,b] and b.event = Fail }
-// The run of a launched task stopped without a result.
+// The run of a launched task stopped without a result, or its session stayed unreadable.
 pred interrupt[a,b: State] {
   a.phase = Active and b.phase = Blocked and some b.interrupted
   b.interrupted in a.launched - done[a] and unchanged[a,b] and b.event = Interrupt
 }
 // Explicit Goal resume after an interruption, also when it was paused meanwhile. The
-// process owning the run is modeled in manager_corrections.qnt.
+// process owning the run is modeled in manager_corrections.qnt, the reads of the session
+// and a run that outlives the block in manager_child_read.qnt.
 pred recover[a,b: State] {
   a.phase in Blocked + Paused and some a.interrupted and b.phase = Active
   unchanged[a,b] and b.event = Recover

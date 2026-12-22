@@ -75,6 +75,7 @@
 
 ### Fixed
 
+- Stop blocking a Manager Goal after one failed read of a child session. Cruise now reads it up to five times within about 750 ms and logs each failure in `daemon.log` with the operation, path, error, and surrounding files. If the session stays unreadable, the Goal is blocked with a reason that tells a missing session directory from a missing `state.json`. Once it is readable, `cruise manager resume GOAL` (or Resume in the WebUI) reattaches to the child without starting it again; this also recovers Goals that earlier versions blocked with `Cannot recover child ID: session not found`.
 - Recover a Manager Goal that stayed blocked with `has an interrupted or uncertain launch` or `has an interrupted resume dispatch` after the daemon was killed while a child ran. Once no process executes the child, `cruise manager resume GOAL` (or Resume in the WebUI) makes the Goal active again and `cruise manager resume GOAL TASK` continues the child in its worktree; nothing is relaunched automatically. If the owner is still alive, the command names its PID and changes nothing. Goals blocked by earlier versions recover the same way.
 - Shut the daemon down gracefully on SIGHUP and SIGQUIT, which previously ended it without a log line and left its runs behind. A SIGHUP that the parent process ignores, as with `nohup`, stays ignored.
 - Treat a killed process that its parent has not reaped yet as dead, so a killed daemon in a container without an init process no longer appears to be running.

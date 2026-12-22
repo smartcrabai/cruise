@@ -391,7 +391,72 @@ async fn finalize_and_integrate_child(
     Ok(true)
 }
 
-async fn inspect_goal_children(
+/// What one inspection of a child found.
+enum Observation {
+    /// No process executes the child.
+    Stopped(Box<crate::session::SessionState>),
+    /// Nothing to do: it is running, or the Goal changed meanwhile.
+    Skip,
+    Unsafe(String),
+    /// The session could not be read; look again after this pause.
+    Unread(std::time::Duration),
+}
+
+/// Takes `CONTROL` only for this one look, so that waiting for a readable session does not
+/// hold up commands.
+fn observe_child(
+    application: &CruiseApplication,
+    goal: &Goal,
+    anchor: &Path,
+    attempt: &TaskAttempt,
+    reads: &mut crate::session_read::Reads<'_>,
+    interrupted_resumes: Option<&HashSet<String>>,
+) -> Observation {
+    use crate::session_read::Read;
+
+    // A run is claimed under this gate and saves its outcome before it drops the claim,
+    // so a session read after the claim check is not a run that is just finishing.
+    let _guard = CONTROL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = application.runtime();
+    let claimed = runtime.active_operation(&attempt.session_id).is_some();
+    let (blocked, child) = match reads.read() {
+        Read::Loaded(mut child) => {
+            application.managed_session_store().reconcile_running_phase(
+                &mut child,
+                runtime.active_identity(&attempt.session_id).is_some(),
+            );
+            if child.managed_child.as_ref() != Some(&owner(goal, attempt)) {
+                return Observation::Unsafe(format!(
+                    "Child {} has a different owner",
+                    attempt.session_id
+                ));
+            }
+            if claimed || child.live_foreign_runner_pid().is_some() {
+                return Observation::Skip;
+            }
+            let blocked = interruption::block(anchor, goal, attempt, &child, interrupted_resumes);
+            (blocked, Some(child))
+        }
+        Read::Retry(delay) => return Observation::Unread(delay),
+        Read::Failed(error) => (
+            interruption::block_unreadable(anchor, goal, attempt, &error, claimed),
+            None,
+        ),
+    };
+    match (blocked, child) {
+        (Ok(None), Some(child)) => Observation::Stopped(child),
+        (Ok(None), None) => Observation::Skip,
+        (Ok(Some(reason)), _) => Observation::Unsafe(reason),
+        (Err(error), _) => Observation::Unsafe(format!(
+            "Could not record the interruption of child {}: {error}",
+            attempt.session_id
+        )),
+    }
+}
+
+pub(crate) async fn inspect_goal_children(
     application: &CruiseApplication,
     goal: &Goal,
     anchor: &Path,
@@ -416,50 +481,30 @@ async fn inspect_goal_children(
         if attempt.launch_started == Some(false) {
             continue;
         }
-        // A run is claimed under this gate and saves its outcome before it drops the claim,
-        // so a session read after the claim check is not a run that is just finishing.
-        let guard = CONTROL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let claimed = application
-            .runtime()
-            .active_operation(&attempt.session_id)
-            .is_some();
-        let child = match application.reconcile_session(&attempt.session_id) {
-            Ok(child) => child,
-            Err(error) => {
-                unsafe_state = Some(format!(
-                    "Cannot recover child {}: {error}",
-                    attempt.session_id
-                ));
-                break;
+        let mut reads = crate::session_read::Reads::new(
+            application.managed_session_store(),
+            &attempt.session_id,
+            "inspecting the children of a Goal",
+        );
+        let child = loop {
+            match observe_child(
+                application,
+                goal,
+                anchor,
+                attempt,
+                &mut reads,
+                interrupted_resumes,
+            ) {
+                Observation::Stopped(child) => break Some(child),
+                Observation::Skip => break None,
+                Observation::Unsafe(reason) => return Some(reason),
+                Observation::Unread(delay) => tokio::select! {
+                    () = stop.cancelled() => return None,
+                    () = tokio::time::sleep(delay) => {}
+                },
             }
         };
-        if child.managed_child.as_ref() != Some(&owner(goal, attempt)) {
-            unsafe_state = Some(format!(
-                "Child {} has a different owner",
-                attempt.session_id
-            ));
-            break;
-        }
-        if claimed || child.live_foreign_runner_pid().is_some() {
-            continue;
-        }
-        match interruption::block(anchor, goal, attempt, &child, interrupted_resumes) {
-            Ok(None) => {}
-            Ok(Some(reason)) => {
-                unsafe_state = Some(reason);
-                break;
-            }
-            Err(error) => {
-                unsafe_state = Some(format!(
-                    "Could not record the interruption of child {}: {error}",
-                    attempt.session_id
-                ));
-                break;
-            }
-        }
-        drop(guard);
+        let Some(child) = child else { continue };
         match child.phase {
             crate::session::SessionPhase::Completed => {
                 match finalize_and_integrate_child(application, goal, anchor, attempt, stop).await {
@@ -1121,14 +1166,18 @@ fn count_active_children(
                         "duplicate Manager child reservation".into(),
                     ));
                 }
-                let child = application
-                    .read_session(&attempt.session_id)
-                    .map_err(|error| {
-                        CruiseError::Other(format!(
-                            "cannot account for Manager child {}: {error}",
-                            attempt.session_id
-                        ))
-                    });
+                let store = application.managed_session_store();
+                // A reservation has no session until it is published.
+                let unpublished = attempt.launch_started == Some(false)
+                    && !store.state_path(&attempt.session_id).exists();
+                let child = if unpublished {
+                    store.load(&attempt.session_id)
+                } else {
+                    store.load_saved(&attempt.session_id, "counting active Manager children")
+                }
+                .map_err(|error| {
+                    interruption::unaccounted_error(goal_id, &attempt.session_id, &error)
+                });
                 let child = match child {
                     Ok(child) => child,
                     Err(error) if attempt.launch_started == Some(false) => {
@@ -1750,7 +1799,9 @@ async fn finalize_child_inner(
             .iter()
             .find(|attempt| attempt.task_id == task_id && attempt.attempt == attempt_number)
             .ok_or_else(|| CruiseError::Other("unknown Manager task attempt".into()))?;
-        let child = application.read_session(&attempt.session_id)?;
+        let child = application
+            .managed_session_store()
+            .load_saved(&attempt.session_id, "finalizing a Manager child")?;
         if child.managed_child.as_ref() != Some(&owner(goal, attempt))
             || child.phase != crate::session::SessionPhase::Completed
         {
@@ -1834,7 +1885,9 @@ fn validate_integrated_child(
     repository: &Path,
     result: &str,
 ) -> Result<()> {
-    let child = application.read_session(&attempt.session_id)?;
+    let child = application
+        .managed_session_store()
+        .load_saved(&attempt.session_id, "integrating a Manager child")?;
     if child.managed_child.as_ref() != Some(&owner(goal, attempt))
         || child.phase != crate::session::SessionPhase::Completed
     {
@@ -2821,8 +2874,8 @@ pub(crate) fn retry_goal(
     crate::manager_publication::retry_verification(cwd, goal_id)
 }
 
-/// Restore the pre-pause state, or leave the block for an interrupted child, without
-/// retrying failed or interrupted attempts.
+/// Restore the pre-pause state, or leave the block for an interrupted or unreadable child,
+/// without retrying failed or interrupted attempts.
 pub(crate) fn resume(application: &CruiseApplication, cwd: &Path, goal_id: &str) -> Result<Goal> {
     let _guard = CONTROL
         .lock()

@@ -3,7 +3,7 @@
 // and an evidence run, while a sibling integrates, the child worktree changes and the
 // daemon restarts. A review is the tuple a preview was saved against. Atomic actions
 // abstract the control and writer locks. `blocked` is only the block for an interrupted
-// execution. `owner` stands for the process that executes the attempt; it can outlive the
+// execution; manager_child_read.qnt models the one for an unreadable session. `owner` stands for the process that executes the attempt; it can outlive the
 // daemon's record of it. Does not model Git, check commands, the plan text, capacity,
 // pause, processes orphaned by a killed owner, or more than one task.
 // Production: manager_coordinator::corrections::{preview, approve, launch_mismatch},
