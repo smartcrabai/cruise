@@ -1070,6 +1070,86 @@ async fn manager_interrupted_goal_offers_resume_until_it_is_active_again() {
 }
 
 #[tokio::test]
+async fn manager_goal_is_blocked_only_when_a_child_session_stays_unreadable() {
+    let harness = harness();
+    let _data = isolate_records(&harness);
+    let repo = repository(&harness);
+    let active = goal(&repo);
+    let child = seed_failed_child(&harness, &repo, &active, false);
+    let application = crate::application::CruiseApplication::new(harness.manager.clone());
+    let inspected = snapshot(&repo).goals.remove(0);
+    let stop = crate::cancellation::CancellationToken::new();
+    let inspect = || {
+        crate::manager_coordinator::inspect_goal_children(
+            &application,
+            &inspected,
+            &repo,
+            &stop,
+            None,
+        )
+    };
+    let state = harness.manager.state_path(&child.id);
+    let session = harness.manager.sessions_dir().join(&child.id);
+    let rename = |from: &Path, to: &Path| {
+        std::fs::rename(from, to).unwrap_or_else(|e| panic!("rename {}: {e}", from.display()));
+    };
+
+    // Polled in order: the first read fails, and the file is back before the second.
+    let hidden = harness.dir.path().join("hidden");
+    rename(&state, &hidden);
+    let (outcome, ()) = tokio::join!(inspect(), async { rename(&hidden, &state) });
+    assert_eq!(outcome, None);
+    let saved = snapshot(&repo).goals.remove(0);
+    assert_eq!(saved.status, GoalStatus::Active);
+    assert!(
+        saved
+            .reason
+            .is_some_and(|reason| reason.contains("fixture failed"))
+    );
+
+    for (path, finding) in [
+        (
+            &state,
+            "Its directory exists, but state.json could not be found",
+        ),
+        (
+            &session,
+            "The session is gone: its directory does not exist",
+        ),
+    ] {
+        rename(path, &hidden);
+        let reason = inspect()
+            .await
+            .unwrap_or_else(|| panic!("an unreadable child must block the Goal"));
+        rename(&hidden, path);
+        for part in [
+            format!(
+                "Cannot recover child {0}: session not found: {0}. ",
+                child.id
+            ),
+            finding.to_owned(),
+            format!("5 reads of {}", state.display()),
+            "NotFound".to_owned(),
+            format!("`cruise manager resume {}`", active.id),
+        ] {
+            assert!(reason.contains(&part), "{part}: {reason}");
+        }
+        let blocked = snapshot(&repo).goals.remove(0);
+        assert_eq!(blocked.status, GoalStatus::Blocked);
+        assert_eq!(blocked.reason, Some(reason));
+
+        let uri = format!("/webui/manager/{}/resume", key(&repo));
+        let (_, _, html) = get(&harness, &format!("/manager/{}", key(&repo)), &[]).await;
+        assert!(html.contains(&format!("{uri}\"")), "{html}");
+        let (status, _, html) = submit(&harness, &uri, &[("goal_id", &active.id)]).await;
+        assert!(status.is_success(), "{status}: {html}");
+        let resumed = snapshot(&repo).goals.remove(0);
+        assert_eq!(resumed.status, GoalStatus::Active);
+        assert_eq!(resumed.reason, None);
+    }
+}
+
+#[tokio::test]
 async fn manager_answer_unknown_prompt_returns_conflict_fragment() {
     let harness = harness();
     let _data = isolate_records(&harness);

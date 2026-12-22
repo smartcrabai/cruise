@@ -4344,7 +4344,7 @@ impl CruiseApplication {
         log_sink: Option<Arc<dyn LogSink>>,
     ) -> Result<SessionState> {
         let id = claim.session_id().to_owned();
-        let state = self.manager.load(&id)?;
+        let state = self.manager.load_saved(&id, "starting a run")?;
         let quint = if state.managed_child.is_some() {
             crate::manager_coordinator::validate_claimed_child(self, &claim, &state)?
         } else {
@@ -5334,7 +5334,7 @@ fn setup_run_blocking(
     token: &CancellationToken,
     options: RunSetupOptions,
 ) -> Result<RunSetup> {
-    let mut state = manager.load(id)?;
+    let mut state = manager.load_saved(id, "starting a run")?;
     ensure_no_live_foreign_runner(&state)?;
     if let Some(cleanup) = options.cleanup_after_pr_override {
         state.cleanup_after_pr_override = Some(cleanup);
