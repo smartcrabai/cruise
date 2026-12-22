@@ -262,7 +262,8 @@ pub(crate) fn validate(cwd: &Path, plan: &Path) -> Result<String> {
     }
     let mut proofs = Vec::new();
     if !state.touched.is_empty() {
-        let report: Report = serde_json::from_str(crate::artifacts::read(&root, REPORT)?.trim())
+        let text = crate::artifacts::read(&root, REPORT)?;
+        let report: Report = serde_json::from_str(crate::step_report::json_object(&text))
             .map_err(|err| evidence_error(&format!("invalid evidence report: {err}")))?;
         let mut total = 0;
         let mut count = 0;

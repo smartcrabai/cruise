@@ -184,7 +184,8 @@ fn parse<T: for<'de> Deserialize<'de>>(output: &str, what: &str) -> Result<T> {
     if output.len() > MODEL_LIMIT {
         return Err(error(format!("Oversized {what}")));
     }
-    serde_json::from_str(output.trim()).map_err(|err| error(format!("Invalid {what}: {err}")))
+    serde_json::from_str(crate::step_report::json_object(output))
+        .map_err(|err| error(format!("Invalid {what}: {err}")))
 }
 
 /// Move `entry`'s sync commit to `head` in the coverage text.
@@ -455,6 +456,20 @@ mod tests {
             covers: vec!["src/gate.rs".into(), "builtin/**/*.yaml".into()],
             sync: "a".repeat(40),
         }
+    }
+
+    #[test]
+    fn a_report_is_read_from_a_turn_with_other_messages() {
+        let report = r#"{"classes":["structural"],"property_changed":false,"evidence":"none","mutation":null}"#;
+        for output in [
+            report.to_owned(),
+            format!("Checked the model.\n\n{report}\n\nDone."),
+        ] {
+            let parsed: Maintained =
+                parse(&output, "report").unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(parsed.classes, ["structural"]);
+        }
+        assert!(parse::<Maintained>("Done.", "report").is_err());
     }
 
     #[test]

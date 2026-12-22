@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use self::bridge::{ToolBridge, ToolSet};
 use self::rpc::{Connection, Incoming, METHOD_NOT_FOUND, RpcError};
-use crate::backend::stream::{LimitError, StreamChunk};
+use crate::backend::stream::{LimitError, StreamChunk, TurnText};
 use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::config::{McpServers, PermissionMode};
@@ -691,7 +691,7 @@ impl Host {
             worktree: &config.cwd,
             user_mcp_servers: &user_mcp,
         };
-        let mut text = String::new();
+        let mut text = TurnText::default();
         let mut violation: Option<String> = None;
         let mut cancel_deadline: Option<Instant> = None;
         // Devin 3000.17.20 sends the full tool call as a `tool_call` session
@@ -754,7 +754,7 @@ impl Host {
                     }
                     let reason = response["stopReason"].as_str().unwrap_or("unknown");
                     return Ok(match reason {
-                        "end_turn" => (StreamChunk::Done(text), true),
+                        "end_turn" => (StreamChunk::Done(text.full_text()), true),
                         "cancelled" if cancel_deadline.is_some() => {
                             (StreamChunk::Error("Devin turn cancelled".to_owned()), true)
                         }
@@ -784,7 +784,8 @@ impl Host {
                             if update["content"]["type"] == "text"
                                 && let Some(delta) = update["content"]["text"].as_str()
                             {
-                                text.push_str(delta);
+                                let message_id = update["messageId"].as_str();
+                                text.append(message_id.map(str::to_owned), delta);
                                 tx.send(StreamChunk::Delta(delta.to_owned()))
                                     .map_err(|_| closed())?;
                             }
@@ -799,6 +800,9 @@ impl Host {
                             }
                         }
                         Some("tool_call") => {
+                            // `messageId` is optional in ACP. Without it, a tool
+                            // call is the only sign that the message ended.
+                            text.finish_message(None);
                             if let Some(id) = update["toolCallId"].as_str() {
                                 observed_tool_calls.insert(id.to_owned(), update.clone());
                             }

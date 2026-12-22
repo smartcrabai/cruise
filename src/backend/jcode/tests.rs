@@ -476,6 +476,90 @@ fn session_tool_round_trip_records_skip_step_and_final_text() {
     );
 }
 
+/// Run one turn whose text events are `(message_id, event)` in order.
+fn turn_text(events: Vec<jcode_sdk::ApiEvent>) -> String {
+    let client = fake_harness(move |frame, writer| match &frame.request {
+        ApiRequest::CreateSession { .. } => send_reply(
+            frame,
+            jcode_sdk::ApiEvent::Attached {
+                session: session("s1"),
+            },
+            writer,
+        ),
+        ApiRequest::SendMessage { session_id, .. } => {
+            send_message_accepted(writer, session_id);
+            for event in &events {
+                send_event(event.clone(), writer);
+            }
+            send_event(
+                jcode_sdk::ApiEvent::TurnDone {
+                    session_id: session_id.clone(),
+                    pending_soft_interrupts: None,
+                },
+                writer,
+            );
+        }
+        _ => send_reply(frame, jcode_sdk::ApiEvent::Ok, writer),
+    });
+    let (chunks, worker) = spawn_turn(client, JcodeRunnerConfig::default());
+    while chunks.recv().is_ok() {}
+    let (result, _, _home) = worker
+        .join()
+        .unwrap_or_else(|_| panic!("turn worker panicked"));
+    match result {
+        Ok(StreamChunk::Done(text)) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn finished_message(id: &str, text: &str) -> [jcode_sdk::ApiEvent; 2] {
+    [
+        jcode_sdk::ApiEvent::TextDelta {
+            session_id: "s1".to_string(),
+            text: text.to_string(),
+            message_id: Some(id.to_string()),
+        },
+        jcode_sdk::ApiEvent::TextDone {
+            session_id: "s1".to_string(),
+            message_id: Some(id.to_string()),
+        },
+    ]
+}
+
+#[test]
+fn done_carries_every_message_of_the_turn_not_only_the_last() {
+    const REPORT: &str = "# Consolidated Findings\n\n## Worklist\n\n### W1 | critical | src/queue.rs:88\n- contributing findings: REV-1\n\n### W2 | minor | docs/usage.md:31\n- contributing findings: DOC-1\n";
+    const CLOSING: &str = "The worklist report was delivered and recorded as complete.";
+    let mut events = finished_message("text-1", REPORT).to_vec();
+    events.push(jcode_sdk::ApiEvent::ToolStart {
+        session_id: "s1".to_string(),
+        call_id: "call-1".to_string(),
+        name: "bash".to_string(),
+    });
+    events.extend(finished_message("text-2", CLOSING));
+    assert_eq!(
+        turn_text(events),
+        format!("{}\n\n{CLOSING}", REPORT.trim_end())
+    );
+    // A single message, including its trailing newline, is unchanged.
+    assert_eq!(
+        turn_text(finished_message("text-1", REPORT).to_vec()),
+        REPORT
+    );
+}
+
+#[test]
+fn a_retracted_message_leaves_the_turn_text() {
+    let mut events = finished_message("text-1", "draft").to_vec();
+    events.push(jcode_sdk::ApiEvent::TextReplace {
+        session_id: "s1".to_string(),
+        text: String::new(),
+        message_id: Some("text-1".to_string()),
+    });
+    events.extend(finished_message("text-2", "answer"));
+    assert_eq!(turn_text(events), "answer");
+}
+
 #[test]
 fn attaching_a_session_reapplies_tools_and_dispatches_them() {
     let reason_store = Arc::new(Mutex::new(None));

@@ -35,8 +35,11 @@ pub enum StreamChunk {
     Usage(crate::usage::UsageRound),
     /// Streaming text delta from the assistant.
     Delta(String),
-    /// Final completion with the full assistant text (may be empty if all text
-    /// was already surfaced via `Delta`).
+    /// Final completion with the full assistant text of the turn: every message
+    /// the agent wrote, not only the last one, joined as [`TurnText::full_text`]
+    /// does. It replaces the text accumulated from `Delta`, so a backend must
+    /// never send a part of the turn here (it may send an empty string if all
+    /// text was already surfaced via `Delta`).
     Done(String),
     /// The backend session id for this run (newly generated or resumed).
     /// Emitted once, before the terminal chunk, so consumers can persist it for
@@ -61,6 +64,80 @@ pub enum StreamChunk {
     PromptLimit(LimitError),
     /// Any other error (provider error, transport error, ...) -- stringified.
     Error(String),
+}
+
+/// Collects the assistant text of one turn, message by message.
+///
+/// An agent often writes several messages in a turn: narration between tool
+/// calls, the requested report, then a short closing remark. The step output
+/// (`output_file`, `{prev.output}`) is the text of all of them. SDK backends
+/// build it here; the command backend keeps the command's whole stdout.
+#[derive(Default)]
+pub(crate) struct TurnText {
+    messages: Vec<TurnMessage>,
+}
+
+struct TurnMessage {
+    /// Provider correlation id, when the backend reports one.
+    id: Option<String>,
+    text: String,
+    done: bool,
+}
+
+impl TurnText {
+    /// The message `id` names, or the open anonymous message for `None`.
+    fn position(&self, id: Option<&String>) -> Option<usize> {
+        self.messages
+            .iter()
+            .rposition(|message| message.id.as_ref() == id && (id.is_some() || !message.done))
+    }
+
+    fn message(&mut self, id: Option<String>) -> &mut TurnMessage {
+        let index = self.position(id.as_ref()).unwrap_or_else(|| {
+            self.messages.push(TurnMessage {
+                id,
+                text: String::new(),
+                done: false,
+            });
+            self.messages.len() - 1
+        });
+        &mut self.messages[index]
+    }
+
+    pub(crate) fn append(&mut self, id: Option<String>, delta: &str) {
+        self.message(id).text.push_str(delta);
+    }
+
+    /// Replace a message's text; an empty replacement retracts the message.
+    pub(crate) fn replace(&mut self, id: Option<String>, text: String) {
+        self.message(id).text = text;
+    }
+
+    /// End a message, so later text without an id starts a new one.
+    pub(crate) fn finish_message(&mut self, id: Option<&String>) {
+        if let Some(index) = self.position(id) {
+            self.messages[index].done = true;
+        }
+    }
+
+    /// Every nonblank message of the turn in order, with one blank line between
+    /// messages so a heading or marker that starts a message also starts a
+    /// line. The text of a single-message turn is returned unchanged.
+    pub(crate) fn full_text(&self) -> String {
+        let mut full = String::new();
+        for message in &self.messages {
+            if message.text.trim().is_empty() {
+                continue;
+            }
+            if !full.is_empty() {
+                while !full.ends_with("\n\n") {
+                    full.push('\n');
+                }
+            }
+            full.push_str(&message.text);
+        }
+        full
+    }
 }
 
 /// Buffers streamed token fragments and emits them as complete lines, so a
@@ -371,6 +448,56 @@ mod tests {
                 assert!(message.contains("retry-after: 30"), "got: {message}");
             }
             other => panic!("expected Limited, got {other:?}"),
+        }
+    }
+
+    // -- TurnText -------------------------------------------------------------
+
+    #[test]
+    fn turn_text_keeps_every_message_separated_by_one_blank_line() {
+        let mut text = TurnText::default();
+        for (id, message) in [
+            ("a", "one"),
+            ("b", "two\n"),
+            ("c", " \n"),
+            ("d", "## Three"),
+        ] {
+            text.append(Some(id.to_string()), message);
+            text.finish_message(Some(&id.to_string()));
+        }
+        assert_eq!(text.full_text(), "one\n\ntwo\n\n## Three");
+    }
+
+    #[test]
+    fn turn_text_separates_anonymous_messages_only_when_finished() {
+        let mut text = TurnText::default();
+        text.append(None, "Hel");
+        text.append(None, "lo");
+        text.finish_message(None);
+        // A boundary without open text is not a message.
+        text.finish_message(None);
+        text.append(None, "world");
+        assert_eq!(text.full_text(), "Hello\n\nworld");
+    }
+
+    #[test]
+    fn turn_text_applies_replacements_and_retractions_after_the_message_ended() {
+        let mut text = TurnText::default();
+        for (id, message) in [("a", "draft"), ("b", "retracted"), ("c", "end")] {
+            text.append(Some(id.to_string()), message);
+            text.finish_message(Some(&id.to_string()));
+        }
+        text.replace(Some("a".to_string()), "final".to_string());
+        text.replace(Some("b".to_string()), String::new());
+        assert_eq!(text.full_text(), "final\n\nend");
+    }
+
+    #[test]
+    fn turn_text_returns_a_single_message_unchanged() {
+        for message in ["plain", "\n  padded  \n\n\n", "no newline\r\n"] {
+            let mut text = TurnText::default();
+            text.append(Some("a".to_string()), message);
+            assert_eq!(text.full_text(), message);
         }
     }
 

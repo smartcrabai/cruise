@@ -212,7 +212,7 @@ Each entry requires a nonblank `command` and may specify a positive `timeout` us
 
 Use `covers` to tell the agent which final checks a gate handles in the step's working directory. For example, the script above runs `cargo test --workspace`. The agent can still run a focused test while developing. Each entry is literal text for the prompt. Cruise executes only the gate's `command`.
 
-A failed gate retries the same prompt step before applying its normal transition. The next prompt receives a sanitized, bounded excerpt of the command output as untrusted data. Gate output does not replace `{prev.*}`.
+A failed gate retries the same prompt step before applying its normal transition. The next prompt receives a sanitized, bounded excerpt of the command output as untrusted data. Gate output does not replace `{prev.*}`, and neither does the rejected attempt: the retry renders the same `{prev.*}` values as the first attempt.
 
 Retries use the existing per-edge budget (`--max-retries`, then top-level `max_retries`, then 3), shared with other self-retries on that step. On exhaustion, `if.fail: <step>` jumps to that step; otherwise cruise stops with `QualityGateExhausted`.
 

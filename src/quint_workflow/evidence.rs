@@ -130,7 +130,8 @@ fn parse_report(output: &str) -> Result<Report> {
     if output.len() > MODEL_LIMIT {
         return Err(error("Oversized final Quint report"));
     }
-    serde_json::from_str(output).map_err(|err| error(format!("Invalid final Quint report: {err}")))
+    serde_json::from_str(crate::step_report::json_object(output))
+        .map_err(|err| error(format!("Invalid final Quint report: {err}")))
 }
 
 pub(crate) fn publication_evidence(
@@ -274,6 +275,19 @@ fn publishable(value: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::session_config::SessionConfigRef;
+
+    #[test]
+    fn a_final_report_is_read_from_a_turn_with_other_messages() {
+        let report = r#"{"model":"ok","ci":"ok","blockers":[],"checks":[],"measurements":[],"recordings":[]}"#;
+        for output in [
+            report.to_owned(),
+            format!("Ran the checks.\n\n{report}\n\nReport returned."),
+        ] {
+            let parsed = parse_report(&output).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(parsed.model, "ok");
+        }
+        assert!(parse_report("Report returned.").is_err());
+    }
 
     #[test]
     fn publication_uses_only_verified_matching_evidence()

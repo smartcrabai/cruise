@@ -189,6 +189,55 @@ fn end_turn_streams_text_after_gating_and_closes_the_process() {
 }
 
 #[test]
+fn messages_of_one_turn_are_joined_by_a_blank_line() {
+    let chunk = |id: Option<&str>, text: &str| {
+        let mut update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        });
+        if let Some(id) = id {
+            update["messageId"] = json!(id);
+        }
+        update
+    };
+    let tool_call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-1",
+        "title": "Read",
+        "kind": "read",
+        "status": "completed",
+    });
+    let expected = "Checked.\n\n## Worklist\n\n### W1 | major | src/a.rs:1\n\nReport delivered.";
+    for (name, chunks) in [
+        (
+            "tool call boundary",
+            vec![
+                chunk(None, "Checked."),
+                tool_call.clone(),
+                chunk(None, "## Worklist\n\n### W1 "),
+                chunk(None, "| major | src/a.rs:1\n"),
+                tool_call,
+                chunk(None, "Report delivered."),
+            ],
+        ),
+        (
+            "message id boundary",
+            vec![
+                chunk(Some("m1"), "Checked."),
+                chunk(Some("m2"), "## Worklist\n\n### W1 "),
+                chunk(Some("m2"), "| major | src/a.rs:1\n"),
+                chunk(Some("m3"), "Report delivered."),
+            ],
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let collected = run(fixture.config(&json!({ "chunks": chunks })), "do it");
+        assert!(collected.done, "{name}: {collected:?}");
+        assert_eq!(collected.terminal.as_deref(), Some(expected), "{name}");
+    }
+}
+
+#[test]
 fn auth_required_fails_before_any_prompt() {
     let fixture = Fixture::new();
     let collected = run(fixture.config(&json!({"authRequired": true})), "do it");

@@ -290,7 +290,7 @@ groups:
           Original request: {input}
           Approved plan, when available: {plan}
 
-          `<parallel-findings>` is a JSON object keyed by child name in declaration order. This workflow may run only a subset of `plan-implementation`, `wiring`, `simplify`, `review`, `docs`; absent keys are out of scope, not unavailable. A present entry has `output`, `stderr`, `success`, `skipped`; false success, skipped, or null output makes that source unavailable. List it under `## Unavailable sources`, continue with others, and never read sibling artifacts: the joined object is the only sibling input.
+          `<parallel-findings>` is a JSON object keyed by child name in declaration order. This workflow may run only a subset of `plan-implementation`, `wiring`, `simplify`, `review`, `docs`; absent keys are out of scope, not unavailable. A present entry has `output`, `stderr`, `success`, `skipped`; false success, skipped, null output, or an output with neither a finding record nor `NO FINDINGS` makes that source unavailable. List it under `## Unavailable sources`, continue with others, and never read sibling artifacts: the joined object is the only sibling input.
 
           Preserve source IDs/prefixes: `PLAN-<n>`, `WIRE-<n>`, `SIMP-<n>`, `REV-<n>`, `DOC-<n>`.
           Task change set = base-branch commits for this task plus staged, unstaged, and untracked source files. Exclude unrelated pre-existing debt unless the task change depends on, expands, or newly exposes it.
@@ -342,6 +342,11 @@ groups:
 
           Never ask the user; this step runs unattended.
         output_file: analysis/worklist.md
+        env:
+          CRUISE_REPORT_PLAN: '{plan}'
+        quality_gates:
+          - command: '{cruise.bin} internal report-check worklist analysis/worklist.md'
+            timeout: 1m
       reproduce-baseline:
         flag: interrogate
         command: '{cruise.bin} internal interrogate-baseline'
