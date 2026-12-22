@@ -7,6 +7,9 @@ Run `npm ci --prefix tests/formal --ignore-scripts` then
 `bash scripts/check_quint_formal_first.sh`. The CI run checks the model and renders
 the successful witnesses using the production renderer. It is a bounded
 simulation and witness graph, not an exhaustive or implementation proof.
+It also includes the proposed recovery when the final check finds mismatches: fix the
+code, or fix the model with a new approval, for at most three rounds. See
+`QUINT_FORMAL_FIRST.md` for the design, its diagram and its limits.
 
 For the daemon lifecycle, see `DAEMON.md` and run `bash scripts/check_daemon_specs.sh`.
 The `daemon.qnt` model checks locked autostart, single ownership, identity-checked
