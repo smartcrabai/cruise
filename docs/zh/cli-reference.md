@@ -52,7 +52,7 @@ cruise daemon serve [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--op
 cruise webui [-o|--open]
 ```
 
-`start` 和 `restart` 在后台运行；`serve` 在前台运行，适用于容器或调试。`--host`、`--port`、`--webui-dir` 和打开浏览器的选项适用于 `start`、`restart` 和 `serve`。`cruise webui` 会确保 daemon 正在运行、打印登录 URL，并可选择打开浏览器；daemon 的 `start`、`restart` 和 `serve` 也会打印登录 URL。旧的 `cruise webui start|stop|restart|status` 命令已移除，请改用 `cruise daemon ...`。
+`start` 和 `restart` 在后台运行；`serve` 在前台运行，适用于容器或调试。`--host`、`--port`、`--webui-dir` 和打开浏览器的选项适用于 `start`、`restart` 和 `serve`。`cruise webui` 会确保 daemon 正在运行、打印登录 URL，并可选择打开浏览器；daemon 的 `serve` 也会打印登录 URL；`start` 和 `restart` 不会打印，而是提示运行 `cruise webui`。旧的 `cruise webui start|stop|restart|status` 命令已移除，请改用 `cruise daemon ...`。
 
 只要 daemon 还有正在执行的 session、批量运行或 Manager 工作，`cruise daemon restart` 就会拒绝执行且不做任何更改，并在错误中列出这些工作。无法读取运行中 daemon 的状态时也会拒绝。请等待工作完成，或使用 `--force` 取消它们；被中断的 run 会变为 `Suspended`。多个命令同时请求重启时，只有第一个会替换 daemon；其余命令会给出提示，并保留刚启动的 daemon。`--force` 只针对命令开始时正在运行的 daemon，因此此时行为相同。`cruise daemon stop` 没有此检查。
 

@@ -396,7 +396,7 @@ Manager-owned child sessions are an exception: they offer only **View Diff** (wh
 
 ## Resident daemon and CLI clients
 
-Session commands (`plan`, `--plan`, `draft`, `run`, `run --all`, `exec`, `list`, `tell`, `manager`, `clean`, and `diff`) connect to the per-user daemon and start it on demand. `config`, `usage`, `update`, `install`, `workflow *`, `docs`, `ssh`, and every `--dry-run` are local-only. `cruise webui [-o|--open]` ensures the daemon is running, prints the login URL, and optionally opens the browser; `daemon start`, `restart`, and `serve` also print it.
+Session commands (`plan`, `--plan`, `draft`, `run`, `run --all`, `exec`, `list`, `tell`, `manager`, `clean`, and `diff`) connect to the per-user daemon and start it on demand. `config`, `usage`, `update`, `install`, `workflow *`, `docs`, `ssh`, and every `--dry-run` are local-only. `cruise webui [-o|--open]` ensures the daemon is running, prints the login URL, and optionally opens the browser. `daemon serve` also prints it; `daemon start` and `restart` do not, and tell the user to run `cruise webui`.
 
 ```sh
 cruise daemon start [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--open]
