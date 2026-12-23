@@ -38,7 +38,7 @@ run_check alloy-version java -jar target/formal-tools/alloy-6.2.0.jar version
 run_check alloy-exec-help java -jar target/formal-tools/alloy-6.2.0.jar help exec
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/base_ci_gate.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/base_ci_gate.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check gherkin cargo +1.99.1 test --locked --all-features --test base_ci_bdd
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 echo "Base CI model reports: $RUN"

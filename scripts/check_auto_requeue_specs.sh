@@ -44,7 +44,7 @@ run_check alloy-version java -jar target/formal-tools/alloy-6.2.0.jar version
 run_check alloy-exec-help java -jar target/formal-tools/alloy-6.2.0.jar help exec
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/auto_requeue.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/auto_requeue.als "$RUN/alloy/receipt.json"
-run_check alloy-receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check alloy-receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check auto-requeue-bdd cargo +1.99.1 test --locked --test auto_requeue_bdd
 run_check auto-requeue-state cargo +1.99.1 test --locked --test auto_requeue_state_contract
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"

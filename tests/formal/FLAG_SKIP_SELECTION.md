@@ -91,7 +91,7 @@ bash scripts/check_workflow_flags_specs.sh
 
 The runner invokes `scripts/setup_formal.sh`, requires supported macOS arm64 or
 Linux x64, and fails if setup is missing or fails. The shared pins are Quint
-**0.33.0** (`tests/formal/package.json` and integrity-pinned `package-lock.json`),
+**0.33.0** (`tests/formal/package.json` and integrity-pinned `bun.lock`),
 Apalache **0.62.1** (explicit backend version and isolated local endpoint),
 Alloy CLI **6.2.0**, and Temurin **25.0.5+8-LTS**. The released Alloy JAR SHA-256
 is `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`.
@@ -117,7 +117,7 @@ and `PORT` is allocated by `scripts/formal/verify_quint.cjs`:
 java -jar target/formal-tools/alloy-6.2.0.jar help exec
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$R/skip-alloy" tests/formal/flag_skip_selection.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/flag_skip_selection.als "$R/skip-alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test workflow_flags_bdd
 node scripts/formal/check_workflow_flags_bdd_failures.cjs "$R"
 cargo +1.99.1 test --locked --all-features --test flags_contract --test flags_cli --test flag_skip_list_cli

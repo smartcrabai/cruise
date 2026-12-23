@@ -76,7 +76,7 @@ run_check manager-quint-file-test "$Q" test "$QUINT_HANDOFF" --backend typescrip
 require_tests "$RUN/manager-quint-file-test.log" exactModelReachesChildByReferenceTest unapprovedSourceCannotReadTest invalidatedSourceCannotBindTest staleProposalCannotBindTest anotherGoalOrTaskCannotReadTest anotherRepoCannotReadTest invalidationBetweenApprovalAndDispatchStopsChildTest changedBytesStopChildTest
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/manager.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/manager.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check manager-bdd cargo +1.99.1 test --locked --all-features --test manager_approval_bdd
 run_check manager-cli cargo +1.99.1 test --locked --all-features --test manager_corrective_approval
 run_check manager-publication cargo +1.99.1 test --locked --all-features --test manager_verification_retry

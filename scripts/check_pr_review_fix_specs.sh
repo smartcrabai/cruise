@@ -44,7 +44,7 @@ verify_model() {
 run_check quint-verify verify_model
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/pr_review_fix.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/pr_review_fix.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 export XDG_CONFIG_HOME="$RUN/xdg-config" XDG_DATA_HOME="$RUN/xdg-data" XDG_STATE_HOME="$RUN/xdg-state"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 # Prefer rustup's binaries over environment-manager shims, which may read an

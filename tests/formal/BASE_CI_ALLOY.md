@@ -4,7 +4,7 @@ Run from the repository root:
 
 ```sh
 bash scripts/check_base_ci_alloy.sh
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 ```
 
 The first command verifies the released Alloy 6.2.0 distribution jar (SHA-256 `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`) and Temurin JDK 25.0.5+8 archive against the platform-specific SHA-256 values pinned in the script, including on cached downloads. Supported hosts are macOS arm64 and Linux x86_64. Bash, curl, tar, Node.js and sha256sum or shasum are required. The runner extracts a fresh verified JDK and checks its runtime version. It records `java -jar "$JAR" help exec` and `java -jar "$JAR" commands "$MODEL"`. The inspected 6.2.0 help describes wildcard command selection, output directories and receipt generation. The execution and receipt checks are:

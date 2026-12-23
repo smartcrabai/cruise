@@ -32,6 +32,6 @@ run_check quint-test "$Q" test "$MODEL" --backend typescript --seed 20261120
 run_check quint-simulation "$Q" run --seed 20261120 --max-samples 2000 --max-steps 16 "$MODEL" --backend typescript --invariant safety --verbosity 1
 run_check quint-verify node scripts/formal/verify_quint.cjs "$Q" "$MODEL" list_actions 12 "$RUN/counterexample.itf.json"
 run_check alloy bash scripts/check_list_actions_alloy.sh "$RUN"
-run_check receipt-validator node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator bun test ./scripts/formal/check_alloy_receipt.test.cjs
 echo "List action specification reports: $RUN"
 exit "$status"

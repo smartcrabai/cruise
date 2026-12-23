@@ -69,7 +69,7 @@ is introduced. Exact tools:
   **3.27.0**, with root `Cargo.lock` and `--locked --all-features`.
 
 The setup script holds the released download locations and validates checksums
-on every run, including cached artifacts. CI installs exact Node and Rust, and
+on every run, including cached artifacts. CI installs exact Node, Bun and Rust, and
 setup installs Java and npm tools. No secrets, provider account, local agent CLI
 or network model calls are used by the scenarios. The supported formal platforms
 are macOS arm64 and Linux x64. Missing tools or unsupported platforms fail.
@@ -86,7 +86,7 @@ Actual check syntax:
 "$Q" verify --invariant safety --max-steps 8 --main workflow_flags --init init --step step --backend apalache --apalache-version 0.62.1 --server-endpoint "127.0.0.1:$PORT" --out-itf "$R/counterexample.itf.json" tests/formal/workflow_flags.qnt
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$R/alloy" tests/formal/workflow_flags.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/workflow_flags.als "$R/alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test workflow_flags_bdd
 node scripts/formal/check_workflow_flags_bdd_failures.cjs "$R"
 cargo +1.99.1 test --locked --all-features --test flags_contract --test flags_cli

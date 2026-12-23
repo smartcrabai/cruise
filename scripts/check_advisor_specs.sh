@@ -44,7 +44,7 @@ run_check quint-verify node scripts/formal/verify_quint.cjs "$Q" "$MODEL" adviso
 run_check alloy "${ALLOY[@]}" exec --command '*' --solver sat4j --repeat 1 \
   --type json --output "$RUN/alloy" tests/formal/advisor.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/advisor.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 BDD=(cargo +1.99.1 test --locked --all-features --test advisor_bdd -- --color never)
 run_check bdd "${BDD[@]}"
 

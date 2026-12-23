@@ -48,7 +48,7 @@ run_check quint-stdin-verify node scripts/formal/verify_quint.cjs "$Q" "$ROOT/$S
 # 0/1 on each model command, checked independently against the CLI receipt.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/tool_restrictions.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/tool_restrictions.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check production-bdd cargo +1.99.1 test --locked --all-features --test tool_restrictions_bdd
 run_check bdd-negative-controls node scripts/formal/check_tool_restrictions_bdd_failures.cjs "$RUN"
 run_check production-cli-config cargo +1.99.1 test --locked --all-features --test tool_restrictions_cli --test tool_restrictions_config

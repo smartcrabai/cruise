@@ -53,7 +53,7 @@ run_check quint-verify bash -c 'cd "$1" && exec node "$2" "$3" "$4" agent_auth 8
 # expect 0/1 on model commands, checked against the receipt for EVERY command.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/agent_auth.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/agent_auth.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check agent-auth-bdd cargo +1.99.1 test --locked --all-features --test agent_auth_bdd
 run_check bdd-negative-controls node scripts/formal/check_agent_auth_bdd_failures.cjs "$RUN"
 run_check agent-auth-cli cargo +1.99.1 test --locked --all-features --test agent_auth_cli

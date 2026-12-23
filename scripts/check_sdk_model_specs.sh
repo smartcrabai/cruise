@@ -74,7 +74,7 @@ run_check devin-resend-quint-simulation "$Q" run --seed 157 --max-samples 5000 -
 # on each model command. Validate every selected result, never trust exit 0 alone.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/sdk_models.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/sdk_models.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check sdk-model-bdd cargo +1.99.1 test --locked --all-features --test sdk_model_bdd
 run_check bdd-negative-controls node scripts/formal/check_sdk_model_bdd_failures.cjs "$RUN"
 run_check sdk-model-contracts cargo +1.99.1 test --locked --all-features --test model_fallback --test sdk_model_config_contract --test sdk_model_execution_cli --test app_config_cli --test workflow_defaults_cli --test model_logging_cli --test session_config_contract --test model_schedule_schema

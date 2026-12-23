@@ -28,8 +28,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
       - name: Run locale specifications
         run: bash scripts/check_ui_locale_specs.sh
       - name: Upload specification evidence

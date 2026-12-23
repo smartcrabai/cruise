@@ -47,7 +47,7 @@ verify_model() {
 run_check quint-verify verify_model
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/plan_revision.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/plan_revision.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 # Prefer rustup's proxies before isolating XDG from the user's configuration.
 if [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"

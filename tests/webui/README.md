@@ -1,7 +1,7 @@
 # Responsive WebUI executable specifications
 
 The Quint approval browser contract (`node tests/webui/quint-review.mjs`) also
-needs `npm ci --prefix tests/formal --ignore-scripts`. It runs the actual
+needs `bun install --cwd tests/formal --frozen-lockfile --ignore-scripts`. It runs the actual
 daemon, Chromium, pinned Quint, and PNG renderer; a deterministic command
 produces the synthetic model without a provider. It covers session navigation
 and operations during review, image reattachment,
@@ -19,7 +19,7 @@ passes. Name scenarios to run only those, for example `quint-recovery.mjs rounds
 From the repository root, install the pinned Playwright package and Chromium, build the production daemon, then run:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/manager.mjs
@@ -37,14 +37,14 @@ To exercise the distinct Ask path, run `WEBUI_MANAGER_BROWSER_ASK=1 cargo +1.99.
 
 ## Managed-child browser boundary
 
-From the repository root, run `npm ci --prefix tests/webui --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, and `node tests/webui/managed-child.mjs`. The responsive WebUI CI job also runs this test. It starts the production server with disposable HOME/XDG session fixtures and uses authenticated Chromium to check the read-only child label, hidden actions, Run All count, ordinary-session control, and rejection of direct reset, delete, and Tell requests without changing the child state or plan. It does not start a manager or execute Run All. Screenshots go to `target/formal-reports/managed-child-browser/`, or `WEBUI_MANAGED_REPORT_DIR` if set. `WEBUI_BDD_BIN` selects another runtime.
+From the repository root, run `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, and `node tests/webui/managed-child.mjs`. The responsive WebUI CI job also runs this test. It starts the production server with disposable HOME/XDG session fixtures and uses authenticated Chromium to check the read-only child label, hidden actions, Run All count, ordinary-session control, and rejection of direct reset, delete, and Tell requests without changing the child state or plan. It does not start a manager or execute Run All. Screenshots go to `target/formal-reports/managed-child-browser/`, or `WEBUI_MANAGED_REPORT_DIR` if set. `WEBUI_BDD_BIN` selects another runtime.
 
 ## Planning answer keyboard browser coverage
 
 From the repository root, with Node 26.14.0 and Rust 1.99.1:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/ask-keyboard.mjs Meta
@@ -59,11 +59,11 @@ GitHub Actions runs both modifiers through the Chromium Gherkin target in `scrip
 
 ## Exec browser contract
 
-From the repository root, run `npm ci --prefix tests/webui --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/exec-browser.mjs`. The test launches the production daemon and Chromium with isolated temporary HOME, XDG directories, workflows and local Git repository. It checks explicit Exec, rejected issue-only input and its error toast, force_exec action selection and execution, real marker files in the working directory, and absence of additional Git worktrees. It uses no external services or credentials. Screenshots are saved in `target/formal-reports/exec-browser/`, configurable with `WEBUI_EXEC_REPORT_DIR`; `WEBUI_BDD_BIN` overrides the runtime path.
+From the repository root, run `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/exec-browser.mjs`. The test launches the production daemon and Chromium with isolated temporary HOME, XDG directories, workflows and local Git repository. It checks explicit Exec, rejected issue-only input and its error toast, force_exec action selection and execution, real marker files in the working directory, and absence of additional Git worktrees. It uses no external services or credentials. Screenshots are saved in `target/formal-reports/exec-browser/`, configurable with `WEBUI_EXEC_REPORT_DIR`; `WEBUI_BDD_BIN` overrides the runtime path.
 
 ## Language browser regression
 
-From the repository root, run `npm ci --prefix tests/webui --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/language.mjs`. The test creates and removes isolated HOME/XDG session data, starts the production runtime on an ephemeral port, and exercises desktop and mobile language selection, persistence, invalid-cookie fallback, and a graph loading failure. Screenshots are saved under `target/formal-reports/language-browser/`, overridable with `WEBUI_LANGUAGE_REPORT_DIR`. The responsive WebUI CI workflow runs the contract and uploads its reports. The graph failure deliberately blocks the external Mermaid CDN, not the application server.
+From the repository root, run `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (on Linux use `install --with-deps chromium`), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/language.mjs`. The test creates and removes isolated HOME/XDG session data, starts the production runtime on an ephemeral port, and exercises desktop and mobile language selection, persistence, invalid-cookie fallback, and a graph loading failure. Screenshots are saved under `target/formal-reports/language-browser/`, overridable with `WEBUI_LANGUAGE_REPORT_DIR`. The responsive WebUI CI workflow runs the contract and uploads its reports. The graph failure deliberately blocks the external Mermaid CDN, not the application server.
 
 Run `node tests/webui/sse-language.mjs` after the same setup to exercise real run-all events with independent English and Japanese browser connections, asserting localized SSE partials, DOM updates, and notifications. It initializes a disposable Git repository and removes it afterwards. Its screenshots use the same report directory.
 
@@ -76,9 +76,9 @@ The separate paid real-provider test can be run locally:
 From the repository root, install the pinned Node and Rust versions and browser prerequisites above, and provide an Anthropic provider API key, then run:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
-npm ci --prefix tests/formal --ignore-scripts
-npx --prefix tests/webui playwright install chromium
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
+bun install --cwd tests/formal --frozen-lockfile --ignore-scripts
+tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 ANTHROPIC_API_KEY=... node tests/webui/verify-real.mjs
 ```
@@ -92,7 +92,7 @@ The paid test is not run in CI. The separate pre-existing `verify.mjs` uses a de
 From the repository root, install the pinned dependencies and browser, build the production runtime, and run the Tell contract:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/tell-dialog.mjs
@@ -110,8 +110,8 @@ Run `cargo +1.99.1 build --locked --all-features --bin cruise-runtime` and `node
 From the repository root, install the locked dependencies and browser, build the production runtime, and run the isolated browser test:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
-npx --prefix tests/webui playwright install chromium
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
+tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/workflow-categories.mjs
 ```
@@ -120,7 +120,7 @@ On Linux, use `playwright install --with-deps chromium` if system libraries are 
 
 ## Workflow flag button browser regression
 
-From the repository root, run `npm ci --prefix tests/webui --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (use `install --with-deps chromium` on Linux if needed), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/flag-buttons.mjs`. The responsive WebUI CI job runs this contract with the same runtime build and pinned browser as the other WebUI tests.
+From the repository root, run `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, `tests/webui/node_modules/.bin/playwright install chromium` (use `install --with-deps chromium` on Linux if needed), `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, then `node tests/webui/flag-buttons.mjs`. The responsive WebUI CI job runs this contract with the same runtime build and pinned browser as the other WebUI tests.
 
 The test uses the production WebUI and local, provider-free workflows in isolated HOME/XDG directories. It checks keyboard and mouse activation, focus, preview request coordination, responsive layout, and persisted flags and step skips in both editors. The race checks delay delivery of real preview responses without replacing their contents. `WEBUI_BDD_BIN` selects an alternate runtime.
 
@@ -137,7 +137,7 @@ The test saves stage success, dirty-base error, and merge success screenshots un
 With Node 26.14.0 and Rust 1.99.1, from the repository root run:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/auto-requeue.mjs all
@@ -151,7 +151,7 @@ On Linux install Chromium's system dependencies as described below. The test iso
 With Node 26.14.0, Rust 1.99.1, Git and the GitHub CLI installed, run from the repository root:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/pr-failed-real.mjs
@@ -161,14 +161,14 @@ On Linux, use `playwright install --with-deps chromium` for system dependencies.
 
 ## PR form browser regression
 
-Build the production runtime with `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, install the pinned Playwright browser, then run `npm --prefix tests/webui run test:pr-form`. `WEBUI_BDD_BIN` selects a runtime and `WEBUI_PR_REPORT_DIR` overrides the screenshot directory (default `target/formal-reports/pr-form-browser`). The test starts the real server with an isolated temporary HOME/XDG tree, exercises source switching, browser number validation, and real draft endpoint rejection of zero and u64 overflow. It saves screenshots and cleans up its temporary data. It does not contact a forge or use fake services. A real successful PR-backed session needs a reachable GitHub repository and authentication, so this secret-free test does not claim that coverage.
+Build the production runtime with `cargo +1.99.1 build --locked --all-features --bin cruise-runtime`, install the pinned Playwright browser, then run `bun run --cwd tests/webui test:pr-form`. `WEBUI_BDD_BIN` selects a runtime and `WEBUI_PR_REPORT_DIR` overrides the screenshot directory (default `target/formal-reports/pr-form-browser`). The test starts the real server with an isolated temporary HOME/XDG tree, exercises source switching, browser number validation, and real draft endpoint rejection of zero and u64 overflow. It saves screenshots and cleans up its temporary data. It does not contact a forge or use fake services. A real successful PR-backed session needs a reachable GitHub repository and authentication, so this secret-free test does not claim that coverage.
 
 ## Diff browser regression
 
 From the repository root, install the pinned Playwright package and Chromium, build the production runtime, and run the dedicated test:
 
 ```sh
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 tests/webui/node_modules/.bin/playwright install chromium
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/diff-browser.mjs
@@ -186,7 +186,7 @@ Run from the repository root:
 bash scripts/check_responsive_webui_bdd.sh
 ```
 
-Prerequisites: Rust **1.99.1** and build dependencies, Node.js **26.14.0**, npm, and Playwright's Chromium system libraries. The script runs `npm ci --prefix tests/webui --ignore-scripts`, installs the locked browser revision (including Linux system dependencies with `playwright install --with-deps chromium`), then executes `cargo +1.99.1 test --locked --all-features --test webui_responsive_bdd` and `node tests/webui/negative-controls.mjs`. Browser prerequisites are mandatory: missing Node, missing Chromium, crashes, undefined steps, pending/skipped steps, unknown bridge contracts and assertion failures all fail the suite. This explicit integration target is not silently included in ordinary `cargo test` on machines without browsers. The provider-native CI job always runs it explicitly.
+Prerequisites: Rust **1.99.1** and build dependencies, Node.js **26.14.0**, Bun **1.5.0**, and Playwright's Chromium system libraries. The script runs `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, installs the locked browser revision (including Linux system dependencies with `playwright install --with-deps chromium`), then executes `cargo +1.99.1 test --locked --all-features --test webui_responsive_bdd` and `node tests/webui/negative-controls.mjs`. Browser prerequisites are mandatory: missing Node, missing Chromium, crashes, undefined steps, pending/skipped steps, unknown bridge contracts and assertion failures all fail the suite. This explicit integration target is not silently included in ordinary `cargo test` on machines without browsers. The provider-native CI job always runs it explicitly.
 
 The runner follows the existing `tests/*_bdd.rs` Rust Cucumber **0.23.0** convention. Rust invokes a bounded Node Playwright bridge once per scenario. Node owns the production `cruise-runtime daemon serve --port 0 --webui-dir <repo>/webui` child, parses its `cruise daemon WebUI login: ...` startup line, and navigates to that login URL first so Chromium receives the `cruise_webui` cookie before visiting pages or making WebUI requests. It gives the daemon an isolated HOME/XDG tree with persisted session/plan/log fixture inputs, then closes Chromium and the server after assertions. Cargo builds the real binary. In the Planning shortcut scenarios, Playwright holds the first answer POST and returns HTTP 500 without forwarding it. The test checks that a competing shortcut does not replay before an explicit retry, then holds that retry through another competing shortcut before forwarding it unchanged to the real daemon. In the Send recovery scenario, Playwright returns HTTP 500 without forwarding the first attempt, then forwards the retry unchanged to the real daemon. Nothing replaces HTMX, inserts synthetic template markup, or substitutes a fake DOM. The generated CSS endpoint, production TSX renderer and production JavaScript execute together. Local Playwright dependency pins and lockfile are independent of `tests/formal`. Raw HTTP clients include the same authentication cookie.
 
@@ -215,7 +215,7 @@ The browser uses reduced motion for deterministic observation, not arbitrary tra
 From the repository root, using the browser workflow's pinned Node 26.14.0 and Rust 1.99.1:
 
 ```sh
-npm ci --prefix tests/webui
+bun install --cwd tests/webui --frozen-lockfile
 tests/webui/node_modules/.bin/playwright install chromium # macOS; add --with-deps on Linux CI
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime
 node tests/webui/exec-recovery-inventory.mjs

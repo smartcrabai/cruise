@@ -19,7 +19,7 @@ Production admission runs in the daemon's `src/application.rs::setup_run_blockin
 
 ## CI and pinned toolchain
 
-`bash scripts/check_base_ci_specs.sh` runs all three specifications, logging the exact commands and results to a fresh `target/formal-reports/base-ci.*` directory. It uses `scripts/setup_formal.sh` and the existing npm lockfile: Node 26.14.0, Quint 0.33.0, Apalache 0.62.1 and Temurin JDK 25.0.5+8. The CI simulation uses seed 20261112, 1,000 samples and eight steps. The Apalache bounded verification checks `safety` for eight steps. Neither bounded check proves the implementation correct.
+`bash scripts/check_base_ci_specs.sh` runs all three specifications, logging the exact commands and results to a fresh `target/formal-reports/base-ci.*` directory. It uses `scripts/setup_formal.sh` and the existing `bun.lock`: Node 26.14.0, Bun 1.5.0, Quint 0.33.0, Apalache 0.62.1 and Temurin JDK 25.0.5+8. The CI simulation uses seed 20261112, 1,000 samples and eight steps. The Apalache bounded verification checks `safety` for eight steps. Neither bounded check proves the implementation correct.
 
 ## Reproduction and observed result
 
@@ -27,7 +27,7 @@ On 2026-11-12, macOS arm64, with the existing locked
 `tests/formal/package-lock.json` (`@informalsystems/quint` 0.33.0),
 Apalache 0.62.1, and Java 27.0.1, the following commands ran from the
 repository root. If dependencies are absent, install with
-`npm ci --ignore-scripts --prefix tests/formal` first.
+`bun install --cwd tests/formal --frozen-lockfile --ignore-scripts` first.
 
 ```sh
 tests/formal/node_modules/.bin/quint typecheck tests/formal/base_ci.qnt

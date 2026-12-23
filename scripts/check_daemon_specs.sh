@@ -58,7 +58,7 @@ run_check quint-verify node scripts/formal/verify_quint.cjs "$Q" "$MODEL" daemon
 # Alloy 6.2.0 expresses expectations in the model, not via an exec flag.
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/daemon.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/daemon.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check daemon-bdd cargo +1.99.1 test --locked --all-features --test daemon_bdd
 run_check daemon-integration cargo +1.99.1 test --locked --all-features --test daemon_lifecycle --test daemon_control
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
