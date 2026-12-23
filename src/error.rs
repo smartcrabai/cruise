@@ -133,6 +133,10 @@ pub enum CruiseError {
     #[error("read-only workspace verification failed: {0}")]
     ReadOnlyVerificationFailed(String),
 
+    /// AI-tool settings in a directory the user has not trusted.
+    #[error("{0}")]
+    Untrusted(Box<crate::trust::Untrusted>),
+
     #[error("{0}")]
     Other(String),
 
@@ -193,6 +197,7 @@ impl CruiseError {
             Self::CommitGuardViolation(_) => "commit_guard_violation",
             Self::ReadOnlyWorkspaceChanged => "read_only_workspace_changed",
             Self::ReadOnlyVerificationFailed(_) => "read_only_verification_failed",
+            Self::Untrusted(_) => "untrusted_directory",
             Self::Other(_) => "other",
             Self::StepPaused => "paused",
         }

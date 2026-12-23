@@ -187,6 +187,9 @@ fn run_auth_test(
     source_home: &Path,
     store: OAuthStore,
 ) -> std::result::Result<Option<String>, String> {
+    let cwd = config.cwd.as_deref().unwrap_or(source_home);
+    crate::trust::check_with(Some(cwd), config.trust_workspace)
+        .map_err(|error| error.to_string())?;
     let binary = config
         .binary
         .clone()
@@ -200,7 +203,7 @@ fn run_auth_test(
             "--no-smoke",
             "--no-tool-smoke",
         ])
-        .current_dir(config.cwd.as_deref().unwrap_or(source_home))
+        .current_dir(cwd)
         .envs(
             config
                 .env

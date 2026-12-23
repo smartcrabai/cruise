@@ -19,6 +19,8 @@ pub struct RunAllRequest {
     pub auto_requeue_max_attempts: Option<u32>,
     #[serde(default)]
     pub context: Option<crate::request_context::RequestContext>,
+    #[serde(default)]
+    pub trust_workspace: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +79,7 @@ impl CruiseApplication {
             self,
             move || Ok(parallelism),
             max_attempts,
-            request.context,
+            (request.context, request.trust_workspace),
             sink,
             log_sink,
         )
@@ -143,7 +145,7 @@ pub(super) async fn run_all_with_overrides<P>(
     app: &CruiseApplication,
     parallelism_provider: P,
     max_attempts: u32,
-    context: Option<crate::request_context::RequestContext>,
+    (context, trust_workspace): (Option<crate::request_context::RequestContext>, bool),
     sink: Arc<dyn ApplicationEventSink>,
     log_sink: Option<Arc<dyn LogSink>>,
 ) -> Result<Vec<SessionState>>
@@ -189,6 +191,7 @@ where
         parallelism_provider: &parallelism_provider,
         max_attempts,
         context: context.as_ref(),
+        trust_workspace,
         sink: &sink,
         log_sink: log_sink.as_ref(),
     };

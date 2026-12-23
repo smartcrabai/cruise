@@ -238,6 +238,7 @@ async fn prepare_run_single(
             rate_limit_retries: args.rate_limit_retries,
             cleanup_after_pr: args.cleanup_after_pr_override(),
             context: Some(context),
+            trust_workspace: args.trust_workspace,
             ..RunRequest::default()
         }
     } else {
@@ -309,6 +310,7 @@ fn client_run_request(
         rate_limit_retries: args.rate_limit_retries,
         cleanup_after_pr: args.cleanup_after_pr_override(),
         context: Some(context.clone()),
+        trust_workspace: args.trust_workspace,
         ..RunRequest::default()
     };
     let fresh = session.current_step.is_none();
@@ -464,6 +466,7 @@ async fn prepare_run_all(
             parallelism: Some(run_all_parallelism(args.parallelism)),
             auto_requeue_max_attempts: args.auto_requeue_max_attempts,
             context: Some(context),
+            trust_workspace: args.trust_workspace,
         })
         .await?
     {

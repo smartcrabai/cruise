@@ -173,20 +173,35 @@ async fn not_found() -> Response {
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust: Option<&'a crate::trust::Untrusted>,
 }
 
 pub(super) fn error_response(status: StatusCode, message: &str) -> Response {
-    (status, axum::Json(ErrorBody { error: message })).into_response()
+    let body = ErrorBody {
+        error: message,
+        trust: None,
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 pub(super) fn map_error(error: &crate::error::CruiseError) -> Response {
     let (status, message) = error_details(error);
+    if let crate::error::CruiseError::Untrusted(untrusted) = error {
+        let body = ErrorBody {
+            error: &message,
+            trust: Some(untrusted),
+        };
+        return (status, axum::Json(body)).into_response();
+    }
     error_response(status, &message)
 }
 
 pub(crate) fn error_details(error: &crate::error::CruiseError) -> (StatusCode, String) {
     let status = match error {
-        crate::error::CruiseError::Busy(_) => StatusCode::CONFLICT,
+        crate::error::CruiseError::Busy(_) | crate::error::CruiseError::Untrusted(_) => {
+            StatusCode::CONFLICT
+        }
         crate::error::CruiseError::SessionNotFound(_) => StatusCode::NOT_FOUND,
         crate::error::CruiseError::IoError(error)
             if error.kind() == std::io::ErrorKind::NotFound =>

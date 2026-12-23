@@ -710,6 +710,9 @@ impl Executor {
         sandbox_access: crate::backend::jcode::SandboxAccess,
         command_prompt: Option<&str>,
     ) -> Result<(PromptOutcome, bool)> {
+        // Refuse here so a mixed chain reports this instead of trying the next
+        // backend. Each launch checks again.
+        crate::trust::check(req.working_dir)?;
         match self {
             Executor::Command { .. } if req.computer_use => {
                 Err(CruiseError::InvalidStepConfig(
@@ -1913,6 +1916,7 @@ fn build_devin_config(
     #[cfg(not(test))]
     let binary = resolve()?;
     Ok(DevinRunnerConfig {
+        trust_workspace: crate::trust::trust_workspace(),
         binary,
         model,
         cwd,
@@ -1992,6 +1996,7 @@ fn build_jcode_config_with_access(
     #[cfg(not(all(target_os = "linux", feature = "jcode-bubblewrap")))]
     let binary = provider_installation.explicit_path();
     Ok(JcodeRunnerConfig {
+        trust_workspace: crate::trust::trust_workspace(),
         binary,
         sandbox_access: sandbox_access.clone(),
         model,

@@ -59,6 +59,8 @@ fn run_plan_in_pty(binary: &Path, config: &Path, home: &Path, action: ActionChoi
         .env("XDG_STATE_HOME", home.join("state"))
         // Ignore GIT_CONFIG_* pairs inherited from an outer cruise commit guard.
         .env("GIT_CONFIG_COUNT", "0")
+        // The source checkout holds AI settings, so do not plan inside it.
+        .current_dir(home)
         .env("CRUISE_DISABLE_NOTIFICATIONS", "1")
         .env("CRUISE_UI_LANGUAGE", "en")
         .env_remove("HERDR_ENV")

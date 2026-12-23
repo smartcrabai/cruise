@@ -80,15 +80,16 @@ impl CruiseApplication {
             let plan = self.session_plan(id)?;
             let token = claim.token();
             let logger = crate::session::SessionLogger::new(self.manager.run_log_path(id));
-            generate_approval_title(
+            let trust_workspace = state.trust_workspace;
+            let title = generate_approval_title(
                 &mut state,
                 &config,
                 &plan,
                 request.context.as_ref(),
                 &logger,
                 &token,
-            )
-            .await?;
+            );
+            crate::trust::scoped(trust_workspace, title).await?;
         }
         if claim.token().is_cancelled() {
             return Err(CruiseError::Interrupted);

@@ -224,6 +224,10 @@ Pass extra environment variables into the cruise process with the `env` input, o
 Blank lines and lines starting with `#` are ignored. Each value is masked (`::add-mask::`) before being exported. Reserved names -- `GITHUB_TOKEN`, `GH_TOKEN`, `PATH`, `HOME`, `SHELL`, git identity vars (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`), `JCODE_HOME`, `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME`, and names prefixed with `CRUISE_`/`GITHUB_`/`ACTIONS_`/`RUNNER_` -- are skipped with a `::warning::` instead of being overridden because the action manages them. `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are not reserved and can be passed through `env`, instead of or alongside their dedicated inputs.
 
 <a id="exec-caveats"></a>
+## Directory trust
+
+The action passes `--trust-workspace`, so AI-tool settings in the checked-out repository do not stop the job (see [`cruise trust`](cli-reference.md#cruise-trust)). Those settings take effect on the runner: trigger cruise only on a checkout whose content you accept.
+
 ## exec caveats
 
 `exec` pushes **directly to the default branch**, with no PR and no review step. This:

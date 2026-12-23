@@ -40,6 +40,7 @@ impl Fixture {
     fn config(&self, scenario: &Value) -> DevinRunnerConfig {
         let log = self.log();
         DevinRunnerConfig {
+            trust_workspace: false,
             binary: self.binary.clone(),
             model: None,
             cwd: self.dir.path().to_path_buf(),

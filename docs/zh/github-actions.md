@@ -220,6 +220,10 @@ Cruise 根据仓库 workflow config 和适用的检出项目默认值解析后�
 空行和以 `#` 开头的行会被忽略。每个值在导出前都会被遮蔽（`::add-mask::`）。以下保留名称会被跳过并输出 `::warning::`，而不是被覆盖，因为 Action 自身会管理它们：`GITHUB_TOKEN`、`GH_TOKEN`、`PATH`、`HOME`、`SHELL`、git 身份变量（`GIT_AUTHOR_*`/`GIT_COMMITTER_*`）、`JCODE_HOME`、`XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME`，以及所有带有 `CRUISE_`/`GITHUB_`/`ACTIONS_`/`RUNNER_` 前缀的名称。`ANTHROPIC_API_KEY`/`OPENAI_API_KEY` 不是保留名称，可以通过 `env`（替代或同时搭配专用输入项）传入。
 
 <a id="exec-caveats"></a>
+## 目录信任
+
+action 会传入 `--trust-workspace`，因此 checkout 的仓库中的 AI 设置不会让任务停止（参见 [`cruise trust`](cli-reference.md#cruise-trust)）。这些设置会在 runner 上生效：请只对你接受其内容的 checkout 触发 cruise。
+
 ## `exec` 注意事项
 
 `exec` 会**直接推送到默认分支**，不创建 PR，也没有审查步骤。这意味着：

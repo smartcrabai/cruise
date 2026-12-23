@@ -103,6 +103,11 @@ pub(crate) fn router(state: WebState) -> Router {
         .route("/webui/sidebar", get(handlers::sidebar))
         .route("/webui/directories", get(handlers::directories))
         .route("/webui/configs", get(handlers::configs))
+        .route(
+            "/webui/trust",
+            get(handlers::directory_trust).post(handlers::trust_directory),
+        )
+        .route("/webui/sessions/{id}/trust", get(handlers::session_trust))
         .route("/webui/new/steps", get(handlers::new_steps))
         .route("/webui/new/steps/flags", get(handlers::new_steps_for_flags))
         .route("/webui/repos", get(handlers::repos))

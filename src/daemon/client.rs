@@ -584,10 +584,14 @@ async fn decode_response<T: DeserializeOwned>(response: Response) -> Result<T> {
 
 async fn response_error(response: Response) -> CruiseError {
     let status = response.status();
-    let message = response.json::<ErrorBody>().await.map_or_else(
-        |_| format!("daemon returned HTTP {status}"),
-        |body| body.error,
-    );
+    let message = match response.json::<ErrorBody>().await {
+        Ok(ErrorBody {
+            trust: Some(untrusted),
+            ..
+        }) => return CruiseError::Untrusted(Box::new(untrusted)),
+        Ok(body) => body.error,
+        Err(_) => format!("daemon returned HTTP {status}"),
+    };
     match status {
         reqwest::StatusCode::CONFLICT => CruiseError::Busy(message),
         reqwest::StatusCode::NOT_FOUND => {
@@ -600,6 +604,8 @@ async fn response_error(response: Response) -> CruiseError {
 #[derive(serde::Deserialize)]
 struct ErrorBody {
     error: String,
+    #[serde(default)]
+    trust: Option<crate::trust::Untrusted>,
 }
 
 fn take_frame(buffer: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {

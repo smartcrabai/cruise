@@ -49,6 +49,7 @@ pub(crate) fn is_eligible_error(error: &CruiseError) -> bool {
         | CruiseError::CommitGuardViolation(_)
         | CruiseError::ReadOnlyWorkspaceChanged
         | CruiseError::ReadOnlyVerificationFailed(_)
+        | CruiseError::Untrusted(_)
         | CruiseError::Other(_)
         | CruiseError::StepPaused => false,
     }

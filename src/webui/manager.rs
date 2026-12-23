@@ -294,8 +294,11 @@ fn goal_controls(value: &mut Value) -> Result<()> {
             .map(|_| goal.effective_base())
     );
     // A paused Goal always offers the same action.
-    value["execution"]["can_resume_goal"] =
-        json!(blocked && crate::manager_coordinator::interruption::blocked_child(&goal).is_some());
+    value["execution"]["can_resume_goal"] = json!(
+        blocked
+            && (crate::manager_coordinator::interruption::blocked_child(&goal).is_some()
+                || crate::manager_coordinator::blocked_by_trust(&goal))
+    );
     if let Some(preview) = &execution.corrective_preview {
         let (title, summary) = corrective_summary(preview);
         value["execution"]["corrective_preview"]["title"] = json!(title);

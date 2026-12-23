@@ -115,6 +115,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         repo,
         images,
         flags,
+        trust_workspace,
     } = cli;
     match command {
         Some(cli::Commands::Plan(args)) => Box::pin(plan_cmd::run(args)).await,
@@ -130,6 +131,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         Some(cli::Commands::Config(args)) => config_cmd::run(&args),
         Some(cli::Commands::Exec(args)) => exec_cmd::run(args).await,
         Some(cli::Commands::Ssh(args)) => ssh_cmd::run(&args),
+        Some(cli::Commands::Trust(args)) => crate::trust_cmd::run(&args),
         Some(cli::Commands::Daemon(args)) => match args.command {
             cli::DaemonCommand::Start(args) => {
                 daemon::lifecycle::start(&daemon_serve_options(args))
@@ -444,6 +446,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
                 &images,
                 no_force_exec,
                 &flags,
+                trust_workspace,
             ))
             .await
         }
@@ -452,7 +455,8 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
             && !no_force_exec
             && repo.is_none()
             && images.is_empty()
-            && flags.is_empty() =>
+            && flags.is_empty()
+            && !trust_workspace =>
         {
             if !std::io::IsTerminal::is_terminal(&std::io::stdin())
                 || !std::io::IsTerminal::is_terminal(&std::io::stdout())
@@ -479,6 +483,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
                 rate_limit_retries: cli::DEFAULT_RATE_LIMIT_RETRIES,
                 images,
                 flags,
+                trust_workspace,
             };
             Box::pin(plan_cmd::run(plan_args)).await
         }

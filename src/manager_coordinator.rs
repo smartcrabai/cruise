@@ -197,10 +197,6 @@ fn block_active(cwd: &Path, goal_id: &str, reason: String) -> Result<()> {
     })
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Tokio's JoinSet stores the managed operation in a heap-allocated task"
-)]
 fn dispatch_pending_resumes(
     application: &CruiseApplication,
     sink: &std::sync::Arc<dyn crate::application::ApplicationEventSink>,
@@ -531,10 +527,6 @@ pub(crate) async fn inspect_goal_children(
     unsafe_state
 }
 
-#[expect(
-    clippy::large_futures,
-    reason = "Tokio's JoinSet stores the managed operation in a heap-allocated task"
-)]
 fn dispatch_ready_goal(
     application: &CruiseApplication,
     goal: &Goal,
@@ -1533,6 +1525,7 @@ pub(crate) fn reserve_and_claim(
         .ok_or_else(|| CruiseError::Other("missing Manager contract".into()))?;
     let anchor = &contract.anchor;
     validate_checkout(anchor, contract, &snapshot.repository)?;
+    crate::trust::check_with(Some(anchor), false)?;
     let tip = validate_goal_tip(goal, anchor)?;
     let contract_revision = goal.contract_revision();
     let mut attempt = recoverable.first().map_or_else(
@@ -2133,6 +2126,14 @@ pub(crate) fn resume_task(
     goal_id: &str,
     task_id: &str,
 ) -> Result<Goal> {
+    if let Some(contract) = manager::snapshot(cwd)?
+        .goals
+        .into_iter()
+        .find(|goal| goal.id == goal_id)
+        .and_then(|goal| goal.proposal.contract)
+    {
+        crate::trust::check_with(Some(&contract.anchor), false)?;
+    }
     resume_task_inner(application, cwd, goal_id, task_id, &Resume::Requested)
 }
 
@@ -2896,7 +2897,44 @@ pub(crate) fn resume(application: &CruiseApplication, cwd: &Path, goal_id: &str)
     {
         return interruption::recover(application, cwd, goal);
     }
-    manager::resume_goal(cwd, goal_id)
+    resume_goal_checking_trust(cwd, goal_id)
+}
+
+/// Whether the Goal is blocked because its checkout was not trusted.
+pub(crate) fn blocked_by_trust(goal: &Goal) -> bool {
+    goal.status == manager::GoalStatus::Blocked
+        && goal
+            .reason
+            .as_deref()
+            .is_some_and(crate::trust::reports_untrusted)
+}
+
+/// A Goal blocked because its checkout was not trusted continues once it is.
+fn resume_goal_checking_trust(cwd: &Path, goal_id: &str) -> Result<Goal> {
+    let goal = manager::snapshot(cwd)?
+        .goals
+        .into_iter()
+        .find(|goal| goal.id == goal_id);
+    let goal = match goal {
+        Some(goal) if blocked_by_trust(&goal) => goal,
+        _ => {
+            let resumed = manager::resume_goal(cwd, goal_id)?;
+            if !blocked_by_trust(&resumed) {
+                return Ok(resumed);
+            }
+            resumed
+        }
+    };
+    if let Some(contract) = &goal.proposal.contract {
+        crate::trust::check_with(Some(&contract.anchor), false)?;
+    }
+    manager::update_goal(cwd, goal_id, |goal| {
+        if blocked_by_trust(goal) {
+            goal.status = manager::GoalStatus::Active;
+            goal.reason = None;
+        }
+        Ok(goal.clone())
+    })
 }
 
 /// Return live prompt identities only from exact owned children of this Goal.

@@ -1007,7 +1007,9 @@ mod tests {
 
     use crate::ask_handler::NoninteractiveAskHandler;
     use crate::cancellation::CancellationToken;
+    #[cfg(unix)]
     use crate::error::CruiseError;
+    #[cfg(unix)]
     use crate::variable::VariableStore;
     use std::sync::Arc;
 

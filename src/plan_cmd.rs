@@ -166,6 +166,7 @@ async fn run_force_exec(
     dry_run: bool,
     background: bool,
     flags: Vec<(String, bool)>,
+    trust_workspace: bool,
 ) -> Result<()> {
     let PlanTarget::Local {
         yaml,
@@ -193,6 +194,7 @@ async fn run_force_exec(
             rate_limit_retries,
             dry_run,
             flags,
+            trust_workspace,
         },
     )
     .await
@@ -220,6 +222,7 @@ async fn run_force_exec_or_continue(
                 args.dry_run,
                 false,
                 args.flags.clone(),
+                args.trust_workspace,
             )
             .await?;
             return Ok(None);
@@ -228,6 +231,7 @@ async fn run_force_exec_or_continue(
     Ok(Some(target))
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear plan entry point")]
 pub async fn run(mut args: PlanArgs) -> Result<()> {
     let PreparedPlan {
         pr_target,
@@ -265,6 +269,7 @@ pub async fn run(mut args: PlanArgs) -> Result<()> {
         &args.flags,
         args.repo.clone(),
         context.clone(),
+        args.trust_workspace,
     )?;
     let (_herdr, (client, mut session, stream)) = crate::cli_events::interruptible_startup(async {
         let herdr = crate::herdr::start();
@@ -345,6 +350,7 @@ fn build_session_request(
     assignments: &[(String, bool)],
     repo: Option<String>,
     context: crate::request_context::RequestContext,
+    trust_workspace: bool,
 ) -> Result<NewSessionRequest> {
     let (config_path, config_yaml) = match target {
         PlanTarget::Local { yaml, source, .. } => config_request(source, yaml, &context.cwd),
@@ -374,6 +380,7 @@ fn build_session_request(
         attachments: images.to_vec(),
         flags: crate::flags::from_cli(assignments)?,
         context: Some(context),
+        trust_workspace,
         ..NewSessionRequest::default()
     })
 }
@@ -759,6 +766,7 @@ async fn review_plan(
                     cleanup_after_pr: false,
                     no_cleanup_after_pr: false,
                     flags: run_flags,
+                    trust_workspace: false,
                 })
                 .await;
             }
@@ -1009,9 +1017,19 @@ pub async fn launch_background_plan(
     images: &[String],
     no_force_exec: bool,
     flags: &[(String, bool)],
+    trust_workspace: bool,
 ) -> Result<()> {
     let input = read_background_plan_input(plan_input)?;
-    launch_background_task(&input, skip_planning, repo, images, no_force_exec, flags).await
+    launch_background_task(
+        &input,
+        skip_planning,
+        repo,
+        images,
+        no_force_exec,
+        flags,
+        trust_workspace,
+    )
+    .await
 }
 
 pub(crate) async fn launch_background_task(
@@ -1021,6 +1039,7 @@ pub(crate) async fn launch_background_task(
     images: &[String],
     no_force_exec: bool,
     flags: &[(String, bool)],
+    trust_workspace: bool,
 ) -> Result<()> {
     let binding = crate::issue_input::parse_binding(input)?;
     let target = resolve_plan_target(repo, None, binding.is_some())?;
@@ -1043,6 +1062,7 @@ pub(crate) async fn launch_background_task(
                     false,
                     true,
                     flags.to_vec(),
+                    trust_workspace,
                 )
                 .await;
             }
@@ -1066,6 +1086,7 @@ pub(crate) async fn launch_background_task(
         flags,
         repo.map(ToString::to_string),
         context.clone(),
+        trust_workspace,
     )?;
     let client = DaemonClient::connect().await?;
     let session = client.create_session(&request).await?;

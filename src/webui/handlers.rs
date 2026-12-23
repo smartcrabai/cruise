@@ -317,6 +317,40 @@ pub(crate) async fn directories(UiState(state): UiState, Query(params): Params) 
     })
 }
 
+pub(crate) async fn directory_trust(UiState(state): UiState, Query(params): Params) -> Response {
+    let params = Fields::from(params);
+    fragment(&state, "Trust", || {
+        if params.text("sourceMode") == "repo" {
+            return Ok(String::new());
+        }
+        super::pages::directory_trust_card_html(&state, &params.text("baseDir"))
+    })
+}
+
+pub(crate) async fn session_trust(UiState(state): UiState, Path(id): Path<String>) -> Response {
+    fragment(&state, "Trust", || {
+        partials::session_trust_band_html(&state, &id)
+    })
+}
+
+/// Pressing the notice's button is the explicit consent `cruise trust` is.
+pub(crate) async fn trust_directory(
+    UiState(state): UiState,
+    axum::extract::Form(pairs): Form,
+) -> Response {
+    let fields = Fields::from(pairs);
+    run(&state, "Trust", || {
+        let path = std::path::PathBuf::from(fields.text("path"));
+        if !path.is_absolute() {
+            return Err(CruiseError::Other(
+                "trust requires an absolute directory path".to_string(),
+            ));
+        }
+        crate::trust::add(&path)?;
+        Ok(html(String::new()))
+    })
+}
+
 pub(crate) async fn configs(UiState(state): UiState, Query(params): Params) -> Response {
     let params = Fields::from(params);
     fragment(&state, "Configs", || {

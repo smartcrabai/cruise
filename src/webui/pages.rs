@@ -267,6 +267,7 @@ pub(crate) fn session_detail_html(state: &WebState, id: &str, tab: &str) -> Resu
         id: id.to_string(),
         header: RawHtml::new(header),
         sync: RawHtml::new(partials::session_sync_html(state, id, &version)?),
+        trust_band: RawHtml::new(partials::session_trust_band_html(state, id)?),
         ask_panel: RawHtml::new(ask_panel),
         quint_review: RawHtml::new(pending_option_html(state, id, true)?),
         settings: RawHtml::empty(),
@@ -498,6 +499,18 @@ pub(crate) fn config_select_html(
     state.templates.render("components/config-select", &vm)
 }
 
+/// The new-session view's notice for the directory typed into the form.
+pub(crate) fn directory_trust_card_html(state: &WebState, base_dir: &str) -> Result<String> {
+    let dir = std::path::PathBuf::from(crate::new_session_history::expand_tilde(base_dir.trim()));
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Ok(String::new());
+    }
+    match crate::trust::inspect(Some(&dir)).ok().flatten() {
+        Some(untrusted) => partials::trust_card_html(state, &untrusted),
+        None => Ok(String::new()),
+    }
+}
+
 pub(crate) fn new_session_html(state: &WebState) -> Result<String> {
     let draft = state.application.draft().ok().flatten();
     let history = state.application.new_session_history_summary().ok();
@@ -539,7 +552,13 @@ pub(crate) fn new_session_html(state: &WebState) -> Result<String> {
         (!skipped.is_empty()).then_some(skipped.as_slice()),
         &crate::flags::FlagValues::new(),
     )?;
+    let trust_band = if source_mode == "directory" {
+        directory_trust_card_html(state, &base_dir)?
+    } else {
+        String::new()
+    };
     let vm = NewSessionVm {
+        trust_band: RawHtml::new(trust_band),
         source_mode: source_mode.to_string(),
         directory_selected: source_mode == "directory",
         force_exec: source_mode == "directory" && force_exec,

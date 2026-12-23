@@ -67,6 +67,15 @@ export default function NewSession(props) {
       </fieldset>
 
       <div
+        id="new-trust-band"
+        hx-get="/webui/trust"
+        hx-trigger="change from:#base-dir-input delay:250ms, change from:input[name='sourceMode']"
+        hx-include="#new-session-form"
+        hx-target="this"
+        hx-swap="innerHTML"
+      >{props.trustBand}</div>
+
+      <div
         id="config-select"
         hx-get="/webui/configs"
         hx-trigger="change from:#base-dir-input delay:250ms, change from:#repo-input delay:350ms, change from:input[name='sourceMode']"
