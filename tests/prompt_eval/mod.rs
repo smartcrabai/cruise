@@ -671,9 +671,11 @@ async fn trial_deadline<T>(
 
 #[tokio::test]
 async fn deadline_covers_sequential_candidate_and_judge() {
-    let result = trial_deadline(Duration::from_millis(100), async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    // Each phase fits the deadline alone; together they exceed it by 800 ms, so a stalled
+    // runner cannot let the work finish before the deadline is polled.
+    let result = trial_deadline(Duration::from_secs(1), async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
         Ok(())
     })
     .await;

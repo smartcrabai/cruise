@@ -20,6 +20,7 @@
 
 ### Changed
 
+- `cruise daemon start` and `cruise daemon restart` no longer print the WebUI login URL. They tell you to run `cruise webui`, which prints it; `-o`/`--open` still opens the browser.
 - `cruise daemon restart` now refuses while the daemon has active sessions, a batch run or Manager work, or when its status cannot be read. The error names the work; `--force` restarts anyway and cancels it. Simultaneous restarts replace the daemon once: the others keep the daemon that was just started, also with `--force`.
 - Start and stop lines in `daemon.log` carry the UTC time and PID, and shutdown lines name their cause. The next start records a previous daemon that was killed or crashed.
 - The built-in TDD review now checks behavioral findings against the task requirements and existing contracts. When a reviewer proposes a stronger guarantee than a defect requires, the worklist keeps the defect and narrows its fix.
@@ -77,6 +78,7 @@
 
 ### Fixed
 
+- Keep the single-use WebUI login URL out of `daemon.log`. A detached daemon no longer writes it to its log; `cruise webui` and the foreground `cruise daemon serve` still print it.
 - Stop failing the built-in TDD `verify-review-pass/apply` step when a closing message follows the `## Ledger Records` block (`ledger records must be the final apply-output section`) or when a record has no known location (`ledger finding heading is malformed`). The ledger gate ignores prose after the block and accepts line `0`, `unavailable`, and `unknown` as the location. It still rejects, and retries, a report with a second ledger section, a block that is cut off, or a ledger record outside the block.
 - Treat a killed-but-unreaped process as dead on macOS too: sysinfo does not list zombies there ([sysinfo#1838](https://github.com/GuillaumeGomez/sysinfo/issues/1838)), so a daemon killed in a container without an init process still appeared to be running.
 - Count executable-bit and symlink-target changes as file changes in `if.file-changed` and the read-only guard, and report an error instead of silently skipping tracked files when `git ls-files` fails.

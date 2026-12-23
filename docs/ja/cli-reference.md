@@ -53,7 +53,7 @@ cruise daemon serve [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--op
 cruise webui [-o|--open]
 ```
 
-`start` と `restart` は background、`serve` は container や debugging 用の foreground 実行です。host、port、WebUI directory、browser を開く option は `start`、`restart`、`serve` で使えます。`cruise webui` は daemon の起動を確認し、login URL を表示します。daemon の `start`、`restart`、`serve` も login URL を表示します。必要なら browser も開けます。従来の `cruise webui start|stop|restart|status` は削除されました。`cruise daemon ...` を使ってください。
+`start` と `restart` は background、`serve` は container や debugging 用の foreground 実行です。host、port、WebUI directory、browser を開く option は `start`、`restart`、`serve` で使えます。`cruise webui` は daemon の起動を確認し、login URL を表示します。必要なら browser も開けます。daemon の `serve` も login URL を表示します。`start` と `restart` は表示せず、`cruise webui` の実行を案内します。従来の `cruise webui start|stop|restart|status` は削除されました。`cruise daemon ...` を使ってください。
 
 daemon に実行中の session、batch 実行、Manager の処理がある間、`cruise daemon restart` は何も変更せずに拒否し、実行中の作業をエラーに表示します。稼働中の daemon の status を読み取れない場合も拒否します。作業の完了を待つか、`--force` を付けて作業を cancel してください。中断された run は `Suspended` になります。複数の command が同時に再起動を要求した場合、daemon を置き換えるのは最初の 1 つだけです。残りはその旨を表示し、新しく起動した daemon をそのまま使います。`--force` が対象とするのは command の開始時に稼働していた daemon だけなので、この場合の動作は同じです。`cruise daemon stop` にはこの確認はありません。
 

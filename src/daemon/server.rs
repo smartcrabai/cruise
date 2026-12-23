@@ -274,19 +274,24 @@ async fn run_instance(
     if daemon {
         crate::daemon::log_rotation::start(registry.log_path());
     }
-    if daemon {
+    // A detached daemon's output is daemon.log, so only a foreground one may issue and print
+    // a login URL. Clients of a detached daemon request theirs through the authenticated API.
+    let login_url = if daemon {
         println!("{}", log::line(&format!("listening on {origin}")));
+        None
     } else {
         println!("cruise daemon listening on {origin}");
-    }
-    let login_url = crate::daemon::web_auth::new_login_url(&state, &origin);
-    println!("cruise daemon WebUI login: {login_url}");
+        let login_url = crate::daemon::web_auth::new_login_url(&state, &origin);
+        println!("cruise daemon WebUI login: {login_url}");
+        Some(login_url)
+    };
     if !local_addr.ip().is_loopback() {
         eprintln!(
             "warning: non-loopback WebUI binds use plain HTTP; use only on trusted networks or behind a TLS proxy"
         );
     }
     if args.open
+        && let Some(login_url) = login_url
         && let Err(error) = crate::platform::open_login_redirect(&login_url)
     {
         eprintln!("could not open a browser ({error}); open {login_url} manually");

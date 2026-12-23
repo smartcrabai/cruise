@@ -176,12 +176,31 @@ fn announce_webui_login(record: &InstanceRecord, announce: bool, open: bool) -> 
     if !announce && !open {
         return Ok(());
     }
-    let login_url = login_url_from_api(record)?;
+    // Both requests are retried until the daemon answers, so reporting success means it serves.
+    let login_url = if open {
+        Some(login_url_from_api(record)?)
+    } else {
+        wait_until_serving(record)?;
+        None
+    };
     if announce {
-        println!("cruise daemon WebUI login: {login_url}");
+        println!("Run `cruise webui` to show the WebUI login URL.");
     }
-    if open && let Err(error) = crate::platform::open_login_redirect(&login_url) {
+    if let Some(login_url) = login_url
+        && let Err(error) = crate::platform::open_login_redirect(&login_url)
+    {
         eprintln!("warning: could not open browser: {error}");
+    }
+    Ok(())
+}
+
+fn wait_until_serving(record: &InstanceRecord) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    while let Err(error) = read_daemon_status(record) {
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+        thread::sleep(POLL);
     }
     Ok(())
 }
