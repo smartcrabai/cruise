@@ -195,10 +195,7 @@ fn isolated(w: &mut DaemonWorld) -> TestResult {
 fn start(w: &mut DaemonWorld) -> TestResult {
     let output = w.success(&["daemon", "start", "--port", "0"])?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("cruise daemon WebUI login: "))
-        .ok_or("daemon start did not print the WebUI login URL")?;
+    assert!(stdout.contains("Run `cruise webui`"), "{stdout}");
     w.original = Some(w.record()?);
     Ok(())
 }

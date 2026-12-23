@@ -53,7 +53,7 @@ cruise daemon serve [--host <ADDR>] [--port <PORT>] [--webui-dir <DIR>] [-o|--op
 cruise webui [-o|--open]
 ```
 
-`start` and `restart` run in the background; `serve` runs in the foreground for containers or debugging. The host, port, WebUI directory, and browser-open options apply to `start`, `restart`, and `serve`. `cruise webui` ensures the daemon is running, prints its login URL, and optionally opens it; daemon `start`, `restart`, and `serve` also print the login URL. The old `cruise webui start|stop|restart|status` commands are removed; use `cruise daemon ...`.
+`start` and `restart` run in the background; `serve` runs in the foreground for containers or debugging. The host, port, WebUI directory, and browser-open options apply to `start`, `restart`, and `serve`. `cruise webui` ensures the daemon is running, prints its login URL, and optionally opens it. Daemon `serve` also prints the login URL; `start` and `restart` do not, and tell you to run `cruise webui` instead. The old `cruise webui start|stop|restart|status` commands are removed; use `cruise daemon ...`.
 
 `cruise daemon restart` refuses, and changes nothing, while the daemon has active sessions, a batch run, or Manager work; the error names the work. It also refuses if the live daemon's status cannot be read. Wait for the work to finish, or pass `--force` to cancel it: interrupted runs become `Suspended`. When several commands restart the daemon at the same moment, only the first one replaces it. The others keep the daemon it started and say so, even with `--force`, which covers only the daemon that was running when the command began. `cruise daemon stop` has no such check.
 
