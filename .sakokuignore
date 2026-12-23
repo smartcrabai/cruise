@@ -3,6 +3,9 @@ docs/icon.png
 # Intentionally Japanese docs
 token-exchange/README.md
 skills/cruise-plan/SKILL.md
+# Plain-language Japanese diagram of the final Quint check, and its binary picture
+tests/formal/quint_final_recovery.dot
+tests/formal/quint_final_recovery.png
 # Intentional Japanese and Chinese documentation
 docs/ja/
 docs/zh/
