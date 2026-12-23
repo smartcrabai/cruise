@@ -33,7 +33,7 @@ From the repository root, with Node **26.14.0** on PATH and Rust **1.99.1** inst
 bash scripts/check_tool_restrictions_specs.sh
 ```
 
-The suite reuses `scripts/setup_formal.sh`, `tests/formal/package.json` and the committed `package-lock.json`: Quint **0.33.0**, Node **26.14.0**, Apalache **0.62.1**, Alloy **6.2.0**, Rust **1.99.1**, and Cucumber **0.23.0**. Cucumber and tempfile are exact locked Cargo dependencies. It requires no provider CLI, provider credentials or paid inference.
+The suite reuses `scripts/setup_formal.sh`, `tests/formal/package.json` and the committed `bun.lock`: Quint **0.33.0**, Node **26.14.0**, Apalache **0.62.1**, Alloy **6.2.0**, Rust **1.99.1**, and Cucumber **0.23.0**. Cucumber and tempfile are exact locked Cargo dependencies. It requires no provider CLI, provider credentials or paid inference.
 
 The runner captures installed versions and help for all four Quint commands plus `java -jar ... help exec`. **Alloy 6.2.0 does not have a CLI `--expect` option**. Its actual supported equivalent is `expect 0` on every assertion command and `expect 1` on each witness in the model. `--command '*'` explicitly selects all commands. The independent receipt validator rejects missing/duplicate/extra results, malformed solutions, expectation disagreement, SAT assertions or UNSAT witnesses. Its own regression tests run in this suite.
 
@@ -48,7 +48,7 @@ node scripts/formal/verify_quint.cjs "$Q" "$PWD/tests/formal/tool_restrictions.q
 "$Q" verify --invariant safety --max-steps 4 --main tool_restrictions --init init --step step --backend apalache --apalache-version 0.62.1 --server-endpoint "127.0.0.1:$PORT" --out-itf "$R/counterexample.itf.json" tests/formal/tool_restrictions.qnt
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$R/alloy" tests/formal/tool_restrictions.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/tool_restrictions.als "$R/alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test tool_restrictions_bdd
 node scripts/formal/check_tool_restrictions_bdd_failures.cjs "$R"
 cargo +1.99.1 test --locked --all-features --test tool_restrictions_cli --test tool_restrictions_config

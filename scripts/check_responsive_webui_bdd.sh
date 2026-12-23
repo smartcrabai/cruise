@@ -4,13 +4,14 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 [[ $(node --version) == v26.14.0 ]] || { echo 'BLOCKED: Node 26.14.0 required' >&2; exit 1; }
+[[ $(bun --version) == 1.5.0 ]] || { echo 'BLOCKED: Bun 1.5.0 required' >&2; exit 1; }
 mkdir -p target/formal-reports
 RUN=$(mktemp -d "$ROOT/target/formal-reports/responsive-browser.XXXXXX")
 # Do not inherit a local debug override into the positive CI acceptance run.
 unset WEBUI_BDD_FEATURE WEBUI_BDD_ASSETS WEBUI_BDD_BIN
 # Installing this suite must not garbage-collect another project's browser cache.
 export PLAYWRIGHT_SKIP_BROWSER_GC=1
-npm ci --prefix tests/webui --ignore-scripts
+bun install --cwd tests/webui --frozen-lockfile --ignore-scripts
 case $(uname -s) in
   Linux)
     # Avoid apt's network-dependent dependency installation in CI. Chromium's

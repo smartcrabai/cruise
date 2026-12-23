@@ -55,7 +55,7 @@ run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal
 ANSWERS=tests/formal/planning_answer_keyboard.als
 run_check planning-answer-alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/planning-answer-alloy" "$ANSWERS"
 run_check planning-answer-alloy-receipt node scripts/formal/check_alloy_receipt.cjs "$ANSWERS" "$RUN/planning-answer-alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check responsive-bdd bash scripts/check_responsive_webui_bdd.sh
 run_check webui-regressions cargo +1.99.1 test --locked --all-features --bin cruise-runtime webui::
 run_check clippy cargo +1.99.1 clippy --locked --all-targets --all-features

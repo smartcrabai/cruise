@@ -1,5 +1,5 @@
 import { exportPKCS8, generateKeyPair } from "jose";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { createHandler, type HandlerDeps } from "./index";
 import { createTestOidcIssuer, signWithUntrustedKey, type TestOidcIssuer } from "./test-helpers";
 

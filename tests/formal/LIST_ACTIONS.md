@@ -18,7 +18,7 @@ cargo +1.99.1 fmt -- --check
 cargo +1.99.1 clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
 ```
 
-The model script uses the existing `setup_formal.sh`, npm lockfile, and checksum-verified release artifacts: Quint 0.33.0, Apalache 0.62.1, Alloy 6.2.0 and Temurin 25.0.5+8. The supported combinations are Linux x86-64 (CI) and macOS arm64. The production Gherkin runner uses locked Cucumber 0.23.0 and needs macOS or Linux with a working PTY, Git, and permission to run a local daemon and bind a loopback port. No external provider tokens are needed.
+The model script uses the existing `setup_formal.sh`, `tests/formal/bun.lock`, and checksum-verified release artifacts: Quint 0.33.0, Apalache 0.62.1, Alloy 6.2.0 and Temurin 25.0.5+8. The supported combinations are Linux x86-64 (CI) and macOS arm64. The production Gherkin runner uses locked Cucumber 0.23.0 and needs macOS or Linux with a working PTY, Git, and permission to run a local daemon and bind a loopback port. No external provider tokens are needed.
 
 The script runs these Quint commands (the verifier helper selects a fresh loopback endpoint and records the full invocation in `quint-verify.log`):
 

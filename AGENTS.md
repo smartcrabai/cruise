@@ -1,6 +1,6 @@
 # Repository verification
 
-Use Node.js 26.14.0, Rust 1.99.1 for pinned production/specification checks, stable Rust for the main CI lint/test job, cargo-nextest 0.9.152, actionlint 1.7.7, and cargo-dist 0.31.0. The default runner fails preflight when these versions or the expected Docker workflow inputs are missing. It also requires Python 3, taplo, `bats`, `expect`, `jq`, `curl`, `tar`, `gh`, and Docker with its daemon available. `scripts/setup_formal.sh` downloads checksum-verified Java 25.0.5, Quint, Alloy, and Apalache; browser checks use the locked Playwright/Chromium versions. These setup steps need network access.
+Use Node.js 26.14.0, Bun 1.5.0, Rust 1.99.1 for pinned production/specification checks, stable Rust for the main CI lint/test job, cargo-nextest 0.9.152, actionlint 1.7.7, and cargo-dist 0.31.0. The default runner fails preflight when these versions or the expected Docker workflow inputs are missing. It also requires Python 3, taplo, `bats`, `expect`, `jq`, `curl`, `tar`, `gh`, and Docker with its daemon available. `scripts/setup_formal.sh` downloads checksum-verified Java 25.0.5, Quint, Alloy, and Apalache; browser checks use the locked Playwright/Chromium versions. These setup steps need network access.
 Install PyYAML in the `python3` environment so the Action configuration tests parse generated YAML. Structural checks alone are not a full run.
 
 Run `bash scripts/test_local_ci.sh` from the repository root for deterministic local verification. This is an executing run, not a dry-run: it builds the production daemon, runs the production WebUI browser contracts, and runs the real Action local-daemon E2E on Linux; on macOS that CI-gated E2E is explicitly NOT RUN.
@@ -18,7 +18,7 @@ The optional `--jcode-bubblewrap` runs a Linux-only synthetic-provider smoke; do
 | `.github/workflows/sakoku.yml` | The local scan uses the v0.3.0 binary with a host-specific pinned SHA-256 | The pinned action source defaults to the latest binary; the local version pin avoids a mutable executable and may differ from CI if latest advances. Checksum failure fails the run. Requires network access.
 | `.github/workflows/docker-publish.yml` | Local Docker image build on Linux x86_64 | macOS skips the Linux image build. Local checks do not build the full amd64+arm64 image matrix or push to GHCR.
 | `.github/workflows/release.yml` | `dist plan`, host-target `dist build`, and `scripts/check_update_artifacts.py` on the resulting manifest, archives and checksums | For the full updater contract, assemble the Linux, macOS and Windows outputs and `global-dist-manifest.json` in a directory and set `CRUISE_DIST_ARTIFACT_DIR` to it. Local checks do not publish or announce a release. |
-| `.github/workflows/deploy-token-exchange.yml` | `npm ci`, `wrangler types`, typecheck, and tests in a temporary copy of `token-exchange`, using only `.dev.vars.example` | Requires npm network access. It does not read production credentials, deploy a Worker, or update secrets.
+| `.github/workflows/deploy-token-exchange.yml` | `bun install --frozen-lockfile`, `wrangler types`, typecheck, and tests in a temporary copy of `token-exchange`, using only `.dev.vars.example` | Requires npm network access. It does not read production credentials, deploy a Worker, or update secrets.
 | `.github/workflows/jcode-bubblewrap-smoke.yml` | Optional `--jcode-bubblewrap` | Linux only; downloads the pinned jcode archive and verifies its checksum. It uses a synthetic provider, not paid model access.
 | `.github/workflows/prompt-eval.yml` | Not part of the default runner; only the explicit `--prompt-eval` option invokes it | Paid provider calls require explicit approval, `CRUISE_PROMPT_EVAL_MODEL`, `CRUISE_PROMPT_EVAL_JUDGE_MODEL`, and `ANTHROPIC_API_KEY` and/or `OPENAI_API_KEY`. jcode state stays in a 0700 temporary directory removed on exit.
 
@@ -26,7 +26,7 @@ The runner's release and Docker stages are local-only: it does not run `dist hos
 
 ## Targeted production E2E
 
-For the browser path, install Node 26.14.0, run `npm ci --prefix tests/webui --ignore-scripts`, install the locked browser with `tests/webui/node_modules/.bin/playwright install chromium`, then build and exercise the production daemon:
+For the browser path, install Node 26.14.0 and Bun 1.5.0, run `bun install --cwd tests/webui --frozen-lockfile --ignore-scripts`, install the locked browser with `tests/webui/node_modules/.bin/playwright install chromium`, then build and exercise the production daemon:
 
 ```sh
 cargo +1.99.1 build --locked --all-features --bin cruise-runtime

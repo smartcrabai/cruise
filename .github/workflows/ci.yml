@@ -43,8 +43,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Provider installation Quint, Alloy and production Gherkin specifications
@@ -73,8 +71,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
       - name: Quint instruction inbox protocol
         run: bash scripts/check_instruction_inbox_specs.sh
       - name: Alloy instruction inbox protocol
@@ -107,8 +103,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Local merge Quint, Alloy and production Gherkin
@@ -138,8 +132,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Plan revision Quint, Alloy and production Gherkin
@@ -169,8 +161,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Subagent Quint, Alloy receipts and production Gherkin
@@ -201,8 +191,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
       - name: Advisor Quint, Alloy receipts, production Gherkin and CLI regressions
         run: bash scripts/check_advisor_specs.sh
       - name: Upload advisor specification evidence
@@ -229,9 +217,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: |
-            tests/formal/package-lock.json
 
 
       - name: Tool restrictions Quint, Alloy receipts and production Gherkin
@@ -262,8 +247,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Auth preflight Quint, Alloy receipts and production Gherkin
@@ -299,8 +282,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Auto-requeue formal models and production behavior
@@ -330,8 +311,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Execution and skip-selection Quint, Alloy receipts and production Gherkin
@@ -374,8 +353,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: Quint, Alloy and executable plan verification scenarios
@@ -404,8 +381,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
       - name: PR review fix Quint, Alloy and production Gherkin
         run: bash scripts/check_pr_review_fix_specs.sh
       - name: Upload specification evidence
@@ -432,8 +407,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
 
       - name: SDK-qualified models, Alloy receipts and production Gherkin
@@ -463,8 +436,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: tests/formal/package-lock.json
 
       - name: Checkpoint and quality-gate Quint, Alloy and production BDD contracts
         run: bash scripts/check_formal.sh

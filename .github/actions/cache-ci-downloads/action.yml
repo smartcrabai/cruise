@@ -38,6 +38,10 @@ runs:
         mkdir -p "$tool"
         tar -xJf "$archive" --strip-components=1 -C "$tool"
         touch "${tool}.complete"
+    - name: Install pinned Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      with:
+        bun-version: 1.5.0
     - name: Cache and validate Rust toolchain
       uses: ./.github/actions/cache-rust-toolchain
       with:

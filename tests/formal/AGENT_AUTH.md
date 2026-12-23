@@ -76,8 +76,9 @@ bash scripts/check_agent_auth_specs.sh
 This uses the existing reproducible install setup without introducing another
 parallel dependency stack:
 
-- `tests/formal/package.json` and `package-lock.json`: Quint **0.33.0**, exact
-  transitive npm lock, `adm-zip` override **0.6.1**, `npm ci --ignore-scripts`.
+- `tests/formal/package.json` and `bun.lock`: Quint **0.33.0**, exact
+  transitive lock, `adm-zip` override **0.6.1**,
+  `bun install --frozen-lockfile --ignore-scripts`.
 - `scripts/setup_formal.sh`: released Alloy **6.2.0** CLI JAR SHA256
   `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`.
 - The same setup script pins Temurin **25.0.5+8-LTS**, checksum-verifies the
@@ -105,7 +106,7 @@ source target/formal-tools/env.sh
 java -jar target/formal-tools/alloy-6.2.0.jar help exec
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$R/alloy" tests/formal/agent_auth.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/agent_auth.als "$R/alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test agent_auth_bdd
 node scripts/formal/check_agent_auth_bdd_failures.cjs "$R"
 cargo +1.99.1 test --locked --all-features --test agent_auth_cli

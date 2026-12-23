@@ -1,6 +1,6 @@
 // Render verify_pty screen HTML files to PNG with the repository's pinned Playwright.
 // Usage: node .agents/skills/verify-cruise/scripts/screen-png.mjs SCREEN.html [...]
-// Writes SCREEN.png next to each input. Requires `npm ci --prefix tests/webui`
+// Writes SCREEN.png next to each input. Requires `bun install --cwd tests/webui`
 // and `tests/webui/node_modules/.bin/playwright install chromium`.
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';

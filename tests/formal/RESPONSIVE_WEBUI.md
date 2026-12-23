@@ -25,7 +25,7 @@ Use Node **26.14.0**, Rust **1.99.1** and run from the repository root:
 bash scripts/check_responsive_webui_specs.sh
 ```
 
-The runner reuses `scripts/setup_formal.sh` and `tests/formal/package-lock.json`: Quint **0.33.0**, Apalache **0.62.1**, Alloy **6.2.0**, Temurin **25.0.5+8-LTS**. The JDK archives for macOS arm64 and Linux x64 and the released Alloy CLI jar are checksum-pinned in that setup. Alloy jar SHA256: `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`. Unsupported platforms or missing toolchains fail, never count as passes. No account credentials, external model providers or PR secrets are needed.
+The runner reuses `scripts/setup_formal.sh` and `tests/formal/bun.lock`: Quint **0.33.0**, Apalache **0.62.1**, Alloy **6.2.0**, Temurin **25.0.5+8-LTS**. The JDK archives for macOS arm64 and Linux x64 and the released Alloy CLI jar are checksum-pinned in that setup. Alloy jar SHA256: `6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d`. Unsupported platforms or missing toolchains fail, never count as passes. No account credentials, external model providers or PR secrets are needed.
 
 Production BDD reuses the existing Rust Cucumber **0.23.0** dependency and adds a locked `tests/webui` package with Playwright **1.62.1**, selecting Chromium **151.0.7922.34** / revision **1234**. Its wrapper installs the browser/system dependencies, captures the actual runtime version, runs the production Cucumber target and runs all three negative controls. See `../webui/README.md` for scenario-level production entrypoints and fixture isolation.
 
@@ -38,7 +38,7 @@ Responsive-shell and shared checks executed by the runner (`Q=tests/formal/node_
 "$Q" verify --invariant safety --max-steps 8 --main responsive_webui --init init --step step --backend apalache --apalache-version 0.62.1 --server-endpoint "127.0.0.1:$PORT" --out-itf "$R/counterexample.itf.json" tests/formal/responsive_webui.qnt
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$R/alloy" tests/formal/responsive_webui.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/responsive_webui.als "$R/alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 bash scripts/check_responsive_webui_bdd.sh
 cargo +1.99.1 test --locked --all-features --bin cruise-runtime webui::
 cargo +1.99.1 clippy --locked --all-targets --all-features

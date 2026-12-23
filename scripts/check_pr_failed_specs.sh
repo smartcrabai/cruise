@@ -41,7 +41,7 @@ run_check quint-simulation "$Q" run --seed 20261024 --max-samples 1000 --max-ste
 run_check quint-verify bash -c 'cd "$1" && exec node "$2" "$3" "$4" pr_failed 8 "$5"' _ "$RUN" "$ROOT/scripts/formal/verify_quint.cjs" "$Q" "$ROOT/$MODEL" "$RUN/counterexample.itf.json"
 run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/pr_failed.als
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/pr_failed.als "$RUN/alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 run_check pr-failed-bdd cargo +1.99.1 test --locked --test pr_failed_bdd
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 echo "PrFailed reports: $RUN"

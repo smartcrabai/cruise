@@ -81,7 +81,7 @@ action 側の実装と共有する確定仕様。変更する場合は両側を�
 
 ```bash
 cd token-exchange
-npm install
+bun install
 ```
 
 ### 1. GitHub App の秘密鍵を PKCS8 に変換する
@@ -112,7 +112,7 @@ wrangler secret put GITHUB_APP_PRIVATE_KEY < key-pkcs8.pem
 ### 3. デプロイ
 
 ```bash
-npx wrangler deploy
+bunx wrangler deploy
 ```
 
 デプロイ後の動作確認:
@@ -184,9 +184,9 @@ jobs:
 ## ローカル開発・テスト
 
 ```bash
-npm run typecheck        # tsc --noEmit
-npm test                 # vitest run（JWT検証・GitHub API呼び出しはモック、実ネットワーク不要）
-npm run deploy:dry-run   # wrangler deploy --dry-run
+bun run typecheck        # bun check
+bun run test             # bun test（JWT検証・GitHub API呼び出しはモック、実ネットワーク不要）
+bun run deploy:dry-run   # wrangler deploy --dry-run
 ```
 
 ローカルで `wrangler dev` を使う場合は `.dev.vars.example` を `.dev.vars`（gitignore 済み）に
@@ -194,14 +194,14 @@ npm run deploy:dry-run   # wrangler deploy --dry-run
 `wrangler.jsonc` と `.dev.vars` のキーから `worker-configuration.d.ts`（`Env` 型、gitignore済み）
 が再生成される。`wrangler.jsonc` を変更した場合は再実行すること。
 
-テストは実際の Cloudflare ランタイム（miniflare/workerd）ではなく素の vitest 上で動く。
+テストは実際の Cloudflare ランタイム（miniflare/workerd）ではなく`bun test` 上で動く。
 `src/index.ts` の `createHandler(deps)` が JWT 検証用の `getKey`（`jose` の
 `JWTVerifyGetKey`）と GitHub API 呼び出し用の `fetchGithub` を依存注入で受け取る設計になっており、
 テストでは:
 
 - `getKey` → `src/test-helpers.ts` の `createTestOidcIssuer()` が生成する使い捨て RSA 鍵ペア +
   `createLocalJWKSet`
-- `fetchGithub` → `vitest` の `vi.fn` によるスタブ
+- `fetchGithub` → `bun:test` の `vi.fn` によるスタブ
 
 に差し替えることで、本物の GitHub / GitHub Actions OIDC エンドポイントに一切アクセスせず
 成功系・異常系（`invalid_oidc` / `not_installed` / 405 / `repository` クレーム形式不正 /

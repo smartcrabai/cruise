@@ -26,10 +26,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 26
-          cache: npm
-          cache-dependency-path: token-exchange/package-lock.json
 
-      - run: npm ci
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+
+      - run: bun install --frozen-lockfile
 
       # `wrangler types` (cf-typegen) generates worker-configuration.d.ts,
       # which is gitignored and therefore absent in CI. It also reads
@@ -40,11 +42,11 @@ jobs:
       # exactly this purpose (never real secrets).
       - run: cp .dev.vars.example .dev.vars
 
-      - run: npm run cf-typegen
+      - run: bun run cf-typegen
 
-      - run: npm run typecheck
+      - run: bun run typecheck
 
-      - run: npm test
+      - run: bun run test
 
       # Deploys the Worker and syncs its secrets from GitHub Actions secrets
       # (wrangler-action runs `wrangler secret put` for each name listed under

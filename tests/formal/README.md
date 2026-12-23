@@ -3,7 +3,7 @@
 `quint_formal_first.qnt` models the built-in execution-time gate: review a rendered
 revision before main steps, reissue the request on revision or resume, stop on
 rejection, and publish only verified evidence when publication is eligible.
-Run `npm ci --prefix tests/formal --ignore-scripts` then
+Run `bun install --cwd tests/formal --frozen-lockfile --ignore-scripts` then
 `bash scripts/check_quint_formal_first.sh`. The CI run checks the model and renders
 the successful witnesses using the production renderer. It is a bounded
 simulation and witness graph, not an exhaustive or implementation proof.
@@ -268,13 +268,13 @@ cargo +1.99.1 test --locked --all-features --test exec_recovery_bdd
 
 ## Pins and real commands
 
-Run from the repository root with Node **26.14.0** on PATH and Rust **1.99.1** installed. Run Cargo-based checks sequentially when they share `CARGO_TARGET_DIR`: concurrent default-feature, all-feature and A/B smoke builds can replace the sibling CLI binaries that integration tests execute. CI jobs have separate runner filesystems, and the existing production job runs tests before the smoke build.
+Run from the repository root with Node **26.14.0** and Bun **1.5.0** on PATH and Rust **1.99.1** installed. Run Cargo-based checks sequentially when they share `CARGO_TARGET_DIR`: concurrent default-feature, all-feature and A/B smoke builds can replace the sibling CLI binaries that integration tests execute. CI jobs have separate runner filesystems, and the existing production job runs tests before the smoke build.
 
 ```sh
 bash scripts/check_formal.sh
 ```
 
-`setup_formal.sh` checksum-validates Alloy **6.2.0** and Temurin **25.0.5+8**, extracts the verified JDK, checks its runtime version, and uses `npm ci --ignore-scripts` with the committed npm lock for Quint **0.33.0**. Apalache **0.62.1** is explicitly selected on a fresh loopback endpoint. Java 17 is not the selected runtime. Cargo pins Cucumber **0.23.0**, with transitive dependencies recorded in the root `Cargo.lock`. The npm lock overrides `adm-zip` to **0.6.1**.
+`setup_formal.sh` checksum-validates Alloy **6.2.0** and Temurin **25.0.5+8**, extracts the verified JDK, checks its runtime version, and uses `bun install --frozen-lockfile --ignore-scripts` with the committed `bun.lock` for Quint **0.33.0**. Apalache **0.62.1** is explicitly selected on a fresh loopback endpoint. Java 17 is not the selected runtime. Cargo pins Cucumber **0.23.0**, with transitive dependencies recorded in the root `Cargo.lock`. `bun.lock` overrides `adm-zip` to **0.6.1**.
 
 The runner captures installed CLI help and versions. Alloy 6.2.0 uses `help exec`, not `exec --help`. Its help confirms wildcard command selection. Quint options below follow the installed 0.33.0 help. `Q` denotes `tests/formal/node_modules/.bin/quint`, `R` the newly allocated report directory, and `PORT` the OS-selected isolated port:
 
@@ -301,7 +301,7 @@ There is no exactly-once guarantee across an external effect followed by a crash
 
 `.github/workflows/ci.yml` runs the provider-native `formal` job on normal relevant pull requests and pushes to `main`, using pinned Node/Rust and `scripts/check_formal.sh`. A nonzero check accumulates a nonzero aggregate status while independent checks continue. `actions/upload-artifact` runs with `if: always()`, retains `target/formal-reports/` for 14 days, and therefore includes completed logs even after a model/test failure. Cancellation or failures before any report can be created cannot manufacture reports.
 
-Formal jobs cache the checksum-pinned Node 26.14.0 Linux x64 archive and seed setup-node's hosted tool cache; setup-node then retains its lockfile-keyed npm cache. Rust 1.99.1 installed toolchains are cached by OS, architecture, build commit, host and component profile; the setup action validates the rustc build and required component binaries and skips rustup install only for a complete matching toolchain. A cold install still gets rustup's distribution manifest checksum validation. JDK and Alloy archives/JARs are cached under RUNNER_TEMP/cruise-formal-tools, outside Cargo's target directory so rust-cache cleanup cannot remove them before save; their SHA-256 checks remain in setup_formal.sh. It also stages Quint's Apalache 0.62.1 distribution from its cached, checksum-verified release archive (SHA-256 `38202a8c4ebeb3ab73e0fe5a7e4bb948442d46ad5de8a7fb45c9e5cac2beb2a6`) so Quint avoids its checksum-free on-demand fetch.
+Formal jobs cache the checksum-pinned Node 26.14.0 Linux x64 archive and seed setup-node's hosted tool cache. setup-bun installs Bun 1.5.0, which installs the npm packages from `bun.lock`. Rust 1.99.1 installed toolchains are cached by OS, architecture, build commit, host and component profile; the setup action validates the rustc build and required component binaries and skips rustup install only for a complete matching toolchain. A cold install still gets rustup's distribution manifest checksum validation. JDK and Alloy archives/JARs are cached under RUNNER_TEMP/cruise-formal-tools, outside Cargo's target directory so rust-cache cleanup cannot remove them before save; their SHA-256 checks remain in setup_formal.sh. It also stages Quint's Apalache 0.62.1 distribution from its cached, checksum-verified release archive (SHA-256 `38202a8c4ebeb3ab73e0fe5a7e4bb948442d46ad5de8a7fb45c9e5cac2beb2a6`) so Quint avoids its checksum-free on-demand fetch.
 Responsive CI caches the Chromium revision selected by the locked Playwright package and runs a real browser launch check; hosted CI avoids Playwright's apt update step, while local Linux runs still use `--with-deps`.
 
 Each runner invocation allocates a fresh `target/formal-reports/run.*` directory. It retains exact command lines, versions, CLI help, individual stdout/stderr logs, status receipts, Quint test/simulation traces, Alloy `receipt.json` and SAT witness JSON. A counterexample ITF is retained when the verifier emits one. Its absence on successful verification is not evidence of a missing failure log. The nested verifier's exact process argv and isolated endpoint are in `quint-verify.log`. Alloy expectations are checked against all named commands: eleven checkpoint assertion checks require UNSAT (`expect 0`), and nine checkpoint witnesses require SAT (`expect 1`), with missing/duplicate/extra command results rejected. The supplementary quality-gate model adds three assertions and four witnesses.

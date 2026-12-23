@@ -64,7 +64,7 @@ run_check alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*'
 run_check alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/workflow_flags.als "$RUN/alloy/receipt.json"
 run_check skip-alloy java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/skip-alloy" tests/formal/flag_skip_selection.als
 run_check skip-alloy-receipt node scripts/formal/check_alloy_receipt.cjs tests/formal/flag_skip_selection.als "$RUN/skip-alloy/receipt.json"
-run_check receipt-validator-tests node --test scripts/formal/check_alloy_receipt.test.cjs
+run_check receipt-validator-tests bun test ./scripts/formal/check_alloy_receipt.test.cjs
 # Do not inherit the developer's cruise provider/model defaults or saved history.
 # Leave HOME, credentials and commit-guard variables untouched. Test fixtures
 # provide their own backends and use narrower XDG overrides where needed.

@@ -1,0 +1,9 @@
+{
+  // The deployed code only: no Bun types, so Bun-only APIs fail the type check.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["./worker-configuration.d.ts"]
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts", "src/test-helpers.ts"]
+}

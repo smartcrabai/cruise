@@ -48,7 +48,7 @@ if ((run_check_self_test == 0)); then
     exit 2
   fi
 
-  required=(cargo rustup python3 node npm git curl tar jq bats expect docker taplo dist gh actionlint)
+  required=(cargo rustup python3 node bun git curl tar jq bats expect docker taplo dist gh actionlint)
   missing=()
   for command in "${required[@]}"; do
     command -v "$command" >/dev/null 2>&1 || missing+=("$command")
@@ -71,6 +71,10 @@ if ((run_check_self_test == 0)); then
   done
   if [[ $(node --version 2>/dev/null || true) != v26.14.0 ]]; then
     echo 'Node.js 26.14.0 is required (the version used by CI).' >&2
+    exit 2
+  fi
+  if [[ $(bun --version 2>/dev/null || true) != 1.5.0 ]]; then
+    echo 'Bun 1.5.0 is required (the version used by CI).' >&2
     exit 2
   fi
   if ((${#missing[@]})); then
@@ -248,11 +252,11 @@ run_token_exchange_checks() (
   trap 'rm -rf -- "$work"' EXIT
   tar -C "$ROOT/token-exchange" --exclude=node_modules --exclude=.dev.vars -cf - . | tar -C "$work" -xf -
   cd "$work"
-  npm ci
+  bun install --frozen-lockfile
   cp .dev.vars.example .dev.vars
-  npm run cf-typegen
-  npm run typecheck
-  npm test
+  bun run cf-typegen
+  bun run typecheck
+  bun run test
 )
 
 run_check rustup-stable-update rustup update stable

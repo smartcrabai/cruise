@@ -9,6 +9,10 @@ if [[ $(node --version) != v26.14.0 ]]; then
   echo 'Node 26.14.0 is required (CI uses actions/setup-node).' >&2
   exit 1
 fi
+if [[ $(bun --version) != 1.5.0 ]]; then
+  echo 'Bun 1.5.0 is required (CI uses oven-sh/setup-bun).' >&2
+  exit 1
+fi
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -56,7 +60,7 @@ ln -sfn "$DOWNLOADS/alloy-6.2.0.jar" "$TOOLS/alloy-6.2.0.jar"
 # The lockfile overrides Quint's adm-zip to 0.6.1 to fix ZIP extraction advisories.
 (
   cd "$ROOT/tests/formal"
-  npm ci --ignore-scripts
+  bun install --frozen-lockfile --ignore-scripts
 )
 [[ $("$ROOT/tests/formal/node_modules/.bin/quint" --version) == 0.33.0 ]]
 

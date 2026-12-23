@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { InvalidOidcTokenError, verifyActionsOidcToken } from "./oidc";
 import { createTestOidcIssuer, signWithUntrustedKey } from "./test-helpers";
 

@@ -36,15 +36,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-v1-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('tests/webui/package-lock.json') }}
+          key: playwright-v1-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('tests/webui/bun.lock') }}
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: |
-            tests/formal/package-lock.json
-            tests/webui/package-lock.json
       - name: Responsive and Planning keyboard specifications (Quint, Alloy and Chromium Gherkin)
         run: bash scripts/check_responsive_webui_specs.sh
       - name: Production graph and Diff browser tests
@@ -56,7 +52,7 @@ jobs:
         run: node tests/webui/option-dialog.mjs
       - name: Quint-first state machine and production diagram approval
         run: |
-          npm ci --prefix tests/formal --ignore-scripts
+          bun install --cwd tests/formal --frozen-lockfile --ignore-scripts
           bash scripts/check_quint_formal_first.sh
           node tests/webui/quint-review.mjs
       - name: Production locale browser test

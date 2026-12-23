@@ -46,7 +46,7 @@ $Q run --seed 20261120 --max-samples 1000 --max-steps 20 --backend typescript --
 node scripts/formal/verify_quint.cjs "$Q" tests/formal/manager.qnt manager 12 target/formal-reports/manager.q9JVSV/counterexample.itf.json
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output target/formal-reports/manager.q9JVSV/alloy tests/formal/manager.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/manager.als target/formal-reports/manager.q9JVSV/alloy/receipt.json
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test manager_approval_bdd
 ```
 
@@ -78,7 +78,7 @@ node scripts/formal/verify_quint.cjs "$Q" tests/formal/manager.qnt manager 16 "$
 java -jar target/formal-tools/alloy-6.2.0.jar help exec
 java -jar target/formal-tools/alloy-6.2.0.jar exec --command '*' --solver sat4j --type json --output "$RUN/alloy" tests/formal/manager.als
 node scripts/formal/check_alloy_receipt.cjs tests/formal/manager.als "$RUN/alloy/receipt.json"
-node --test scripts/formal/check_alloy_receipt.test.cjs
+bun test ./scripts/formal/check_alloy_receipt.test.cjs
 cargo +1.99.1 test --locked --all-features --test manager_approval_bdd
 cargo +1.99.1 test --locked --all-features --test manager_corrective_approval
 cargo +1.99.1 test --locked --all-features --lib webui::tests::manager::manager_retry
