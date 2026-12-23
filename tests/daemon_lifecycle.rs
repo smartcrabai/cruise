@@ -335,6 +335,9 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
     let h = Harness::new()?;
     let (original, _) = h.start()?;
     let original_bytes = std::fs::read(h.record_path())?;
+    // Reserve a port for the refused attempts. Probing it with a connect
+    // afterwards would race any other test that binds an ephemeral port in
+    // between, so the record and exit status below carry the evidence.
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     drop(listener);
@@ -346,7 +349,6 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
         let after_daemon = std::fs::read(h.record_path())?;
         let foreground = h.run(&["daemon", "serve", "--port", &port.to_string()])?;
         let after_foreground = std::fs::read(h.record_path())?;
-        let new_server = TcpStream::connect(("127.0.0.1", port)).is_ok();
         std::fs::write(h.record_path(), &original_bytes)?;
         for output in [daemon, foreground] {
             assert!(!output.status.success());
@@ -356,7 +358,6 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
         }
         assert_eq!(after_daemon, invalid);
         assert_eq!(after_foreground, invalid);
-        assert!(!new_server);
         assert_eq!(h.status()?["pid"], original["pid"]);
     }
     Ok(())

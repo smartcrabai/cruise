@@ -1,6 +1,9 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use walkdir::WalkDir;
 
 use crate::error::Result;
@@ -15,10 +18,10 @@ pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
     hash
 }
 
-/// SHA-256 digest of a single file.
+/// SHA-256 digest of a single filesystem entry's evidence.
 pub(crate) type FileHash = [u8; 32];
 
-/// A snapshot of a directory tree: file path -> hash.
+/// A snapshot of a directory tree: entry path -> evidence digest.
 pub(crate) type Snapshot = HashMap<PathBuf, FileHash>;
 
 /// Tracks file changes between workflow steps using SHA-256 snapshots.
@@ -55,7 +58,7 @@ impl FileTracker {
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be read.
+    /// Returns an error if filesystem evidence or tracked paths cannot be read.
     pub fn take_snapshot(&mut self, step_name: &str) -> Result<()> {
         let snapshot = take_current_snapshot(&self.root)?;
         self.snapshots.insert(step_name.to_string(), snapshot);
@@ -67,30 +70,13 @@ impl FileTracker {
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be read.
+    /// Returns an error if filesystem evidence or tracked paths cannot be read.
     pub fn has_files_changed(&self, step_name: &str) -> Result<bool> {
         let Some(old_snapshot) = self.snapshots.get(step_name) else {
             return Ok(false);
         };
 
-        let current_snapshot = take_current_snapshot(&self.root)?;
-
-        if old_snapshot.len() != current_snapshot.len() {
-            return Ok(true);
-        }
-
-        for (path, old_hash) in old_snapshot {
-            match current_snapshot.get(path) {
-                Some(current_hash) => {
-                    if old_hash != current_hash {
-                        return Ok(true);
-                    }
-                }
-                None => return Ok(true), // file deleted
-            }
-        }
-
-        Ok(false)
+        Ok(old_snapshot != &take_current_snapshot(&self.root)?)
     }
 
     /// Return a clone of every per-step snapshot currently held.
@@ -118,30 +104,147 @@ impl Default for FileTracker {
     }
 }
 
-/// Scan `root` recursively and return a path->hash map, skipping excluded dirs.
-fn take_current_snapshot(root: impl AsRef<Path>) -> Result<Snapshot> {
+/// Capture file and symlink evidence from one workspace scan.
+pub(crate) fn take_current_snapshot(root: &Path) -> Result<Snapshot> {
     let mut snapshot = HashMap::new();
 
-    for entry in WalkDir::new(root.as_ref())
+    for entry in WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| !is_excluded(e.path()))
+        // Only prune entries inside the scan root. A workspace beneath a
+        // directory named `target` or `node_modules` still needs a snapshot.
+        .filter_entry(|e| {
+            e.depth() == 0 || !EXCLUDED_DIRS.iter().any(|name| e.file_name() == *name)
+        })
     {
-        let entry = entry.map_err(|e| {
-            crate::error::CruiseError::IoError(std::io::Error::other(e.to_string()))
-        })?;
+        let entry = entry.map_err(|e| io::Error::other(e.to_string()))?;
 
-        if entry.file_type().is_file() {
-            let path = entry.path().to_path_buf();
-            let hash = hash_file(&path)?;
-            snapshot.insert(path, hash);
+        if entry.file_type().is_file() || entry.file_type().is_symlink() {
+            let path = entry.path();
+            if let Some(digest) = hash_entry(path, &fs::symlink_metadata(path)?)? {
+                snapshot.insert(path.to_path_buf(), digest);
+            }
         }
     }
 
     // Include tracked files even beneath generated directories, without scanning
-    // their untracked contents. Non-repositories retain the ordinary walk.
-    if let Ok(output) = std::process::Command::new("git")
+    // their untracked contents. Only Git's explicit non-repository result
+    // permits a walk-only snapshot. Any enumeration failure is incomplete evidence.
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("LC_ALL", "C")
+        .args(["ls-files", "--cached", "-z", "--", "."])
+        .output()
+        .map_err(|error| {
+            io::Error::other(format!(
+                "running git ls-files in {}: {error}",
+                root.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.starts_with("fatal: not a git repository (") {
+            return Ok(snapshot);
+        }
+        return Err(io::Error::other(format!(
+            "git ls-files failed in {} ({}): {}",
+            root.display(),
+            output.status,
+            stderr.trim()
+        ))
+        .into());
+    }
+
+    if output.stdout.is_empty() {
+        return Ok(snapshot);
+    }
+    let names = output.stdout.strip_suffix(&[0]).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated path from git ls-files",
+        )
+    })?;
+    for name in names.split(|byte| *byte == 0) {
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::ffi::OsStr::from_bytes(name)
+        };
+        #[cfg(not(unix))]
+        let name = std::ffi::OsStr::new(
+            std::str::from_utf8(name)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        );
+        add_tracked_entry(root, Path::new(name), &mut snapshot)?;
+    }
+    Ok(snapshot)
+}
+
+/// Inspect each component so a tracked path beneath a replaced directory never
+/// causes a symlink's referent to be read, even in a pruned subtree.
+fn add_tracked_entry(root: &Path, relative: &Path, snapshot: &mut Snapshot) -> Result<()> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "invalid path from git ls-files").into(),
+        );
+    }
+    if relative
+        .components()
+        .any(|component| component.as_os_str() == ".git")
+        || snapshot.contains_key(&root.join(relative))
+    {
+        return Ok(());
+    }
+
+    let mut path = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component.as_os_str());
+        if snapshot.contains_key(&path) {
+            break;
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.is_dir() && components.peek().is_some() {
+            continue;
+        }
+        if let Some(digest) = hash_entry(&path, &metadata)? {
+            snapshot.insert(path, digest);
+        }
+        break;
+    }
+    Ok(())
+}
+
+// Publication receipts depend on the original walk and raw file digests.
+fn publication_snapshot(root: &Path) -> Result<Snapshot> {
+    fn content_digest(path: &Path) -> Result<FileHash> {
+        Ok(sha256_digest(&fs::read(path)?))
+    }
+
+    let mut snapshot = HashMap::new();
+    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        !entry.path().components().any(|component| match component {
+            Component::Normal(name) => EXCLUDED_DIRS.contains(&name.to_str().unwrap_or("")),
+            _ => false,
+        })
+    }) {
+        let entry = entry.map_err(|e| io::Error::other(e.to_string()))?;
+        if entry.file_type().is_file() {
+            snapshot.insert(entry.path().to_path_buf(), content_digest(entry.path())?);
+        }
+    }
+
+    // Supplement pruned directories with tracked files, best effort as before.
+    if let Ok(output) = Command::new("git")
         .arg("-C")
-        .arg(root.as_ref())
+        .arg(root)
         .args(["ls-files", "--cached", "-z", "--", "."])
         .output()
         && output.status.success()
@@ -153,17 +256,18 @@ fn take_current_snapshot(root: impl AsRef<Path>) -> Result<Snapshot> {
         {
             #[cfg(unix)]
             let name = {
-                use std::os::unix::ffi::OsStrExt;
-                std::ffi::OsStr::from_bytes(name).to_os_string()
+                use std::os::unix::ffi::OsStrExt as _;
+                std::ffi::OsStr::from_bytes(name)
             };
             #[cfg(not(unix))]
             let name = std::ffi::OsString::from(String::from_utf8_lossy(name).into_owned());
-            let path = root.as_ref().join(name);
+            let path = root.join(name);
             if path.components().any(|c| c.as_os_str() == ".git") {
                 continue;
             }
             if path.is_file() && !snapshot.contains_key(&path) {
-                snapshot.insert(path.clone(), hash_file(&path)?);
+                let digest = content_digest(&path)?;
+                snapshot.insert(path, digest);
             }
         }
     }
@@ -171,7 +275,7 @@ fn take_current_snapshot(root: impl AsRef<Path>) -> Result<Snapshot> {
 }
 
 pub(crate) fn fingerprint(root: &Path) -> Result<String> {
-    let mut files: Vec<_> = take_current_snapshot(root)?.into_iter().collect();
+    let mut files: Vec<_> = publication_snapshot(root)?.into_iter().collect();
     files.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     let mut hash = Sha256::new();
     for (path, digest) in files {
@@ -187,7 +291,7 @@ pub(crate) fn fingerprint(root: &Path) -> Result<String> {
         {
             use std::os::unix::fs::PermissionsExt as _;
             hash.update(
-                std::fs::symlink_metadata(&path)?
+                fs::symlink_metadata(&path)?
                     .permissions()
                     .mode()
                     .to_le_bytes(),
@@ -197,21 +301,25 @@ pub(crate) fn fingerprint(root: &Path) -> Result<String> {
     Ok(crate::http_download::hex_digest(&hash.finalize()))
 }
 
-/// Compute the SHA-256 hash of a file.
-fn hash_file(path: &Path) -> Result<FileHash> {
-    let content = std::fs::read(path)?;
-    Ok(sha256_digest(&content))
-}
-
-/// Return true if `path` contains an excluded directory component.
-fn is_excluded(path: &Path) -> bool {
-    path.components().any(|component| {
-        if let std::path::Component::Normal(name) = component {
-            EXCLUDED_DIRS.contains(&name.to_str().unwrap_or(""))
-        } else {
-            false
+/// Hash entry kind, symlink target bytes or regular-file contents, and Unix
+/// regular-file executable bits, without reading symlink referents.
+fn hash_entry(path: &Path, metadata: &Metadata) -> Result<Option<FileHash>> {
+    let mut hash = Sha256::new();
+    if metadata.is_symlink() {
+        hash.update(b"symlink\0");
+        hash.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
+    } else if metadata.is_file() {
+        hash.update(b"file\0");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            hash.update((metadata.permissions().mode() & 0o111).to_le_bytes());
         }
-    })
+        hash.update(fs::read(path)?);
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(hash.finalize().into()))
 }
 
 #[cfg(test)]
@@ -226,6 +334,19 @@ mod tests {
         std::fs::write(dir.path().join("file2.txt"), "content2")
             .unwrap_or_else(|e| panic!("{e:?}"));
         dir
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -308,6 +429,22 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("file1.txt")).unwrap_or_else(|e| panic!("{e:?}"));
 
+        assert!(
+            tracker
+                .has_files_changed("step1")
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        );
+    }
+
+    #[test]
+    fn test_rename_detected_when_snapshot_size_is_unchanged() {
+        let dir = setup_test_dir();
+        let mut tracker = FileTracker::with_root(dir.path().to_path_buf());
+        tracker
+            .take_snapshot("step1")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        fs::rename(dir.path().join("file1.txt"), dir.path().join("renamed.txt"))
+            .unwrap_or_else(|e| panic!("{e:?}"));
         assert!(
             tracker
                 .has_files_changed("step1")
@@ -402,6 +539,136 @@ mod tests {
             paths[0].ends_with("index.js"),
             "expected index.js, got: {:?}",
             paths[0]
+        );
+    }
+
+    #[test]
+    fn tracked_generated_file_is_captured_and_untracked_neighbor_is_ignored() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        fs::create_dir(root.join("target")).unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(root.join("target/tracked"), "before").unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(root.join("target/untracked"), "before").unwrap_or_else(|e| panic!("{e:?}"));
+        git(root, &["add", "-f", "--", "target/tracked"]);
+
+        let before = take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(before.len(), 1);
+        assert!(before.contains_key(&root.join("target/tracked")));
+        fs::write(root.join("target/untracked"), "after").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            before,
+            take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+
+        fs::remove_file(root.join("target/tracked")).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            take_current_snapshot(root)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_git_index_is_not_a_walk_only_snapshot() {
+        let dir = setup_test_dir();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        assert!(take_current_snapshot(root).is_ok());
+        fs::write(root.join(".git/index"), b"this is not a valid Git index\n")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let result = take_current_snapshot(root);
+        assert!(
+            result.is_err_and(|error| error.to_string().contains("git ls-files")),
+            "expected an enumeration error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_capture_kind_and_target_without_reading_referents() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let outside = setup_test_dir();
+        let root = dir.path();
+        let link = root.join("entry");
+        symlink(outside.path(), &link).unwrap_or_else(|e| panic!("{e:?}"));
+        let before = take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(before.len(), 1);
+        assert!(before.contains_key(&link));
+
+        fs::write(outside.path().join("file1.txt"), "changed").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            before,
+            take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+
+        fs::remove_file(&link).unwrap_or_else(|e| panic!("{e:?}"));
+        symlink("missing", &link).unwrap_or_else(|e| panic!("{e:?}"));
+        let dangling = take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(dangling.len(), 1);
+        assert_ne!(before, dangling);
+
+        fs::remove_file(&link).unwrap_or_else(|e| panic!("{e:?}"));
+        fs::write(&link, "missing").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_ne!(
+            dangling,
+            take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_symlink_and_symlink_ancestor_are_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("{e:?}"));
+        let outside = setup_test_dir();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        let generated = root.join("target");
+        fs::create_dir(&generated).unwrap_or_else(|e| panic!("{e:?}"));
+        let link = generated.join("file1.txt");
+        symlink("missing", &link).unwrap_or_else(|e| panic!("{e:?}"));
+        git(root, &["add", "-f", "--", "target/file1.txt"]);
+        let before = take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(before.len(), 1);
+        assert!(before.contains_key(&link));
+
+        fs::remove_dir_all(&generated).unwrap_or_else(|e| panic!("{e:?}"));
+        symlink(outside.path(), &generated).unwrap_or_else(|e| panic!("{e:?}"));
+        let after = take_current_snapshot(root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(after.len(), 1);
+        assert!(after.contains_key(&generated));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_bit_changes_are_visible_to_tracker_and_fingerprint() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = setup_test_dir();
+        let root = dir.path();
+        let file = root.join("file1.txt");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut tracker = FileTracker::with_root(root.to_path_buf());
+        tracker
+            .take_snapshot("step")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let before = fingerprint(root).unwrap_or_else(|e| panic!("{e:?}"));
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            tracker
+                .has_files_changed("step")
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        );
+        assert_ne!(
+            before,
+            fingerprint(root).unwrap_or_else(|e| panic!("{e:?}"))
         );
     }
 }
