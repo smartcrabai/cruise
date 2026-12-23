@@ -420,12 +420,12 @@ fn start_with_open_passes_a_working_login_url_only_to_the_browser() -> TestResul
     let bin = h.home.path().join("bin");
     let opened = h.home.path().join("opened.html");
     std::fs::create_dir(&bin)?;
-    let opener = bin.join("xdg-open");
+    let xdg_open = bin.join("xdg-open");
     std::fs::write(
-        &opener,
+        &xdg_open,
         "#!/bin/sh\ncp \"$1\" \"$HOME/opened.tmp\" && rm \"$1\" && mv \"$HOME/opened.tmp\" \"$HOME/opened.html\"\n",
     )?;
-    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(&xdg_open, std::fs::Permissions::from_mode(0o755))?;
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))?;
