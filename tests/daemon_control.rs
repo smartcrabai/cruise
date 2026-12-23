@@ -1,5 +1,8 @@
 //! Real CLI and HTTP coverage for authenticated daemon shutdown.
 
+#[path = "support/environment.rs"]
+mod environment;
+
 use std::fs;
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -393,7 +396,11 @@ fn outdated_daemon_restart_keeps_list_json_clean() {
     .unwrap_or_else(|error| panic!("write old daemon record: {error}"));
 
     let mut command = daemon.command();
-    command.env("CRUISE_MODEL", "version-restart-only-model");
+    command
+        .env("CRUISE_MODEL", "version-restart-only-model")
+        .env("ORCA_PROVIDER_TREE", "tree")
+        .env("ORCA_AGENT_SESSION_ID", "session")
+        .env("ORCA_TERMINAL_HANDLE", "terminal");
     let output = command
         .args(["list", "--json"])
         .output()
@@ -431,4 +438,20 @@ fn outdated_daemon_restart_keeps_list_json_clean() {
     assert_eq!(restarted["port"], record["port"]);
     assert_ne!(restarted["token"], token);
     assert!(!stdout.contains(restarted["token"].as_str().unwrap_or_default()));
+
+    let pid = restarted["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .unwrap_or_else(|| panic!("invalid pid in record"));
+    let environ = environment::of_process(pid)
+        .unwrap_or_else(|error| panic!("read daemon environment: {error}"));
+    let orca: Vec<_> = environ
+        .iter()
+        .filter(|entry| {
+            entry.starts_with("ORCA_PROVIDER_TREE=")
+                || entry.starts_with("ORCA_AGENT_SESSION_")
+                || entry.starts_with("ORCA_TERMINAL_HANDLE=")
+        })
+        .collect();
+    assert_eq!(orca, ["ORCA_TERMINAL_HANDLE=terminal"]);
 }

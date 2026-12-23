@@ -76,6 +76,7 @@
 
 ### Fixed
 
+- Keep the daemon running when the Orca agent session that started it closes. Orca kills every process that carries its session markers, so the daemon no longer inherits `ORCA_PROVIDER_TREE` and `ORCA_AGENT_SESSION_*`; all other environment variables reach it as before.
 - Keep the single-use WebUI login URL out of `daemon.log`. A detached daemon no longer writes it to its log; `cruise webui` and the foreground `cruise daemon serve` still print it.
 - Stop failing the built-in TDD `verify-review-pass/apply` step when a closing message follows the `## Ledger Records` block (`ledger records must be the final apply-output section`) or when a record has no known location (`ledger finding heading is malformed`). The ledger gate ignores prose after the block and accepts line `0`, `unavailable`, and `unknown` as the location. It still rejects, and retries, a report with a second ledger section, a block that is cut off, or a ledger record outside the block.
 - Stop blocking a Manager Goal after one failed read of a child session. Cruise now reads it up to five times within about 750 ms and logs each failure in `daemon.log` with the operation, path, error, and surrounding files. If the session stays unreadable, the Goal is blocked with a reason that tells a missing session directory from a missing `state.json`. Once it is readable, `cruise manager resume GOAL` (or Resume in the WebUI) reattaches to the child without starting it again; this also recovers Goals that earlier versions blocked with `Cannot recover child ID: session not found`.
