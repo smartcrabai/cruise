@@ -49,14 +49,14 @@ command 候補は既存の argv resolver を使います。`{model}` の置換�
 
 従来互換性を維持します。scalar、単一文字列、top-level `command` 配下の文字列のみの model 配列は以前の動作を保ちます。文字列の配列は先頭 entry のみを使用し、従来の同一 model rate-limit retry を行います。candidate object を含む array は順序付き候補選択になります。`CRUISE_MODEL` / `CRUISE_PLAN_MODEL` は field 全体を置換し、`CRUISE_SDK` / `CRUISE_COMMAND` は候補が継承する backend のみ選択します。workflow > project `default.yaml` > user `default.yaml` > app config の優先順位は field 全体に適用されます。File-backed session は設定を再読込し、snapshot は解決済み設定を保持します。許可された request 環境 override のみ、snapshot を書き換えずメモリ上で適用されます。
 
-未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、Devin identity は指定された model 文字列そのもの、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否、不明な外部実行には適用しません。
+未設定または空の `plan_model` は `model` list を継承します。`steps.*.model` は文字列のままです。実効 top-level backend と先頭候補の backend/model identity が一致する場合だけ、列と window を保持してその候補を置換します。一致しない場合は実効 top-level backend 上の単一候補になります。jcode identity は effort を除いて正規化し、Devin identity は指定された model 文字列そのもの、command identity は設定 argv 全体と変形しない model 文字列を使います。重複、window、cooldown は backend を含む identity 単位です。候補の argv は診断や telemetry に出力しません。cooldown は process 内のみの30分で、認証・設定・権限エラー、通常の要求拒否には適用しません。
 
 起動前に、時間 window や cooldown で skip される候補を含む選択列全体を capability 検証します。混在列では command 候補がある場合、明示的 `disallowed_tools`、有効な advisor、MCP / computer use、`subagent_model`、`skip_step` 以外の必須 SDK tools との併用を引き続き拒否します。`read-only` / `edit` の prompt では command 候補を skip し、残る jcode または Devin 候補を順に使用します。残る候補がなければ backend を起動せず失敗します。Devin 候補は permission mode、`disallowed_tools`、advisor step、workflow `mcp_servers`、interactive planning をサポートしますが、`computer_use` と `subagent_model` は拒否します。`if.no-file-changes` は backend に関係なく host が workspace 変更を判定します。SDK attempt は `skip_step` で意図的な変更なしを宣言でき、command 候補は `NO_CHANGES_INTENTIONAL:` output marker を使います。
 
 起動時の OAuth 有効期限検査は該当する jcode 候補だけを調べます。command と devin 候補を SDK model reference として parse または検査しません。`disabled_during` / cooldown による初回選択は失敗後の fallback と別で、retry 予算を消費しません。attempt 開始後の切替は `retry.model_fallback` と既存 retry 予算に従います。
 
-混在 mode での切替には retry 予算と、prompt の送信や副作用なしに先行試行が終了した証拠が必要です。jcode では SDK worker 起動前の `WouldBlock`、または新規 session 作成時の timeout・切断で cleanup が成功した場合が該当します。prompt 送信後のエラー（`429` を含む）は再送の根拠になりません。command では子 process が未起動と確定する spawn エラー（Unix の `WouldBlock`）だけが該当します。非ゼロ exit 後の空 stdout や stderr の `429` は証拠になりません。認証・権限エラー、cancel、出力、観測済み効果、送信や cleanup が不明な場合は次の試行を起動せず、元のエラーで停止します。
-SDK-only および pure command の従来経路は既存の retry 動作を維持します。ただし、resume 中の SDK attempt は再送も切替もしません。
+混在 mode での切替には通常、 retry 予算と、prompt の送信や副作用なしに先行試行が終了した証拠が必要です。jcode では SDK worker 起動前の `WouldBlock`、または新規 session 作成時の timeout・切断で cleanup が成功した場合が該当します。prompt 送信後のエラー（`429` を含む）は通常、再送の根拠になりません。唯一の例外は、request 側の拒否（認証系と `429` 以外の HTTP 4xx、または provider が model 不在を返す場合。例: subscription が黙って model を提供できない provider に転送されたケース）で、stream 出力が1つもないときです。生成が始まっていないことが確かめられるためです。command では子 process が未起動と確定する spawn エラー（Unix の `WouldBlock`）だけが該当します。非ゼロ exit 後の空 stdout や stderr の `429` は証拠になりません。認証・権限エラー、cancel、出力、観測済み効果、送信や cleanup が不明な場合は次の試行を起動せず、元のエラーで停止します。 Devin ACP の例外は[利用上限時の再試行](#devin-usage-limit-retry)を参照してください。
+jcode のみの経路と従来の pure command 経路は既存の retry 動作を維持します。resume 中の SDK attempt は再送も切替もしません。
 
 resume は SDK の既存 attach 経路と所有 ID を使う SDK 専用列のみ対応し、resume 中の attempt は切り替えません。Ask、planning tools、SDK ID は command に渡しません。新しい通常の混在 `plan` / fix planning は `interactive_planning: false` の場合のみ対応します。interactive planning、Ask、`--grill`、resume、SDK conversation を保持する Verify は SDK 専用ですが、Manager conversation には jcode backend が必要です。既存 command 専用 planning は維持します。`advisor_model` と `subagent_model` に object 構文は追加しません。`retry.fallback_chains` は文字列 DSL のままで、command 候補に適用される明示 chain がある場合は暗黙に破棄せずエラーにします。
 
@@ -143,7 +143,20 @@ Devin は完全な `tool_call` session update を先に送ったあと、permiss
 
 **非対応。** `computer_use` は jcode 専用で、`computer_use requires the jcode backend and cannot be used with the command or devin backend` で失敗します。`subagent_model` は devin backend ではサポートされません。`require_bubblewrap: true` の strict な混在列 rule では Devin 候補は command 候補と同様に除外され、command または devin 候補だけを指す `retry.fallback_chains` key はエラーになります。strict でない隔離要求は warning を出して非隔離で実行します。
 
-**streaming、cancel、usage。** assistant の text は jcode と同様に行ごとに stream されます。tool や thought の更新は表示されません。cancel は `session/cancel` を送り、最大 5 秒待ってから MCP 子 process を含む Devin の process group を kill します。step の `timeout` 以外に prompt ごとの timeout はありません。prompt 送信は retry barrier であり、送信後に再送されません。token 数は ACP prompt response の draft field `usage` がある場合に、cost は累積 USD cost を示す `usage_update` の per-turn 差分がある場合に記録され、それ以外は `not_reported` です。`end_turn` 以外の stop reason で終了した turn は失敗します。Devin エラー内の rate-limit 表現は rate-limit retry として扱われます。
+**streaming、cancel、usage。** assistant の text は jcode と同様に行ごとに stream されます。tool や thought の更新は表示されません。cancel は `session/cancel` を送り、最大 5 秒待ってから MCP 子 process を含む Devin の process group を kill します。step の `timeout` 以外に prompt ごとの timeout はありません。prompt 送信は通常 retry barrier になります。[Devin ACP の利用上限の例外](#devin-usage-limit-retry)を参照してください。token 数は ACP prompt response の draft field `usage` がある場合に、cost は累積 USD cost を示す `usage_update` の per-turn 差分がある場合に記録され、それ以外は `not_reported` です。`end_turn` 以外の stop reason で終了した turn は失敗します。Devin エラー内の rate-limit 表現は rate-limit retry として扱われます。
+
+<a id="devin-usage-limit-retry"></a>
+### Devin ACP の利用上限時の再試行
+
+**Devin ACP の利用上限。** `session/prompt` 送信後の利用上限による拒否を安全に再試行できるのは、新規 session の静かな turn で、副作用ゼロの明示報告（tool 呼び出し、ファイル変更、コマンド実行がすべてゼロ）があり、作業ツリーに変更がないことを確認でき、プロセスを回収できた場合です。fallback が許可され retry 予算が残っていれば、まず次の使用可能な候補に切り替えます。それ以外では、明示された正の reset 待ち時間の全体が `retry.max_delay_ms` 以下で、かつ retry 予算が残っている場合だけ待機し、新規 session で同じ model を再試行します。待ち時間の切り詰めや指数 backoff への置き換えは行いません。 reset hint は `reset in N seconds|minutes|hours`、`Retry-After`、`Retry-After-Ms` に対応します。retry 予算は `--rate-limit-retries` で指定します。ワークフローのループ上限 `max_retries` とは別です。Devin 候補を含むリストでは、`retry.model_fallback: false` は失敗後の切り替えを無効にしますが、証拠と reset hint が条件を満たす場合、同じ model での再試行は可能です。単一の Devin model は `retry:` policy がなくても、既定の上限 300,000 ms で同じ model を再試行できます。
+
+ここで「静かな turn」とは、既知の管理用通知しか受け取らず、bridge 呼び出し回数と cost が変わらず、cancel もされていない turn です。証明には、現在の session に対する `_cognition.ai/agent_stopped` 報告が 1 件以上必要です。条件を満たす最初の報告は cleanup 中に届いてもかまいません。その session について cleanup 前または cleanup 中に受信したすべての報告で、3 つの件数がすべて数値のゼロでなければなりません。
+
+既定で無効の `retry.devin_prompt_limit_resend` は、副作用ゼロを証明できない新規 session の静かな利用上限拒否に対する、別個の互換オプションです。作業ツリーが変更されていないことの確認とプロセスの回収は同様に必要です。切り替え先は別の適格な候補に限り、同じ model への待機後の再送はできません。元の prompt が通知なしで実行された可能性があるため、二重実行を許容できる場合だけ有効にしてください。活動を観測した場合、ツリーが変更されたか比較できない場合、cleanup が不明な場合、resume、cancel、認証エラー、一般の `unavailable` は対象外です。
+
+有効な retry policy がある場合、名前付き model の rate limit は、再送 barrier で再試行できない場合も、同一プロセス内の session 間で共有される 30 分の cooldown を記録します。後続の policy 有効な要求や明示候補列は選択時に cooling 中の model を skip できます。retry policy のない通常の scalar は cooldown で制限されません。cooldown は provider の reset hint とは独立し、安全と確認された同一 model への待機後の再試行を妨げません。
+
+run log、CLI、WebUI には、制限に当たった model と、切替先、待ち時間、または停止理由が表示されます。すべての候補が利用できない場合、run notice に各候補とその理由（該当する場合は cooldown の残り時間）が表示されます。最初の選択時に利用できる候補がなければ、Cruise は backend の起動を試みず、候補が利用できないことを示すエラーを返します。試行後に候補が尽きた場合は、最後の失敗を notice に表示し、起動失敗であっても通常はそのエラーを返します。混在候補列に厳格な隔離を適用する場合は、代わりに `no isolatable candidate available` または `isolation unavailable on host` を返すことがあります。
 
 <a id="permission-modes"></a>
 ### permission mode

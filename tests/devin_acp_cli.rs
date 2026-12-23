@@ -34,6 +34,11 @@ impl Fixture {
             &std::env::current_exe().unwrap_or_else(|error| panic!("{error}")),
             "fake_devin_agent",
         );
+        // Catch unexpected PATH invocations, including auth/device commands.
+        cruise::test_support::write_executable_script(
+            &bin.join("jcode"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${0%/*}/../jcode-calls\"\nexit 99\n",
+        );
         Self { root, repo }
     }
 
@@ -42,6 +47,10 @@ impl Fixture {
     }
 
     fn run(&self, workflow: &str, scenario: &Value) -> (bool, String) {
+        self.run_with_retries(workflow, scenario, "0")
+    }
+
+    fn run_with_retries(&self, workflow: &str, scenario: &Value, retries: &str) -> (bool, String) {
         fs::write(self.repo.join("workflow.yaml"), workflow)
             .unwrap_or_else(|error| panic!("{error}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cruise"));
@@ -70,6 +79,7 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
             .env("XDG_STATE_HOME", self.path("state"))
+            .env("CRUISE_JCODE_CLI_PATH", self.path("missing-jcode"))
             .env("CRUISE_DISABLE_NOTIFICATIONS", "1")
             .env("CRUISE_UI_LANGUAGE", "en")
             .env("GIT_CONFIG_COUNT", "0")
@@ -78,7 +88,7 @@ impl Fixture {
             .args([
                 "exec",
                 "--rate-limit-retries",
-                "0",
+                retries,
                 "--config",
                 "workflow.yaml",
                 "DEVIN_REQUEST",
@@ -114,6 +124,234 @@ impl Fixture {
     fn frames(&self) -> Vec<Value> {
         fake_acp::frames(&self.path("frames"))
     }
+
+    fn prompt_count(&self) -> usize {
+        self.frames()
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .count()
+    }
+}
+
+#[test]
+fn observed_effect_free_refusal_switches_to_command_after_devin_exits() {
+    let fixture = Fixture::new();
+    // This is the real substitute command. Refuse to run if the ACP child
+    // that received the prompt is still alive, including an unreaped child.
+    cruise::test_support::write_executable_script(
+        &fixture.path("bin/fallback"),
+        r#"#!/bin/sh
+set -eu
+printf 'called\n' >> fallback-calls
+pid=$(/usr/bin/sed -n '1s/[^0-9]//gp' "${0%/*}/../frames")
+test -n "$pid"
+if kill -0 "$pid" 2>/dev/null; then
+    echo 'fallback started before Devin was reaped' >&2
+    exit 1
+fi
+/bin/cat > fallback-prompt
+printf 'FALLBACK_RESPONSE\n'
+"#,
+    );
+    let mut scenario =
+        fake_acp::observed_usage_limit("Your limit will reset in 36 seconds (at 09:56 UTC).");
+    scenario["sessionModel"] = json!("observed-devin");
+    let (ok, output) = fixture.run_with_retries(
+        "model:\n  - {model: observed-devin, sdk: devin}\n  - {model: observed-spare, command: [fallback, '{model}']}\nsteps:\n  answer:\n    prompt: '{input}'\n    allow_commit: true\n",
+        &scenario,
+        "1",
+    );
+    assert!(
+        ok,
+        "effect-free refusal should switch without opt-in: {output}"
+    );
+    assert_eq!(fixture.prompt_count(), 1, "{output}");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("fallback-calls"))
+            .as_deref()
+            .ok(),
+        Some("called\n"),
+        "{output}"
+    );
+    assert!(
+        fs::read_to_string(fixture.repo.join("fallback-prompt"))
+            .is_ok_and(|prompt| prompt.contains("DEVIN_REQUEST")),
+        "{output}"
+    );
+    let stdout =
+        fs::read_to_string(fixture.path("stdout")).unwrap_or_else(|error| panic!("{error}"));
+    let stderr =
+        fs::read_to_string(fixture.path("stderr")).unwrap_or_else(|error| panic!("{error}"));
+    assert!(output.contains("FALLBACK_RESPONSE"), "{output}");
+    assert!(!stdout.contains("Fallback:"), "{output}");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("Fallback:")
+                && line.contains("observed-devin")
+                && line.contains("observed-spare")
+                && line.contains("36")
+                && line.contains("30 min")
+        }),
+        "{output}"
+    );
+    assert!(!output.contains("Retrying in"), "{output}");
+}
+
+#[test]
+fn devin_yaml_retries_the_same_model_after_reset_without_a_permitted_fallback() {
+    let fallback_disabled =
+        "retry:\n  model_fallback: false\n  base_delay_ms: 1\n  max_delay_ms: 40\n";
+    for (models, retry) in [
+        ("sdk: devin\nmodel: yaml-primary\n", ""),
+        (
+            "sdk: devin\nmodel: [yaml-primary, yaml-spare]\n",
+            fallback_disabled,
+        ),
+        (
+            "model:\n  - {model: yaml-primary, sdk: devin}\n  - {model: yaml-spare, sdk: devin}\n",
+            fallback_disabled,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let workflow = format!("{models}{retry}steps:\n  answer:\n    prompt: '{{input}}'\n");
+        let mut scenario = fake_acp::observed_usage_limit("Retry-After-Ms: 40");
+        scenario["sessionModel"] = json!("yaml-primary");
+        scenario["refuseOnce"] = json!(true);
+        scenario["chunksAfterRefusal"] = json!(["RESET_RETRY_DONE"]);
+        let (ok, output) = fixture.run_with_retries(&workflow, &scenario, "1");
+        assert!(ok, "{models}\n{output}");
+        assert_eq!(fixture.prompt_count(), 2, "{output}");
+        assert_eq!(
+            fixture
+                .frames()
+                .iter()
+                .filter(|frame| frame["method"] == "session/new")
+                .count(),
+            2,
+            "{output}"
+        );
+        let argv = fake_acp::argv(&fixture.path("frames"));
+        assert_eq!(argv.last().map(String::as_str), Some("yaml-primary"));
+        assert!(output.contains("Retrying in 40ms"), "{output}");
+        assert!(output.contains("RESET_RETRY_DONE"), "{output}");
+        assert!(!output.contains("Fallback:"), "{output}");
+    }
+}
+
+#[test]
+fn devin_yaml_stops_without_an_allowed_reset_retry() {
+    let array = "sdk: devin\nmodel: [yaml-primary, yaml-spare]\nretry:\n  model_fallback: false\n  base_delay_ms: 1\n  max_delay_ms: 40\nsteps:\n  answer:\n    prompt: '{input}'\n";
+    let scalar = "sdk: devin\nmodel: yaml-primary\nsteps:\n  answer:\n    prompt: '{input}'\n";
+    for (workflow, hint, budget, reason) in [
+        (
+            array,
+            "Retry-After-Ms: 41",
+            "1",
+            "reset exceeds maximum delay",
+        ),
+        (array, "", "1", "no usable reset hint"),
+        (array, "Retry-After-Ms: 40", "0", "retry budget exhausted"),
+        (scalar, "Retry-After-Ms: 40", "0", "retry budget exhausted"),
+    ] {
+        let fixture = Fixture::new();
+        let mut scenario = fake_acp::observed_usage_limit(hint);
+        scenario["sessionModel"] = json!("yaml-primary");
+        scenario["refuseOnce"] = json!(true);
+        let (ok, output) = fixture.run_with_retries(workflow, &scenario, budget);
+        assert!(!ok, "{hint} with retry budget {budget}: {output}");
+        assert_eq!(fixture.prompt_count(), 1, "{output}");
+        assert!(output.contains("Reached free model rate limit"), "{output}");
+        assert!(output.contains(reason), "{output}");
+        assert!(!output.contains("Retrying in"), "{output}");
+        assert!(!output.contains("Fallback:"), "{output}");
+    }
+}
+
+const MIXED_MODELS: &str =
+    "model:\n  - {model: yaml-primary, sdk: devin}\n  - {model: openai/yaml-spare, sdk: jcode}\n";
+const ANSWER_STEP: &str = "steps:\n  answer:\n    prompt: '{input}'\n";
+
+fn mixed_yaml_rate_limit() -> Value {
+    let mut scenario = fake_acp::observed_usage_limit("Retry-After-Ms: 1000");
+    scenario["sessionModel"] = json!("yaml-primary");
+    scenario["refuseOnce"] = json!(true);
+    scenario["chunksAfterRefusal"] = json!(["RESET_RETRY_DONE"]);
+    scenario
+}
+
+#[test]
+fn mixed_devin_jcode_yaml_false_waits_for_devin_reset_without_selecting_jcode() {
+    let fixture = Fixture::new();
+    let workflow = format!(
+        "{MIXED_MODELS}retry:\n  model_fallback: false\n  max_delay_ms: 1000\n{ANSWER_STEP}"
+    );
+    let start = Instant::now();
+    let (ok, output) = fixture.run_with_retries(&workflow, &mixed_yaml_rate_limit(), "1");
+    assert!(ok, "{output}");
+    assert!(start.elapsed() >= Duration::from_secs(1), "{output}");
+    assert_eq!(fixture.prompt_count(), 2, "{output}");
+    let argv = fake_acp::argv(&fixture.path("frames"));
+    assert_eq!(argv.last().map(String::as_str), Some("yaml-primary"));
+    assert!(output.contains("Retrying in 1s"), "{output}");
+    assert!(output.contains("RESET_RETRY_DONE"), "{output}");
+    assert!(!output.contains("Fallback:"), "{output}");
+    assert!(!output.contains("yaml-spare"), "{output}");
+    assert!(!output.contains("missing-jcode"), "{output}");
+    assert!(!fixture.path("jcode-calls").exists(), "{output}");
+}
+
+#[test]
+fn mixed_devin_jcode_yaml_true_or_omitted_selects_jcode_before_waiting() {
+    for retry in [
+        "retry:\n  model_fallback: true\n  max_delay_ms: 1000\n",
+        "retry:\n  max_delay_ms: 1000\n",
+    ] {
+        let fixture = Fixture::new();
+        let workflow = format!("{MIXED_MODELS}{retry}{ANSWER_STEP}");
+        let (ok, output) = fixture.run_with_retries(&workflow, &mixed_yaml_rate_limit(), "1");
+        assert!(!ok, "{retry}{output}");
+        assert_eq!(fixture.prompt_count(), 1, "{retry}{output}");
+        assert!(
+            output.lines().any(|line| {
+                line.contains("Fallback:")
+                    && line.contains("yaml-primary")
+                    && line.contains("openai/yaml-spare")
+            }),
+            "{retry}{output}"
+        );
+        assert!(output.contains("CRUISE_JCODE_CLI_PATH"), "{retry}{output}");
+        assert!(output.contains("missing-jcode"), "{retry}{output}");
+        assert!(!output.contains("Retrying in"), "{retry}{output}");
+        assert!(!fixture.path("jcode-calls").exists(), "{retry}{output}");
+    }
+}
+
+#[test]
+fn mixed_devin_jcode_yaml_false_still_skips_a_disabled_startup_model() {
+    let fixture = Fixture::new();
+    let workflow = format!(
+        "model:\n  - {{model: openai/yaml-disabled, sdk: jcode, disabled_during: ['00:00-24:00']}}\n  - {{model: yaml-primary, sdk: devin}}\nretry:\n  model_fallback: false\n{ANSWER_STEP}"
+    );
+    let (ok, output) = fixture.run(
+        &workflow,
+        &json!({"sessionModel": "yaml-primary", "chunks": ["STARTUP_SKIP_DONE"]}),
+    );
+    assert!(ok, "{output}");
+    assert_eq!(fixture.prompt_count(), 1, "{output}");
+    let argv = fake_acp::argv(&fixture.path("frames"));
+    assert_eq!(argv.last().map(String::as_str), Some("yaml-primary"));
+    assert!(
+        output.lines().any(|line| {
+            line.contains("Fallback:")
+                && line.contains("openai/yaml-disabled")
+                && line.contains("yaml-primary")
+                && line.contains("disabled during `00:00-24:00`")
+        }),
+        "{output}"
+    );
+    assert!(output.contains("STARTUP_SKIP_DONE"), "{output}");
+    assert!(!output.contains("missing-jcode"), "{output}");
+    assert!(!fixture.path("jcode-calls").exists(), "{output}");
 }
 
 #[test]

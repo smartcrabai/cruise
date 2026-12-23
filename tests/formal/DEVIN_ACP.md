@@ -86,17 +86,23 @@ implementation or of Devin's actual behavior.
 
 ## Run
 
-`devin_prompt_limit_resend.qnt` covers the default-off
-`retry.devin_prompt_limit_resend` opt-in. It keeps what Devin did (truth) apart
-from what Cruise observes: a usage-limit answer to the `session/prompt` of a
-fresh session with no observed activity may still have run, so the prompt is
-never treated as unsent. Its `safety` checks that without the opt-in no sent
-prompt is re-sent, that a resend never follows observed activity or a bare
-`-32010` / `unavailable` error, that resumed sessions, a disabled fallback and a
-zero budget never switch, that no same-model resend occurs, that every failed
-stop keeps the replay block, and that only the caller's own session id is ever
-resumed. The suite typechecks it, runs its witnesses (seed 157), and simulates
-5,000 traces of up to 8 transitions.
+[`devin_prompt_limit_resend.qnt`](devin_prompt_limit_resend.qnt) models the
+decision after a sent prompt is refused for a usage limit. Recognized
+housekeeping alone is not proof: the model requires numeric zero counts in
+every `agent_stopped` report, at least one such report, no observed activity,
+a fresh session, an unchanged working tree, and confirmed process exit. A
+proven refusal can switch without the opt-in, or wait for the full positive
+reset delay and retry the same model in a fresh session when no switch is
+permitted and the configured cap and budget allow it. The default-off
+`retry.devin_prompt_limit_resend` only permits a switch for a settled, quiet
+refusal without proof, where silent execution is possible.
+
+Its `safety` invariant covers replay evidence, bounded attempts, dispatch,
+shared cooldown on eligible rate limits even when replay is blocked, and
+terminal reporting. Witnesses distinguish cooldown-aware selection from an
+ordinary no-policy scalar, and cover candidate exhaustion notices with the
+last failure when available. The suite typechecks the model, runs its
+witnesses (seed 157), and simulates 5,000 traces of up to 8 transitions.
 
 From the repository root, with the pinned toolchain (`bash scripts/setup_formal.sh`):
 
@@ -104,7 +110,7 @@ From the repository root, with the pinned toolchain (`bash scripts/setup_formal.
 bash scripts/check_sdk_model_specs.sh
 ```
 
-The suite typechecks the model, runs all witnesses (seed 136), simulates 1,000
+For `devin_acp_host.qnt`, the suite typechecks the model, runs all witnesses (seed 136), simulates 1,000
 seeded traces of up to 16 transitions against `safety`, and bounded-verifies
 `safety` through 10 transitions with the pinned Apalache via
 `scripts/formal/verify_quint.cjs`. Reports are retained under

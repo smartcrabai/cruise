@@ -119,6 +119,7 @@ pub(super) async fn begin_review(
                     token: &claim.token,
                     session: claim.session_id(),
                     retries: setup.rate_limit_retries,
+                    on_log,
                 };
                 let model_sha256 = crate::retry::with_active_policy(
                     setup.retry_policy.clone(),
@@ -304,6 +305,7 @@ pub(super) async fn finish_review(
         token: &claim.token,
         session: claim.session_id(),
         retries: setup.rate_limit_retries,
+        on_log,
     };
     // Covered repository models must describe the code before the final check fingerprints it.
     let base =
