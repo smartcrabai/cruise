@@ -76,6 +76,7 @@
 
 ### Fixed
 
+- Keep the daemon running when the Orca agent session that started it closes. Orca kills every process that carries its session markers, so the daemon no longer inherits `ORCA_PROVIDER_TREE` and `ORCA_AGENT_SESSION_*`; all other environment variables reach it as before.
 - Treat a killed-but-unreaped process as dead on macOS too: sysinfo does not list zombies there ([sysinfo#1838](https://github.com/GuillaumeGomez/sysinfo/issues/1838)), so a daemon killed in a container without an init process still appeared to be running.
 - Count executable-bit and symlink-target changes as file changes in `if.file-changed` and the read-only guard, and report an error instead of silently skipping tracked files when `git ls-files` fails.
 - Treat a provider's `unsupported_api_for_model` refusal (for example a spent subscription rerouted to a provider that cannot serve the model) as a missing model, so it enters the fallback cooldown. Chains containing Devin or a command still do not resend a prompt that was already submitted through Jcode.
