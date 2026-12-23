@@ -5,7 +5,7 @@
 [[model]]
 path = "tests/formal/quint_formal_first.qnt"
 covers = ["src/quint_workflow.rs", "src/quint_workflow/evidence.rs", "src/quint_workflow/recovery.rs", "src/quint_workflow/tools.rs", "src/quint_workflow/maintain.rs", "src/application/quint.rs"]
-sync = "0f20f4704b9dc2479032137e5886032dff146284"
+sync = "2456d5dd4c2771fc5029b215df956daa1c485ef9"
 
 [[model]]
 path = "tests/formal/formal_drift.qnt"
