@@ -4,14 +4,17 @@
 //! One reader thread parses frames and forwards every inbound message —
 //! responses, notifications, and agent-to-client requests — through a single
 //! channel, so the runner can drive the whole session from one event loop.
-//! Lines that are not JSON objects are ignored: the protocol reserves stdout
-//! for frames, but a stray diagnostic line must not abort a turn.
+//! Stray diagnostic lines are ignored. Unrecognized frame-shaped lines are
+//! reported as unknown without aborting the turn, so they cannot prove it quiet.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 /// JSON-RPC "method not found".
@@ -28,13 +31,61 @@ pub(crate) enum Incoming {
         method: String,
         params: Value,
     },
+    StopReport(StopReport),
     Request {
         id: Value,
         method: String,
         params: Value,
     },
+    /// A frame-shaped line that could not be classified as an RPC message.
+    Unknown,
     /// The peer closed its output stream.
     Closed,
+}
+
+/// Three independent counters: true is exactly zero, false is nonzero, and
+/// None means the counter was missing or not a JSON number.
+#[derive(Debug)]
+pub(crate) struct StopReport {
+    pub(crate) session_id: Option<String>,
+    pub(crate) counts: [Option<bool>; 3],
+}
+
+impl StopReport {
+    /// Counters are read from their own tokens directly under `params.stats`,
+    /// because `serde_json` rounds `1e-9999999999` to `0.0`.
+    fn parse(params: &Value, line: &str) -> Self {
+        #[derive(Deserialize)]
+        struct Frame<'a> {
+            #[serde(borrow)]
+            params: Params<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Params<'a> {
+            #[serde(borrow)]
+            stats: HashMap<String, &'a RawValue>,
+        }
+        let stats = serde_json::from_str::<Frame<'_>>(line)
+            .map(|frame| frame.params.stats)
+            .unwrap_or_default();
+        Self {
+            session_id: params["sessionId"].as_str().map(str::to_owned),
+            counts: ["toolCalls", "filesChanged", "commandsRun"]
+                .map(|key| stats.get(key).and_then(|raw| number_is_zero(raw.get()))),
+        }
+    }
+}
+
+/// A JSON number is zero only when every significand digit is zero.
+fn number_is_zero(token: &str) -> Option<bool> {
+    token
+        .starts_with(|first: char| first == '-' || first.is_ascii_digit())
+        .then(|| {
+            !token
+                .bytes()
+                .take_while(|byte| !matches!(byte, b'e' | b'E'))
+                .any(|byte| matches!(byte, b'1'..=b'9'))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,13 +171,14 @@ impl Connection {
     }
 
     /// Close the outbound stream so the peer observes EOF.
-    pub(crate) fn close_output(&self) {
+    pub(crate) fn close_output(&self) -> std::io::Result<()> {
         let mut writer = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = writer.flush();
+        let result = writer.flush();
         *writer = Box::new(std::io::sink());
+        result
     }
 }
 
@@ -135,7 +187,11 @@ fn read_frames(mut reader: impl BufRead, tx: &Sender<Incoming>) {
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                let _ = tx.send(Incoming::Unknown);
+                break;
+            }
             Ok(_) => {}
         }
         let Some(message) = parse_frame(line.trim()) else {
@@ -149,20 +205,32 @@ fn read_frames(mut reader: impl BufRead, tx: &Sender<Incoming>) {
 }
 
 fn parse_frame(line: &str) -> Option<Incoming> {
+    if line.starts_with('[') {
+        // ACP uses individual frames. Surface batches without dispatching
+        // their contents, but still ignore non-JSON bracketed diagnostics.
+        return serde_json::from_str::<serde::de::IgnoredAny>(line)
+            .is_ok()
+            .then_some(Incoming::Unknown);
+    }
     if !line.starts_with('{') {
         return None;
     }
-    let mut frame: serde_json::Map<String, Value> = serde_json::from_str(line).ok()?;
+    let Ok(mut frame) = serde_json::from_str::<serde_json::Map<String, Value>>(line) else {
+        return Some(Incoming::Unknown);
+    };
     let params = frame.remove("params").unwrap_or(Value::Null);
     match (frame.remove("method"), frame.remove("id")) {
-        (Some(Value::String(method)), Some(id)) if !id.is_null() => {
-            Some(Incoming::Request { id, method, params })
+        (Some(Value::String(method)), Some(id)) => Some(Incoming::Request { id, method, params }),
+        (Some(Value::String(method)), None) if method == "_cognition.ai/agent_stopped" => {
+            Some(Incoming::StopReport(StopReport::parse(&params, line)))
         }
-        (Some(Value::String(method)), _) => Some(Incoming::Notification { method, params }),
+        (Some(Value::String(method)), None) => Some(Incoming::Notification { method, params }),
         (None, Some(id)) => {
-            let id = id.as_u64()?;
-            let result = match frame.remove("error") {
-                Some(error) => Err(RpcError {
+            let Some(id) = id.as_u64() else {
+                return Some(Incoming::Unknown);
+            };
+            let result = match (frame.remove("error"), frame.remove("result")) {
+                (Some(error), None) => Err(RpcError {
                     code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
                     message: error
                         .get("message")
@@ -171,17 +239,34 @@ fn parse_frame(line: &str) -> Option<Incoming> {
                         .to_owned(),
                     data: error.get("data").cloned().filter(|data| !data.is_null()),
                 }),
-                None => Ok(frame.remove("result").unwrap_or(Value::Null)),
+                (None, Some(result)) => Ok(result),
+                _ => return Some(Incoming::Unknown),
             };
             Some(Incoming::Response { id, result })
         }
-        _ => None,
+        _ => Some(Incoming::Unknown),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_batches_are_unknown_but_bracketed_diagnostics_are_noise() {
+        let input = concat!(
+            "[debug] ACP started\n",
+            "[{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}]\n",
+            "[]\n",
+        );
+        let (tx, rx) = channel();
+        read_frames(std::io::Cursor::new(input), &tx);
+        let messages: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            messages.as_slice(),
+            [Incoming::Unknown, Incoming::Unknown, Incoming::Closed]
+        ));
+    }
 
     #[test]
     fn frames_are_classified_and_noise_is_skipped() {

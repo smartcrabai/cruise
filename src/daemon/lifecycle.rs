@@ -1,4 +1,5 @@
 //! Detached daemon lifecycle management.
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
@@ -280,6 +281,12 @@ fn is_outdated(record: &InstanceRecord) -> bool {
     record.version != env!("CARGO_PKG_VERSION")
 }
 
+/// Markers of the Orca agent session that runs this command. Orca kills every process that
+/// still carries them when the session closes, but the daemon must outlive its launcher.
+fn is_agent_session_marker(name: &OsStr) -> bool {
+    name == "ORCA_PROVIDER_TREE" || name.as_encoded_bytes().starts_with(b"ORCA_AGENT_SESSION_")
+}
+
 fn spawn_daemon(
     id: &str,
     host: &str,
@@ -310,6 +317,11 @@ fn spawn_daemon(
     if strip_workflow_env {
         for key in crate::config_env::WORKFLOW_ENV_KEYS {
             cmd.env_remove(key.var);
+        }
+    }
+    for (name, _) in std::env::vars_os() {
+        if is_agent_session_marker(&name) {
+            cmd.env_remove(name);
         }
     }
     cmd.stdin(Stdio::null())

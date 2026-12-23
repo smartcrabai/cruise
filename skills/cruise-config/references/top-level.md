@@ -438,13 +438,13 @@ actions are skipped with a reason.
 
 ## Rate-limit retry
 
-Without a retry policy, cruise retries the same model with exponential backoff while its retry budget and delay permit. Command mode retries on HTTP 429 / rate-limit text in stderr; the jcode SDK retries provider failures classified as limits — HTTP 429, `rate limit` / `too many requests` text, `usage limit`, `session limit`, or `overloaded`. Both use the same schedule:
+In legacy command-only or Jcode mode without a retry policy, Cruise retries the same model with exponential backoff while its retry budget and delay permit. Command mode retries on HTTP 429 / rate-limit text in stderr; the jcode SDK retries provider failures classified as limits — HTTP 429, `rate limit` / `too many requests` text, `usage limit`, `session limit`, or `overloaded`. Both use the same schedule:
 
 - Initial delay: 2 seconds
 - Max delay: 60 seconds
 - Default retry count: 5 (override with `--rate-limit-retries`)
 
-The `retry:` block is accepted by configuration validation for any backend but affects retry behavior only for the jcode SDK. In jcode mode, declaring it,
+The `retry:` block configures Jcode and Devin retries and failure-triggered switches for ordered candidates. Legacy command-only execution ignores it. In Jcode mode, declaring it,
 or using a workflow-level model array with fallback entries, widens rate-limit
 handling into a fallback policy: 5xx, HTTP 4xx other than 429, 401, 403, 407,
 and 408, and network failures (including request-send transport errors and SDK setup timeouts before prompt acceptance) become retryable too,
@@ -482,26 +482,19 @@ same model only when no usable fallback is left, visible text was already
 streamed, or `--rate-limit-retries` is `0`, and it cools down its skipped
 model. Setting
 `model_fallback: false` (or leaving the chains empty) only turns the *switching*
-off for scalar model configurations; model arrays with fallback entries always
-enable switching. The
+off for scalar model configurations; Jcode-only model arrays with fallback entries retain their legacy auto-enable behavior. Lists containing Devin respect explicit `model_fallback: false` without disabling proven same-model retry. The
 wider classification and the new backoff schedule still apply, so omit the
 block entirely and use scalar or unset model fields to keep the historical
 behavior.
 
 ```yaml
-retry:                    # Optional; accepted by validation for any backend, honored only by the jcode SDK
-                          # Command mode ignores this block and keeps the historical rate-limit retry loop
+retry:                    # Optional; Jcode policy and Devin ACP usage-limit controls
+                          # Legacy command-only mode ignores this block and keeps the historical retry loop
   base_delay_ms: 500      # Backoff base (default 500); delay is min(base * 2^(attempt-1), 8s) with jitter
-  max_delay_ms: 300000    # Waiting cap (default 300000). The computed backoff is already capped at 8s,
-                          # so this only binds a server Retry-After hint (itself clamped to 60s): a
-                          # hinted delay above it moves to the next fallback model, or fails the step
-                          # when there is no chain entry left
-  model_fallback: true    # Allow switching models via fallback_chains (default true)
-  devin_prompt_limit_resend: false  # Devin ACP only, default off: a fresh session's session/prompt refused
-                                    # for a usage limit (e.g. "Reached free model rate limit") before any
-                                    # observed turn activity moves to the next fallback candidate. The
-                                    # prompt was already sent and may have run without any notification,
-                                    # so the request can execute twice; enable only when that is accepted.
+  max_delay_ms: 300000    # Waiting cap (default 300000). Jcode clamps Retry-After to 60s first.
+                          # Devin ACP compares the full explicit reset delay to this cap.
+  model_fallback: true    # Allow switching after failure (default true)
+  devin_prompt_limit_resend: false  # Devin ACP only: opt in to switching after an unproven quiet refusal
   fallback_chains:        # Keys: "provider/model", "provider/*", a bare "model", or "default"
                           # (most specific wins)
     default:
@@ -509,4 +502,6 @@ retry:                    # Optional; accepted by validation for any backend, ho
       - provider-b/model-b
 ```
 
-Chain entries are `"provider/model"`, `"provider/*"` (keeps the failing model id, swaps only the provider), or a bare model name. A switched-to model gets a fresh retry budget and no delay; every retry starts a fresh session; a turn that already streamed visible text is never retried on another model; a model skipped because of a 429, a 5xx, a network failure, or an error naming it as missing remains skipped for 30 minutes in this process (in-memory, not persisted across processes), while a client-error switch keeps its model immediately selectable. The attempt budget stays `--rate-limit-retries` — `retry:` adds no second count. Top-level `max_retries` is unrelated: it is the graph loop-protection ceiling, not a retry budget for prompts.
+In the legacy Jcode-only retry path, chain entries are `"provider/model"`, `"provider/*"` (keeps the failing model id, swaps only the provider), or a bare model name. A switched-to model gets a fresh retry budget and no delay; every retry starts a fresh session; a turn that already streamed visible text is never retried on another model; a model skipped because of a 429, a 5xx, a network failure, or an error naming it as missing remains skipped for 30 minutes in this process (in-memory, not persisted across processes), while a client-error switch keeps its model immediately selectable. The attempt budget stays `--rate-limit-retries` — `retry:` adds no second count. Top-level `max_retries` is unrelated: it is the graph loop-protection ceiling, not a retry budget for prompts.
+
+Devin ACP does not use Jcode's backoff or `Retry-After` clamp for a post-send usage-limit refusal. When the refusal is proven effect-free, Cruise switches first if permitted and a candidate is usable. Otherwise it waits only for an explicit positive reset hint, taking its full duration, and only if that duration fits `max_delay_ms` and retry budget remains. This same-model retry also works for a scalar Devin model without a policy, using the default 300,000 ms cap. The default-off `devin_prompt_limit_resend` permits only a fallback switch after an unproven refusal in a fresh, quiet session with a verified unchanged working tree and a reaped process. It never permits same-model resend and can duplicate a silent execution. See [Devin ACP usage-limit retry](../../../docs/en/sdk.md#devin-usage-limit-retry) for the evidence and cooldown rules.

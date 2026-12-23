@@ -1,4 +1,9 @@
 //! End-to-end lifecycle checks against the real CLI, with an isolated state directory.
+#[path = "support/environment.rs"]
+mod environment;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -335,6 +340,9 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
     let h = Harness::new()?;
     let (original, _) = h.start()?;
     let original_bytes = std::fs::read(h.record_path())?;
+    // Reserve a port for the refused attempts. Probing it with a connect
+    // afterwards would race any other test that binds an ephemeral port in
+    // between, so the record and exit status below carry the evidence.
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     drop(listener);
@@ -346,7 +354,6 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
         let after_daemon = std::fs::read(h.record_path())?;
         let foreground = h.run(&["daemon", "serve", "--port", &port.to_string()])?;
         let after_foreground = std::fs::read(h.record_path())?;
-        let new_server = TcpStream::connect(("127.0.0.1", port)).is_ok();
         std::fs::write(h.record_path(), &original_bytes)?;
         for output in [daemon, foreground] {
             assert!(!output.status.success());
@@ -356,7 +363,6 @@ fn invalid_live_record_blocks_new_servers() -> TestResult {
         }
         assert_eq!(after_daemon, invalid);
         assert_eq!(after_foreground, invalid);
-        assert!(!new_server);
         assert_eq!(h.status()?["pid"], original["pid"]);
     }
     Ok(())
@@ -372,6 +378,74 @@ fn restart_replaces_process_and_reuses_port() -> TestResult {
     assert_eq!(before["port"], after["port"]);
     assert_eq!(h.status()?["pid"], after["pid"]);
     Ok(())
+}
+
+/// Checks that the daemon got the environment of `launcher` without the agent host's markers.
+fn assert_environment_without_session_markers(h: &Harness, launcher: &Command) -> TestResult {
+    let pid = u32::try_from(h.record()?["pid"].as_u64().ok_or("missing pid")?)?;
+    let environ = environment::of_process(pid)?;
+    for marker in ["ORCA_PROVIDER_TREE=", "ORCA_AGENT_SESSION_"] {
+        assert!(
+            !environ.iter().any(|entry| entry.starts_with(marker)),
+            "the daemon inherited {marker}"
+        );
+    }
+    let mut expected: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (name, value) in launcher.get_envs() {
+        match value {
+            Some(value) => expected.insert(name.to_owned(), value.to_owned()),
+            None => expected.remove(name),
+        };
+    }
+    for (name, value) in expected {
+        let name = name.to_string_lossy();
+        // Windows keeps the current directory of each drive in variables like `=C:`.
+        if name == "ORCA_PROVIDER_TREE"
+            || name.starts_with("ORCA_AGENT_SESSION_")
+            || name.starts_with('=')
+        {
+            continue;
+        }
+        assert!(
+            environ.contains(&format!("{name}={}", value.to_string_lossy())),
+            "the daemon did not get {name} unchanged"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn daemon_environment_lacks_only_the_agent_session_markers() -> TestResult {
+    let h = Harness::new()?;
+    let run = |args: &[&str]| -> TestResult {
+        let mut launcher = h.command();
+        launcher.args(args).envs([
+            ("ORCA_PROVIDER_TREE", "tree"),
+            ("ORCA_AGENT_SESSION_ID", "session"),
+            ("ORCA_AGENT_SESSION_TOKEN", "token"),
+            // Everything below must reach the daemon.
+            ("ORCA_AGENT_SESSION", "not a marker"),
+            ("ORCA_TERMINAL_HANDLE", "terminal"),
+            ("CRUISE_DAEMON_PORT", "0"),
+            ("CRUISE_COMMIT_COAUTHOR_NAME", "Co Author"),
+            ("ANTHROPIC_API_KEY", "test-key"),
+            ("OTEL_SERVICE_NAME", "cruise-test"),
+        ]);
+        let output = launcher.output()?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_environment_without_session_markers(&h, &launcher)
+    };
+    run(&["daemon", "start"])?;
+    let started = h.record()?;
+    run(&["daemon", "restart"])?;
+    assert_ne!(h.record()?["instance_id"], started["instance_id"]);
+    h.success(&["daemon", "stop"])?;
+    // A client command starts the daemon by itself.
+    run(&["list", "--json"])
 }
 
 /// `2026-12-22T01:02:03Z [PID 42] cruise daemon ...`

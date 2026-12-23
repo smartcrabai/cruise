@@ -1518,8 +1518,13 @@ async fn unreadable_child_is_reattached_without_a_second_launch() {
         eventually(|| fixture.goal()["status"] == "blocked").await;
         let blocked = fixture.goal();
         let reason = blocked["reason"].as_str().unwrap_or_default();
-        assert!(reason.starts_with(UNREADABLE), "{blocked}");
-        assert!(reason.contains("still running the child"), "{blocked}");
+        // The daemon blocks from whichever inspection sees the failed read first: the
+        // child inspection names the running child, and the dispatch count cannot.
+        assert!(
+            (reason.starts_with(UNREADABLE) && reason.contains("still running the child"))
+                || reason.starts_with(UNACCOUNTED),
+            "{blocked}"
+        );
         let output = manager(&fixture, &["resume", "g"]);
         assert!(!output.status.success(), "{output:?}");
         assert!(
