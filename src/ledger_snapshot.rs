@@ -11,6 +11,7 @@ use crate::trusted_git::{
 
 const LEDGER_NAME: &str = "cruise-findings-ledger.md";
 const APPLY_OUTPUT_NAME: &str = "analysis/apply-output.md";
+const RECORDS_HEADING: &str = "## Ledger Records";
 const INVALID_LEDGER: &str = "head: invalid\nsnapshot: invalid\niteration: 0\n";
 
 struct LedgerRecords {
@@ -77,25 +78,23 @@ pub(crate) fn refresh_after_apply(cwd: &Path, plan_path: &Path) -> Result<()> {
     crate::premise::review_observed(&artifacts_root, &records.body)
 }
 
+/// Parse the single ledger-record block of an apply report.
+///
+/// The report is the text of the whole turn, so prose may follow the block.
+/// Anything there that could be a finding left out of the block is an error:
+/// the step then retries instead of losing the finding.
 fn ledger_records(output: &str) -> Result<LedgerRecords> {
-    let mut marker_end = None;
-    let mut offset = 0;
-    for line in output.split_inclusive('\n') {
-        let text = line.strip_suffix('\n').unwrap_or(line);
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        if text == "## Ledger Records" {
-            if marker_end.is_some() {
-                return Err(snapshot_error(
-                    "apply output has multiple ledger-record sections",
-                ));
-            }
-            marker_end = Some(offset + line.len());
-        }
-        offset += line.len();
+    if output
+        .lines()
+        .filter(|line| line.trim() == RECORDS_HEADING)
+        .count()
+        > 1
+    {
+        return Err(snapshot_error(
+            "apply output has multiple ledger-record sections",
+        ));
     }
-
-    let mut section = marker_end
-        .and_then(|end| output.get(end..))
+    let (_, mut section) = split_at_line(output, RECORDS_HEADING)
         .ok_or_else(|| snapshot_error("apply output is missing its ledger-record section"))?;
     if let Some(rest) = section.strip_prefix("\r\n") {
         section = rest;
@@ -110,14 +109,21 @@ fn ledger_records(output: &str) -> Result<LedgerRecords> {
             "ledger records must be in a text code block",
         ));
     }
-    let close_start = remainder
-        .find("\n```")
+    let (body, after_close) = split_at_line(remainder, "```")
         .ok_or_else(|| snapshot_error("ledger-record code block is not closed"))?;
-    let body = &remainder[..close_start];
-    let after_close = &remainder[close_start + 4..];
-    if !after_close.is_empty() && after_close != "\n" && after_close != "\r\n" {
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    // An unpaired fence after the block means that the fence taken as its end
+    // opened a later code block, so the ledger block itself was cut off.
+    let later_fences = after_close
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    if later_fences % 2 != 0 {
+        return Err(snapshot_error("ledger-record code block is not closed"));
+    }
+    if after_close.lines().any(resembles_record_heading) {
         return Err(snapshot_error(
-            "ledger records must be the final apply-output section",
+            "apply output has a ledger record after its ledger-record block",
         ));
     }
 
@@ -147,6 +153,20 @@ fn ledger_records(output: &str) -> Result<LedgerRecords> {
     };
 
     Ok(LedgerRecords { body, iteration })
+}
+
+/// Split `text` around its first line that is exactly `wanted`.
+fn split_at_line<'a>(text: &'a str, wanted: &str) -> Option<(&'a str, &'a str)> {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.strip_suffix('\r').unwrap_or(content) == wanted {
+            return Some((&text[..start], &text[end..]));
+        }
+        start = end;
+    }
+    None
 }
 
 /// Validate ledger records and return them in canonical form: one blank line
@@ -185,7 +205,7 @@ fn validate_ledger_entries(entries: &str) -> Result<String> {
             || !ids.insert(id)
             || !matches!(state, "new" | "persists" | "resolved" | "wont-fix")
             || !matches!(severity, "critical" | "major" | "minor")
-            || !valid_file_line(location)
+            || !(valid_file_line(location) || unknown_location(location))
         {
             return Err(snapshot_error("ledger finding heading is malformed"));
         }
@@ -229,9 +249,24 @@ fn valid_record_id(value: &str) -> bool {
     let Some((prefix, number)) = value.split_once('-') else {
         return false;
     };
-    matches!(prefix, "PLAN" | "WIRE" | "SIMP" | "REV" | "DOC")
+    valid_record_prefix(prefix)
         && number.bytes().all(|byte| byte.is_ascii_digit())
         && number.parse::<u64>().is_ok_and(|number| number > 0)
+}
+
+fn valid_record_prefix(value: &str) -> bool {
+    matches!(value, "PLAN" | "WIRE" | "SIMP" | "REV" | "DOC")
+}
+
+/// Whether a line looks like a record heading, even one that would not validate.
+fn resembles_record_heading(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("###")
+        .and_then(|heading| heading.split_once('|'))
+        .and_then(|(id, _)| id.trim().split_once('-'))
+        .is_some_and(|(prefix, number)| {
+            valid_record_prefix(prefix) && number.starts_with(|c: char| c.is_ascii_digit())
+        })
 }
 
 fn valid_file_line(value: &str) -> bool {
@@ -241,6 +276,15 @@ fn valid_file_line(value: &str) -> bool {
     !path.trim().is_empty()
         && line.bytes().all(|byte| byte.is_ascii_digit())
         && line.parse::<u64>().is_ok_and(|line| line > 0)
+}
+
+/// Whether a record heading states that its location cannot be named: line 0,
+/// `unavailable`, or `unknown`.
+fn unknown_location(value: &str) -> bool {
+    matches!(value, "unavailable" | "unknown")
+        || value
+            .rsplit_once(':')
+            .is_some_and(|(path, line)| !path.trim().is_empty() && line == "0")
 }
 
 fn previous_ledger(ledger: &str) -> Option<PreviousLedger<'_>> {
@@ -580,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_records_and_nonfinal_ledger_blocks() {
+    fn rejects_malformed_records() {
         assert!(ledger_records("## Ledger Records\n```text\niteration: 1\n\n```\n").is_ok());
         assert!(
             ledger_records("## Ledger Records\n```text\nhead: model\nsnapshot: model\n```\n")
@@ -591,9 +635,162 @@ mod tests {
             ledger_records("## Ledger Records\n```text\niteration: 1\n\nnot a record\n```\n")
                 .is_err()
         );
-        assert!(
-            ledger_records("## Ledger Records\n```text\niteration: 1\n\n```\nafter\n").is_err()
-        );
+    }
+
+    const REPORTED_RECORDS: &str =
+        "### REV-1 | persists | major | app/Sources/Store/Entry.swift:115
+- summary: The export text is cut at the wrong boundary.
+- evidence: The probe shows the stored content and count differ.
+- protects: Entry.exportContent prefix at app/Sources/Store/Entry.swift:115
+
+### DOC-6 | wont-fix | minor | unavailable:0
+- summary: The documentation source was not available.
+- evidence: No target surface could be read in this run.
+
+### DOC-7 | wont-fix | minor | unknown:0
+- summary: A second source was not available.
+- evidence: No target surface could be read in this run.
+";
+    const CLOSING_MESSAGE: &str = "The todo is updated with the completed edit, ledger submission, and confirmed cleanup. Acceptance remains blocked: both runs stopped at a timeout before any tests. The apply procedure does not permit another verification run in this step.\n";
+
+    fn head_oid(repo: &Path) -> String {
+        String::from_utf8(git(repo, &["rev-parse", "--verify", "HEAD"]))
+            .unwrap_or_else(|error| panic!("HEAD was not UTF-8: {error}"))
+            .trim()
+            .to_string()
+    }
+
+    /// Run the gate on `output` with a fresh previous ledger at `iteration - 1`.
+    fn run_gate(
+        repo: &Path,
+        plan: &Path,
+        artifacts: &Path,
+        iteration: u64,
+        output: &str,
+    ) -> Result<()> {
+        let head = head_oid(repo);
+        let previous = iteration - 1;
+        crate::artifacts::write(
+            artifacts,
+            LEDGER_NAME,
+            &format!("head: {head}\nsnapshot: {head}\niteration: {previous}\n\n"),
+        )?;
+        crate::artifacts::write(artifacts, APPLY_OUTPUT_NAME, output)?;
+        refresh_after_apply(repo, plan)
+    }
+
+    #[test]
+    fn accepts_a_closing_message_and_unknown_locations_with_every_record() {
+        with_session(|repo, plan, artifacts| {
+            init_repo(repo);
+            let head = head_oid(repo);
+            let block = apply_output(2, REPORTED_RECORDS);
+            for after in [
+                "",
+                "\n",
+                &format!("\n{CLOSING_MESSAGE}"),
+                "\nREV-1 | persists stays open; see `### Notes | REV-1`.\n\n```\n### Log | 1\n```\n",
+            ] {
+                run_gate(repo, plan, artifacts, 2, &format!("{block}{after}"))
+                    .unwrap_or_else(|error| panic!("rejected {after:?}: {error}"));
+                assert_eq!(
+                    ledger_content(artifacts),
+                    format!("head: {head}\nsnapshot: {head}\niteration: 2\n\n{REPORTED_RECORDS}")
+                );
+            }
+
+            // The written ledger stays fresh for the next round.
+            crate::artifacts::write(
+                artifacts,
+                APPLY_OUTPUT_NAME,
+                &apply_output(3, REPORTED_RECORDS),
+            )
+            .unwrap_or_else(|error| panic!("failed to update apply output: {error}"));
+            refresh_after_apply(repo, plan)
+                .unwrap_or_else(|error| panic!("written ledger was not fresh: {error}"));
+        });
+    }
+
+    #[test]
+    fn rejects_reports_that_could_lose_findings() {
+        with_session(|repo, plan, artifacts| {
+            init_repo(repo);
+            let block = apply_output(2, REPORTED_RECORDS);
+            let accepted = format!("{block}\n{CLOSING_MESSAGE}");
+            let cut_off = block
+                .strip_suffix("```\n")
+                .unwrap_or_else(|| panic!("apply output has no closing fence"));
+            let stray = "### SIMP-3 | persists | minor | app/View.swift:14";
+            for output in [
+                format!("{accepted}\n{stray}\n"),
+                format!("{accepted}\n{stray}"),
+                format!("{accepted}\n```text\n{stray}\n```\n"),
+                format!("{accepted}\n- item\n  ### WIRE-2|persists\n"),
+                format!("{accepted}\n{block}"),
+                format!("{accepted}\n{RECORDS_HEADING} \n```text\niteration: 2\n\n```\n"),
+                cut_off.to_owned(),
+                format!("{cut_off}\n{CLOSING_MESSAGE}"),
+                format!("{cut_off}``` \n"),
+                format!("{cut_off}````\n"),
+                format!("{cut_off}\n```text\nlog\n```\n"),
+                format!("{cut_off}\n```\nlog\n```\n"),
+            ] {
+                assert!(
+                    run_gate(repo, plan, artifacts, 2, &output).is_err(),
+                    "accepted: {output}"
+                );
+                assert_eq!(ledger_content(artifacts), INVALID_LEDGER);
+            }
+        });
+    }
+
+    #[test]
+    fn accepts_only_known_or_explicitly_unknown_record_locations() {
+        with_session(|repo, plan, artifacts| {
+            init_repo(repo);
+            let output = |location: &str| {
+                apply_output(
+                    2,
+                    &format!(
+                        "### DOC-1 | wont-fix | minor | {location}\n- summary: s\n- evidence: e\n"
+                    ),
+                )
+            };
+            for location in [
+                "src/a.rs:7",
+                "src/a.rs:0",
+                "unavailable",
+                "unavailable:0",
+                "unknown",
+                "unknown:0",
+            ] {
+                run_gate(repo, plan, artifacts, 2, &output(location))
+                    .unwrap_or_else(|error| panic!("rejected {location}: {error}"));
+                assert!(
+                    ledger_content(artifacts)
+                        .contains(&format!("### DOC-1 | wont-fix | minor | {location}\n"))
+                );
+            }
+            for location in [
+                "",
+                ":0",
+                ":7",
+                "0",
+                "src/a.rs",
+                "src/a.rs:",
+                "src/a.rs:-1",
+                "src/a.rs:x",
+                "unknown:",
+                "unknown:x",
+                "none",
+            ] {
+                assert!(
+                    run_gate(repo, plan, artifacts, 2, &output(location)).is_err(),
+                    "accepted: {location}"
+                );
+                assert_eq!(ledger_content(artifacts), INVALID_LEDGER);
+            }
+        });
     }
 
     #[test]
