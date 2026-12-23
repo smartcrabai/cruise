@@ -86,6 +86,7 @@ pub(crate) fn header_vm(
         actions.show_ask = false;
         actions.show_verify = false;
         actions.show_tell = false;
+        actions.show_fix_model = false;
         actions.show_create_worktree = false;
         actions.show_run = false;
         actions.show_create_pr = false;

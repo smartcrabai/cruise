@@ -1,0 +1,107 @@
+// Plain-language picture (Japanese) of the recovery paths in quint_formal_first.qnt.
+// Positions and box sizes are pinned (neato) because Graphviz cannot measure Japanese text.
+// Needs the Noto Sans CJK JP font. Regenerate the PNG as described in QUINT_FORMAL_FIRST.md.
+digraph quint_final_recovery {
+  graph [layout=neato, splines=line, pad=0.35, bgcolor="white"];
+  node [shape=box, style="rounded,filled", fixedsize=true, fontname="Noto Sans CJK JP", fontcolor="#121c2c", fontsize=15, penwidth=1.4];
+  edge [arrowsize=0.9, penwidth=1.6];
+
+  title     [pos="10,17.5!", shape=plaintext, style="", width=12, height=0.6, fontsize=26, label="最終確認で不一致が見つかったときの流れ"];
+
+  // Steps
+  draft     [pos="1.9,14!", width=3.6, height=1.2, fillcolor="#f2f6fc", color="#5f7188", label="1. AIがモデルを書く\n（変更がどう動くべきかを\n正確に書いた設計図）"];
+  gate      [pos="6.9,14!", width=4.4, height=1.7, fillcolor="#fff1c9", color="#b7860b", shape=diamond, style=filled, label="2. 人が判断\nこのモデルを承認？"];
+  build     [pos="11.6,14!", width=2.8, height=0.8, fillcolor="#f2f6fc", color="#5f7188", label="3. AIがコードを書く"];
+  rejected  [pos="6.9,16.2!", width=3.6, height=0.85, fillcolor="#fbdcdc", color="#a82a2a", label="停止：モデルを却下\n（コードはまだ無い・公開しない）"];
+  check     [pos="11.6,11.4!", width=4.0, height=1.25, fillcolor="#dfeaff", color="#2f5fb3", penwidth=2.6, label="4. 最終確認\nコードは、人が最後に承認した\nモデルと一致している？"];
+  verified  [pos="17.6,11.4!", width=2.8, height=0.9, fillcolor="#dcf3e1", color="#2c7a43", penwidth=2.6, label="確認OK\n公開してよい"];
+  mismatch  [pos="11.6,8.8!", width=5.2, height=1.9, fillcolor="#f2f6fc", color="#5f7188", shape=diamond, style=filled, label="5. 不一致の一覧を保存\nAIの修正回数は残っている？\n（最大3回）"];
+  usedup    [pos="17.6,8.8!", width=3.9, height=1.5, fillcolor="#fbdcdc", color="#a82a2a", penwidth=2.6, label="一時停止：3回使い切った\n公開しない\nコードと不一致の一覧は残る\n人が一覧を読んで選ぶ"];
+  judge     [pos="11.6,6.2!", width=4.0, height=1.2, fillcolor="#f2f6fc", color="#5f7188", label="6. AIが原因を判断\n原則：コードが間違い\n（人に聞かずに進む）"];
+  fixcode   [pos="5.6,6.2!", width=3.7, height=1.2, fillcolor="#fdebdc", color="#b8611b", penwidth=2.6, label="7a. AIがコードを直す\n不一致の一覧を使う\n（承認済みモデルは変えない）"];
+  fixmodel  [pos="11.6,3.3!", width=4.0, height=1.5, fillcolor="#fdebdc", color="#b8611b", label="7b. AIがモデルの変更案を作る\n不一致の一覧を使う\n理由を付けて人に見せる\n（元の承認はいったん無効）"];
+  regate    [pos="5.6,3.3!", width=4.6, height=1.9, fillcolor="#fff1c9", color="#b7860b", shape=diamond, style=filled, penwidth=2.8, label="8. 人がもう一度判断\n変更したモデルを承認？"];
+  anytime   [pos="17.6,2.9!", width=3.9, height=0.8, fillcolor="#fff1c9", color="#b7860b", label="不一致が出た後はいつでも\n人は「モデルを直す」を選べる"];
+  kept      [pos="5.6,0.5!", width=3.7, height=1.5, fillcolor="#fbdcdc", color="#a82a2a", penwidth=2.6, label="一時停止：変更案を却下\n公開しない\n書いたコードは残る\n前に承認したモデルに戻る"];
+
+  // Notes
+  rule      [pos="14.3,-1.75!", shape=note, style=filled, width=10.4, height=2.1, fillcolor="#fffbe6", color="#b7860b", penwidth=2, label="必ず守られること（承認の抜け道は無い）\l・最終確認に通るのは、人が最後に承認したモデルとの一致だけ\l・モデルを変えたら、人の承認なしに最終確認へ進めない\l・人の操作なしでAIが行う修正は最大3回。回数を戻せるのは人だけ\l（「あと3回続ける」「コードを直して続ける」「変更モデルの承認」）\l・停止・一時停止では何も公開しない。書いたコードは捨てない\l"];
+  legend    [pos="4.6,-1.75!", shape=note, style=filled, width=6.6, height=1.5, fillcolor="#f7f7f7", color="#5f7188", label="線と色の意味\l実線：自動で進む、または2と8での人の判断\l紫の点線：人だけが選べる道\l黄：人が判断　赤：停止・一時停止\l"];
+
+  // Arrow labels, placed by hand beside their arrows
+  node [shape=plaintext, style="", width=0.1, height=0.1, fontsize=14];
+  l1   [pos="4.4,12.93!", fontcolor="#344359", label="修正を依頼"];
+  l2   [pos="9.6,14.2!", fontcolor="#344359", label="承認"];
+  l3   [pos="7.3,15.35!", fontcolor="#a82a2a", label="却下"];
+  l4   [pos="14.9,11.6!", fontcolor="#2c7a43", label="一致"];
+  l5   [pos="12.15,10.35!", fontcolor="#a82a2a", label="不一致"];
+  l6   [pos="14.95,9.0!", fontcolor="#a82a2a", label="いいえ"];
+  l7   [pos="12.0,7.4!", fontcolor="#344359", label="はい"];
+  l8   [pos="8.55,6.42!", fontcolor="#344359", label="原則：コードを直す"];
+  l9   [pos="12.95,5.0!", fontcolor="#344359", label="例外：モデルが間違い"];
+  l10  [pos="7.0,8.7!", fontcolor="#2f5fb3", label="同じ承認済み\nモデルで再確認"];
+  l11  [pos="8.0,4.88!", fontcolor="#344359", label="修正を依頼"];
+  l12  [pos="1.6,3.5!", fontcolor="#2f5fb3", label="承認"];
+  l13  [pos="2.2,8.7!", fontcolor="#2f5fb3", label="新しく承認した\nモデルで再確認"];
+  l14  [pos="6.0,1.8!", fontcolor="#a82a2a", label="却下"];
+  l15  [pos="15.05,6.42!", fontcolor="#7a3fb0", label="人：あと3回続ける"];
+  l16  [pos="15.3,3.97!", fontcolor="#7a3fb0", label="人：モデルを直す"];
+  l17  [pos="3.05,5.2!", fontcolor="#7a3fb0", label="人：\nコードを\n直して続ける"];
+  l18  [pos="9.3,0.72!", fontcolor="#7a3fb0", label="人：モデルを直す"];
+
+  // Corners of bent arrows
+  node [shape=point, style=invis, width=0.001, height=0.001];
+  w1   [pos="6.9,12.75!"];
+  w2   [pos="1.9,12.75!"];
+  w3   [pos="5.6,11.2!"];
+  w4   [pos="9.6,11.2!"];
+  w5   [pos="5.6,4.7!"];
+  w6   [pos="10.4,4.7!"];
+  w7   [pos="10.4,4.05!"];
+  w8   [pos="1.0,3.3!"];
+  w9   [pos="1.0,11.65!"];
+  w10  [pos="9.6,11.65!"];
+  w11  [pos="16.6,8.05!"];
+  w12  [pos="16.6,6.2!"];
+  w13  [pos="18.6,8.05!"];
+  w14  [pos="18.6,3.75!"];
+  w15  [pos="13.6,3.75!"];
+  w16  [pos="13.6,2.9!"];
+  w17  [pos="2.4,0.5!"];
+  w18  [pos="2.4,6.2!"];
+  w19  [pos="11.6,0.5!"];
+
+  draft -> gate [color="#526278"];
+  gate -> w1 [color="#526278", arrowhead=none];
+  w1 -> w2 [color="#526278", arrowhead=none];
+  w2 -> draft [color="#526278"];
+  gate -> build [color="#526278"];
+  gate -> rejected [color="#a82a2a"];
+  build -> check [color="#526278"];
+  check -> verified [color="#2c7a43", penwidth=2.6];
+  check -> mismatch [color="#a82a2a", penwidth=2.6];
+  mismatch -> usedup [color="#a82a2a"];
+  mismatch -> judge [color="#526278"];
+  judge -> fixcode [color="#526278", penwidth=3];
+  judge -> fixmodel [color="#526278"];
+  fixcode -> w3 [color="#2f5fb3", penwidth=2.6, arrowhead=none];
+  w3 -> w4 [color="#2f5fb3", penwidth=2.6];
+  fixmodel -> regate [color="#526278"];
+  regate -> w5 [color="#526278", arrowhead=none];
+  w5 -> w6 [color="#526278", arrowhead=none];
+  w6 -> w7 [color="#526278"];
+  regate -> w8 [color="#2f5fb3", penwidth=2.6, arrowhead=none];
+  w8 -> w9 [color="#2f5fb3", penwidth=2.6, arrowhead=none];
+  w9 -> w10 [color="#2f5fb3", penwidth=2.6];
+  regate -> kept [color="#a82a2a"];
+  w11 -> w12 [color="#7a3fb0", style=dashed, penwidth=2.2, arrowhead=none];
+  w12 -> judge [color="#7a3fb0", style=dashed, penwidth=2.2];
+  w13 -> w14 [color="#7a3fb0", style=dashed, penwidth=2.2, arrowhead=none];
+  w14 -> w15 [color="#7a3fb0", style=dashed, penwidth=2.2];
+  anytime -> w16 [color="#7a3fb0", style=dashed, penwidth=2.2];
+  kept -> w17 [color="#7a3fb0", style=dashed, penwidth=2.2, arrowhead=none];
+  w17 -> w18 [color="#7a3fb0", style=dashed, penwidth=2.2, arrowhead=none];
+  w18 -> fixcode [color="#7a3fb0", style=dashed, penwidth=2.2];
+  kept -> w19 [color="#7a3fb0", style=dashed, penwidth=2.2, arrowhead=none];
+  w19 -> fixmodel [color="#7a3fb0", style=dashed, penwidth=2.2];
+}

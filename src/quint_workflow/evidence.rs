@@ -24,6 +24,25 @@ struct Report {
     checks: Vec<Check>,
     measurements: Vec<Measurement>,
     recordings: Vec<String>,
+    /// Why the check itself could not finish; such a report is not a mismatch list.
+    #[serde(default)]
+    incomplete: Option<String>,
+}
+
+impl Report {
+    fn mismatches(&self) -> Vec<String> {
+        let failing = self
+            .checks
+            .iter()
+            .filter(|check| !check.earlier && check.exit != 0)
+            .map(|check| {
+                format!(
+                    "`{}` failed with exit {}: {}",
+                    check.command, check.exit, check.excerpt
+                )
+            });
+        self.blockers.iter().cloned().chain(failing).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,7 +62,47 @@ struct Measurement {
     after: f64,
 }
 
-pub(super) async fn finish(agent: &Agent<'_>, files: &Files, preview: &Preview) -> Result<Receipt> {
+/// How a final check that ran to its end came out. A check that could not finish, or
+/// compared something other than the approved model, is an error instead.
+pub(crate) enum Finished {
+    Verified(Receipt),
+    /// Digest of the saved mismatch list.
+    Mismatched(String),
+}
+
+pub(crate) fn mismatches(list: &str) -> Result<Vec<String>> {
+    Ok(parse_report(list)?.mismatches())
+}
+
+/// The last saved report when it is a complete mismatch list for `preview`.
+pub(super) fn saved_mismatches(
+    files: &Files,
+    preview: &Preview,
+    workspace: &Path,
+) -> Option<String> {
+    let list = String::from_utf8(files.read_model("final-agent.json").ok()?).ok()?;
+    let source = files.approved_bytes(preview).ok()?;
+    let report = parse_report(&list).ok()?;
+    if report.incomplete.is_some()
+        || report.mismatches().is_empty()
+        || names_other_model(&report, workspace, &source)
+    {
+        return None;
+    }
+    Some(list)
+}
+
+/// Whether the report points at a repository model that is not the approved one. A report
+/// may name no file, because the agent stopped at a mismatch before saving the copy.
+fn names_other_model(report: &Report, workspace: &Path, source: &[u8]) -> bool {
+    artifacts::read_bytes(workspace, &report.model, MODEL_LIMIT).is_ok_and(|found| found != source)
+}
+
+pub(super) async fn finish(
+    agent: &Agent<'_>,
+    files: &Files,
+    preview: &Preview,
+) -> Result<Finished> {
     let model = files.approved(preview)?;
     let source = files.read_model(&format!("{}.qnt", preview.model_sha256))?;
     let mut vars = crate::variable::VariableStore::default();
@@ -77,20 +136,22 @@ pub(super) async fn finish(agent: &Agent<'_>, files: &Files, preview: &Preview) 
     let output = agent.run(&prompt, "quint-final", false, inputs).await?;
     let output = crate::step_report::json_object(&output);
     let report = parse_report(output)?;
-    if !report.blockers.is_empty()
-        || report
-            .checks
-            .iter()
-            .any(|check| !check.earlier && check.exit != 0)
-    {
-        files.write("final-agent.json", output.as_bytes(), MODEL_LIMIT)?;
+    if let Some(reason) = &report.incomplete {
         return Err(error(format!(
-            "Final Quint verification blocked: {}",
-            crate::telemetry::stderr::sanitize(&report.blockers.join("; ")).body
+            "Final Quint verification could not finish; resume the session to retry it: {}",
+            crate::telemetry::stderr::sanitize(reason).body.trim()
         )));
     }
     files.approved(preview)?;
     let workspace = agent.workspace.canonicalize()?;
+    if !report.mismatches().is_empty() {
+        if names_other_model(&report, &workspace, &source) {
+            return Err(error(
+                "Final Quint verification used a model other than the approved revision; resume the session to retry it",
+            ));
+        }
+        return files.save_mismatches(output).map(Finished::Mismatched);
+    }
     if Path::new(&report.model)
         .extension()
         .is_none_or(|extension| extension != "qnt")
@@ -120,11 +181,11 @@ pub(super) async fn finish(agent: &Agent<'_>, files: &Files, preview: &Preview) 
     }
     files.write("final-agent.json", output.as_bytes(), MODEL_LIMIT)?;
     files.write("final.log", checked.log.as_bytes(), MODEL_LIMIT)?;
-    Ok(Receipt {
+    Ok(Finished::Verified(Receipt {
         workspace_sha256,
         report_sha256: sha256(output.as_bytes()),
         tests: checked.tests,
-    })
+    }))
 }
 
 fn parse_report(output: &str) -> Result<Report> {
@@ -140,7 +201,7 @@ pub(crate) fn publication_evidence(
     root: Option<&Path>,
     workspace: &Path,
 ) -> Result<Option<String>> {
-    let Some(Run::On { stage }) = &session.quint_run else {
+    let Some(run @ Run::On { stage, .. }) = &session.quint_run else {
         return Ok(None);
     };
     let Stage::Verified { preview, receipt } = stage else {
@@ -148,6 +209,7 @@ pub(crate) fn publication_evidence(
             "The approved Quint model has not passed final verification",
         ));
     };
+    run.validate()?;
     let root = root.ok_or_else(|| error("Missing Quint evidence directory"))?;
     let files = Files::new(root, session.execution_id.as_deref())?;
     files.approved(preview)?;
@@ -274,6 +336,7 @@ fn publishable(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Pause;
     use super::*;
     use crate::session_config::SessionConfigRef;
 
@@ -294,6 +357,72 @@ mod tests {
         assert!(parse_report(&narration).is_err());
     }
 
+    /// Nothing is published from recovery, or from a model a person did not approve last.
+    fn assert_recovery_blocks_publication(
+        session: &mut SessionState,
+        root: &Path,
+        workspace: &Path,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let Some(Run::On {
+            stage: ref verified @ Stage::Verified { ref preview, .. },
+            ..
+        }) = session.quint_run.clone()
+        else {
+            return Err("fixture is verified".into());
+        };
+        let mut found = Run::On {
+            stage: Stage::Running {
+                preview: preview.clone(),
+                finalizing: true,
+            },
+            recovery: None,
+        };
+        found.mismatch_found("list".into())?;
+        let mut fixing = found.clone();
+        fixing.ai_fixes_code()?;
+        let mut checking = fixing.clone();
+        checking.implementation_fixed()?;
+        let mut proposed = found.clone();
+        proposed.ai_proposes_model("wrong")?;
+        let recovery = |approved: &str| {
+            let mut recovery = found.recovery().cloned();
+            if let Some(recovery) = &mut recovery
+                && !approved.is_empty()
+            {
+                recovery.approved.model_sha256 = approved.into();
+            }
+            recovery.map(Box::new)
+        };
+        let mut blocked = vec![found.clone(), fixing, checking, proposed];
+        for pause in [Pause::RoundsUsedUp, Pause::ChangeRejected] {
+            let approved = recovery("").ok_or("recovery")?;
+            blocked.push(Run::On {
+                stage: Stage::Paused {
+                    preview: approved.approved.clone(),
+                    pause,
+                },
+                recovery: Some(approved),
+            });
+        }
+        blocked.push(Run::On {
+            stage: verified.clone(),
+            recovery: recovery("another model"),
+        });
+        for run in blocked {
+            session.quint_run = Some(run.clone());
+            assert!(
+                publication_evidence(session, Some(root), workspace).is_err(),
+                "{run:?}"
+            );
+        }
+        session.quint_run = Some(Run::On {
+            stage: verified.clone(),
+            recovery: recovery(""),
+        });
+        assert!(publication_evidence(session, Some(root), workspace)?.is_some());
+        Ok(())
+    }
+
     #[test]
     fn publication_uses_only_verified_matching_evidence()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -312,6 +441,7 @@ mod tests {
         let files = Files::new(&root, session.execution_id.as_deref())?;
         session.quint_run = Some(Run::On {
             stage: Stage::Draft { feedback: None },
+            recovery: None,
         });
         assert!(publication_evidence(&session, Some(&root), &workspace).is_err());
         let model = b"module model {}";
@@ -334,11 +464,14 @@ mod tests {
                     tests: 1,
                 },
             },
+            recovery: None,
         });
         let body =
             publication_evidence(&session, Some(&root), &workspace)?.ok_or("missing evidence")?;
         assert!(body.contains("`cat saved` exit 0: `7`"));
         assert!(!body.contains("private-token"));
+
+        assert_recovery_blocks_publication(&mut session, &root, &workspace)?;
         std::fs::write(workspace.join("saved"), "8")?;
         assert!(publication_evidence(&session, Some(&root), &workspace).is_err());
         session.quint_run = Some(Run::Off);

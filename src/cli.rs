@@ -119,6 +119,11 @@ pub enum Commands {
     Run(RunArgs),
     /// Send an instruction to a running session.
     Tell(TellArgs),
+    /// Fix the Quint model instead of the code after the final check found mismatches.
+    FixModel {
+        /// Session ID from `cruise list`.
+        session_id: String,
+    },
     /// List and manage sessions interactively.
     List(ListArgs),
     /// Discuss and manage repository goals.

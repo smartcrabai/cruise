@@ -1,9 +1,9 @@
 use crate::{
     app_config, backend, ci_followup, clean_cmd, cli, config_cmd, daemon, diff_cmd, docs_cmd,
-    draft_cmd, e2e_guard, error, exec_cmd, feature_evidence, host_sync, i18n, interrogate,
-    ledger_snapshot, list_cmd, manager_cmd, plan_cmd, platform, premise, provider_install, run_cmd,
-    ssh_cmd, step_report, telemetry, tell_cmd, tool_policy, update_cmd, usage_cmd, workflow_cmd,
-    workflow_doctor, workflow_generate, workflow_make, worktree_pr,
+    draft_cmd, e2e_guard, error, exec_cmd, feature_evidence, fix_model_cmd, host_sync, i18n,
+    interrogate, ledger_snapshot, list_cmd, manager_cmd, plan_cmd, platform, premise,
+    provider_install, run_cmd, ssh_cmd, step_report, telemetry, tell_cmd, tool_policy, update_cmd,
+    usage_cmd, workflow_cmd, workflow_doctor, workflow_generate, workflow_make, worktree_pr,
 };
 
 // Hooks run once per tool call, without constructing a runtime or telemetry.
@@ -121,6 +121,7 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         Some(cli::Commands::Draft(args)) => draft_cmd::run(args).await,
         Some(cli::Commands::Run(args)) => run_cmd::run(args).await,
         Some(cli::Commands::Tell(args)) => tell_cmd::run(args).await,
+        Some(cli::Commands::FixModel { session_id }) => fix_model_cmd::run(&session_id).await,
         Some(cli::Commands::List(args)) => list_cmd::run(args).await,
         Some(cli::Commands::Manager(args)) => manager_cmd::run(args).await,
         Some(cli::Commands::Diff(args)) => diff_cmd::run(&args).await,

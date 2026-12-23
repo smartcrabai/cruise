@@ -92,6 +92,27 @@ npm install --prefix "${XDG_DATA_HOME:-$HOME/.local/share}/cruise/quint-tools" -
 
 On Windows with no `XDG_DATA_HOME`, use `%LOCALAPPDATA%/cruise/data/quint-tools`. `flags.formal_methods.quint_review: true` survives workflow ejection and new snapshots. The host gate cannot be skipped; changing the flag after execution starts requires a reset. The PNG shows transitions from passing tests, not exhaustive exploration. The plan's **Verify** action and `builtin:add-formal-specs` are separate and unchanged.
 
+<a id="quint-final-check-recovery"></a>
+**When the final check finds mismatches.** Cruise saves the complete list as `final-agent.json` in the session artifacts and publishes nothing. The written code is always kept.
+
+- **The AI fixes the code by default**, without asking, against the model you approved. Then the final check runs again.
+- **The AI may propose a changed model** only when it judges the approved one wrong. You see the reason, the mismatch list, the difference from the model approved before, and the new PNG. Until you approve, the old approval is withdrawn and nothing is checked or published.
+- **You can fix the model yourself at any time** after the first mismatch, also while the AI is working: use **Fix the model** in the WebUI, `cruise fix-model <session-id>`, or `cruise list`. Cruise stops the AI's current work first.
+- After you approve a changed model, the final check runs directly. The main workflow steps do not run again.
+
+The AI may start 3 fixes, code fixes and model proposals together, before the session pauses for you. An interrupted fix resumes in the same round with the same list. A pause survives a restart; resume the session to see the question again.
+
+| Pause | Choices |
+| --- | --- |
+| **Paused: fix rounds used up** | Continue for 3 more rounds, or fix the model |
+| **Paused: changed model rejected** | Fix the code instead, with your notes and the model approved before, or fix the model again |
+
+Only these choices give the AI 3 new rounds: continuing, fixing the code instead (that fix is the first of the three), and approving a changed model.
+
+If the check itself could not finish (a tool, report, or workspace error, or a model other than the approved one), the session fails without a mismatch list. Resume it to retry the same check; no round is used.
+
+Sessions that an older Cruise version failed at this check continue the same way: **Retry** or `cruise run <session-id>` uses the saved list, and **Fix the model** works too. If that list is missing, unreadable, or about another model, the check runs again to make a new one. Cruise refuses to continue when the worktree with uncommitted code is missing (restore it at the path in the message) or when the approved model file is missing or changed (its approval can no longer be proven, so the session needs a reset, which keeps the worktree).
+
 **Repository models kept in step.** `.cruise/formal-coverage.toml` lists repository Quint models, the code each describes (`covers` globs), and the commit where each was last confirmed (`sync`):
 
 ```toml

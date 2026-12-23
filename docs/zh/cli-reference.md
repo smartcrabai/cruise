@@ -13,6 +13,7 @@ Commands:
   draft        Save a task description as a draft without generating a plan
   run          Execute a planned session
   tell         Send an instruction to a running session
+  fix-model    Fix the Quint model instead of the code after the final check found mismatches
   list         List and manage sessions interactively
   manager      Discuss and manage repository goals
   clean        Remove sessions with closed/merged PRs
@@ -360,6 +361,15 @@ cruise ssh devbox --cwd /srv/project -- tell <session-id> "Check the logs"
 只能向正在运行的 Running session 提交指令。省略指令可从非交互式 stdin 读取；`--log` 会读取指令历史，不会提交指令。被接受不代表已送达：当前正在运行的 agent step 无法看到新指令。指令会追加到下一个 agent prompt 中，包括并行块中的所有 prompt 子步骤，但不包括 command 或 option steps。它不能更改权限、提交策略、输出格式或 workflow 转换。
 
 每条指令都会去除首尾空白，长度上限为 8,192 字节；最多可有 20 条待处理指令，总计最多 65,536 字节。运行完成时，未送达的指令会过期；运行失败或暂停时会保留这些指令，供之后的运行使用；重置为 planned 时会使它们过期。不要在指令中放入机密。
+
+<a id="cruise-fix-model"></a>
+## `cruise fix-model`
+
+```sh
+cruise fix-model <session-id>
+```
+
+用于最终 Quint 检查已发现不一致的 `formal_methods` session：停止 AI 当前的修复或检查，保留已写的代码，并起草修改后的模型供你审批。已停止的 session 只保存该选择，随后用 `cruise run <session-id>` 起草修改。首次发现不一致之前，以及修改后的模型正在起草或审批时，该命令会被拒绝。参见[最终检查发现不一致时](configuration.md#quint-final-check-recovery)。
 
 <a id="cruise-list"></a>
 ## `cruise list`

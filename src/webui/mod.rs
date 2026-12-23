@@ -145,6 +145,7 @@ pub(crate) fn router(state: WebState) -> Router {
         .route("/webui/sessions/{id}/ask", post(handlers::ask))
         .route("/webui/sessions/{id}/verify", post(handlers::verify))
         .route("/webui/sessions/{id}/tell", post(handlers::tell))
+        .route("/webui/sessions/{id}/fix-model", post(handlers::fix_model))
         .route("/webui/sessions/{id}/run", post(handlers::run_session))
         .route("/webui/sessions/{id}/create-pr", post(handlers::create_pr))
         .route("/webui/sessions/{id}/cancel", post(handlers::cancel))
