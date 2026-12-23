@@ -20,6 +20,7 @@
 
 ### Changed
 
+- `cruise daemon start` and `cruise daemon restart` no longer print the WebUI login URL. They tell you to run `cruise webui`, which prints it; `-o`/`--open` still opens the browser.
 - `cruise daemon restart` now refuses while the daemon has active sessions, a batch run or Manager work, or when its status cannot be read. The error names the work; `--force` restarts anyway and cancels it. Simultaneous restarts replace the daemon once: the others keep the daemon that was just started, also with `--force`.
 - Start and stop lines in `daemon.log` carry the UTC time and PID, and shutdown lines name their cause. The next start records a previous daemon that was killed or crashed.
 - The built-in TDD review now checks behavioral findings against the task requirements and existing contracts. When a reviewer proposes a stronger guarantee than a defect requires, the worklist keeps the defect and narrows its fix.
@@ -75,7 +76,7 @@
 
 ### Fixed
 
-- Keep the single-use WebUI login URL out of `daemon.log`. A detached daemon no longer writes it to its log; `cruise daemon start`, `cruise daemon restart`, `cruise webui`, and the foreground `cruise daemon serve` still print it.
+- Keep the single-use WebUI login URL out of `daemon.log`. A detached daemon no longer writes it to its log; `cruise webui` and the foreground `cruise daemon serve` still print it.
 - Stop failing the built-in TDD `verify-review-pass/apply` step when a closing message follows the `## Ledger Records` block (`ledger records must be the final apply-output section`) or when a record has no known location (`ledger finding heading is malformed`). The ledger gate ignores prose after the block and accepts line `0`, `unavailable`, and `unknown` as the location. It still rejects, and retries, a report with a second ledger section, a block that is cut off, or a ledger record outside the block.
 - Stop blocking a Manager Goal after one failed read of a child session. Cruise now reads it up to five times within about 750 ms and logs each failure in `daemon.log` with the operation, path, error, and surrounding files. If the session stays unreadable, the Goal is blocked with a reason that tells a missing session directory from a missing `state.json`. Once it is readable, `cruise manager resume GOAL` (or Resume in the WebUI) reattaches to the child without starting it again; this also recovers Goals that earlier versions blocked with `Cannot recover child ID: session not found`.
 - Save the text of the whole turn as step output with `sdk: jcode`. A turn with several assistant messages kept only the last one, so `output_file` artifacts and `{prev.output}` could hold a short closing remark instead of the report before it; the built-in TDD review then lost its worklist and `apply` finished without fixing anything. `sdk: jcode` and `sdk: devin` now join all messages of a turn in order with one blank line. Built-in and Manager steps that return a JSON object accept it among other messages of the turn.

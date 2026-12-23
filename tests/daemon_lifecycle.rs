@@ -90,14 +90,13 @@ impl Harness {
     }
 
     fn start(&self) -> TestResult<(Value, String)> {
-        let output = self.success(&["daemon", "start", "--port", "0"])?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let login_url = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("cruise daemon WebUI login: "))
-            .ok_or("daemon start did not print the WebUI login URL")?
-            .to_string();
-        Ok((self.record()?, login_url))
+        self.success(&["daemon", "start", "--port", "0"])?;
+        Ok((self.record()?, self.login_url()?))
+    }
+
+    fn login_url(&self) -> TestResult<String> {
+        let output = self.success(&["webui"])?;
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
     fn log(&self) -> TestResult<String> {
@@ -385,6 +384,72 @@ fn is_stamped(line: &str) -> bool {
         && rest
             .split_once("] cruise daemon")
             .is_some_and(|(pid, _)| pid.parse::<u32>().is_ok())
+}
+
+fn assert_points_to_webui(output: &Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("Run `cruise webui` to show the WebUI login URL."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("nonce"), "{stdout}");
+    assert!(!stderr.contains("nonce"), "{stderr}");
+}
+
+#[test]
+fn start_and_restart_point_to_webui_instead_of_printing_the_login_url() -> TestResult {
+    let h = Harness::new()?;
+    for args in [
+        &["daemon", "start", "--port", "0"][..],
+        &["daemon", "start"], // already running
+        &["daemon", "restart"],
+    ] {
+        assert_points_to_webui(&h.success(args)?);
+    }
+    let port = u16::try_from(h.record()?["port"].as_u64().ok_or("missing port")?)?;
+    login(port, &h.login_url()?)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn start_with_open_passes_a_working_login_url_only_to_the_browser() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let h = Harness::new()?;
+    let bin = h.home.path().join("bin");
+    let opened = h.home.path().join("opened.html");
+    std::fs::create_dir(&bin)?;
+    let opener = bin.join("xdg-open");
+    std::fs::write(
+        &opener,
+        "#!/bin/sh\ncp \"$1\" \"$HOME/opened.tmp\" && rm \"$1\" && mv \"$HOME/opened.tmp\" \"$HOME/opened.html\"\n",
+    )?;
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))?;
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))?;
+    let output = h
+        .command()
+        .env("PATH", path)
+        .args(["daemon", "start", "--port", "0", "--open"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_points_to_webui(&output);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !opened.exists() {
+        assert!(Instant::now() < deadline, "the browser was not opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let html = std::fs::read_to_string(opened)?;
+    let login_url = html
+        .split_once("url=")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("the browser got no login URL")?
+        .0;
+    let port = u16::try_from(h.record()?["port"].as_u64().ok_or("missing port")?)?;
+    login(port, login_url)?;
+    Ok(())
 }
 
 #[test]

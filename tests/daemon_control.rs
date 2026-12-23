@@ -261,14 +261,6 @@ fn daemon_http_clients_bypass_proxy_environment() {
         "daemon start failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let login_line = stdout
-        .lines()
-        .find(|line| line.starts_with("cruise daemon WebUI login: "))
-        .unwrap_or_else(|| panic!("missing login URL: {stdout}"));
-    assert!(login_line.contains("/login?nonce="), "{login_line}");
-    assert!(!login_line.contains("token="), "{login_line}");
-
     let mut webui = daemon.command();
     set_blackhole_proxy(&mut webui);
     let output = webui
@@ -425,8 +417,8 @@ fn outdated_daemon_restart_keeps_list_json_clean() {
         "lifecycle chatter: {stdout}"
     );
     assert!(
-        !stdout.contains("cruise daemon WebUI login:"),
-        "restart printed a login URL: {stdout}"
+        !stdout.contains("WebUI") && !stdout.contains("nonce"),
+        "restart printed login chatter: {stdout}"
     );
 
     let bytes = fs::read(record_path)
