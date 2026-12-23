@@ -500,7 +500,7 @@ groups:
           - `<ID>`: `<new|persists|resolved|wont-fix>` - `<evidence>`
 
           ## Ledger Records
-          Emit this as the final section of the complete output: exactly one `text` fenced code block immediately after the heading, with no surrounding commentary and no output after its closing fence. It contains the full ledger body: `iteration: <integer>`, a blank line, then every applicable `### <ID> | <state> | <severity> | <file:line>` record with its summary/evidence/optional protects lines, separated by one blank line. Do not include `head:` or `snapshot:`; the trusted host quality gate supplies those fields.
+          Emit this as the final section of the complete output: exactly one `text` fenced code block immediately after the heading, with no surrounding commentary and no output after its closing fence. It contains the full ledger body: `iteration: <integer>`, a blank line, then every applicable `### <ID> | <state> | <severity> | <file:line>` record with its summary/evidence/optional protects lines, separated by one blank line. When the location is known, write the real `file:line`; only when it cannot be named, write `unavailable:0`. Do not include `head:` or `snapshot:`; the trusted host quality gate supplies those fields.
 
           Never ask the user; this step runs unattended.
         output_file: analysis/apply-output.md
