@@ -244,6 +244,7 @@ pub(super) async fn begin_review(
                     token: &claim.token,
                     session: claim.session_id(),
                     retries: setup.rate_limit_retries,
+                    on_log,
                 };
                 let model_sha256 = crate::retry::with_active_policy(
                     setup.retry_policy.clone(),
@@ -486,6 +487,7 @@ impl Finalizing<'_, '_> {
             token: &token,
             session: self.claim.session_id(),
             retries: setup.rate_limit_retries,
+            on_log: self.on_log,
         };
         let policy = setup.retry_policy.clone();
         let next: Action = match (stage, recovery) {

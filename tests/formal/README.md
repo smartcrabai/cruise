@@ -143,10 +143,16 @@ and run `bash scripts/check_sdk_model_specs.sh`. The suite includes Quint,
 Alloy, production Cucumber, CLI configuration and fallback contracts.
 
 For the `sdk: devin` ACP host lifecycle (capability gate, permission-mode
-enforcement, bridge readiness, cross-process resume), see `DEVIN_ACP.md`; the same
+enforcement, bridge readiness, cross-process resume), see [DEVIN_ACP.md](DEVIN_ACP.md). The same
 `bash scripts/check_sdk_model_specs.sh` run typechecks, tests, simulates and
 verifies `devin_acp_host.qnt` and `devin_bridge_readiness.qnt` with the pinned
-toolchain.
+toolchain. It also typechecks, runs witnesses for, and simulates
+[`devin_prompt_limit_resend.qnt`](devin_prompt_limit_resend.qnt), which
+distinguishes proven effect-free usage limits from the legacy opt-in and covers
+fallback, bounded reset waits, replay barriers, shared cooldown selection, and
+candidate exhaustion notices. The Devin usage-limit model covers the post-send
+exception separately from the general typed replay rules in
+[`mixed_model_backends.qnt`](mixed_model_backends.qnt).
 
 For the opt-in advisor pass, see `ADVISOR.md` and run `bash scripts/check_advisor_specs.sh`.
 The bounded models check artifact freshness, fatal guard outcomes, model precedence,

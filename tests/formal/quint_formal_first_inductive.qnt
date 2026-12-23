@@ -29,7 +29,8 @@ module quint_formal_first_inductive {
       implies s.code == 0,
     diagram.state == "Resolve run flags" implies
       (s.revision == 0 and s.shown == 0 and s.approved == 0 and s.epoch == 0 and s.code == 0 and s.list == 0),
-    (s.formal and Set("Verify Quint against final behavior", "Final verification blocked").contains(diagram.state))
+    (s.formal and maintaining.union(Set("Verify Quint against final behavior", "Final verification blocked"))
+      .contains(diagram.state))
       implies s.code > 0,
   }
   val inductive = invSafety and shape
@@ -54,13 +55,19 @@ module quint_formal_first_inductive {
     nondet reason = Set("", "AI judged the model wrong", "a person asked").oneOf()
     nondet evidence = evidenceKinds.powerset().oneOf()
     nondet prEvidence = evidenceKinds.powerset().oneOf()
+    nondet maintenanceRecorded = Bool.oneOf()
+    nondet maintenanceReport = Bool.oneOf()
+    nondet maintenanceCached = Bool.oneOf()
+    nondet prMaintenanceReport = Bool.oneOf()
     all {
       stepped' = false,
       diagram' = { state: state, via: "any" },
       s' = { formal: formal, canPublish: canPublish, revision: revision, shown: shown,
         approved: approved, epoch: epoch, evidence: evidence, prEvidence: prEvidence,
         lastApproved: lastApproved, verified: verified, code: code, list: list, input: input,
-        rounds: rounds, unattended: unattended, reason: reason, published: published }
+        rounds: rounds, unattended: unattended, reason: reason, published: published,
+        maintenanceRecorded: maintenanceRecorded, maintenanceReport: maintenanceReport,
+        maintenanceCached: maintenanceCached, prMaintenanceReport: prMaintenanceReport }
     }
   }
   action oneStep = all { inductive, step, stepped' = true }

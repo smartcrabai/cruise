@@ -219,7 +219,7 @@ model:
   - {model: provider-b/spare, sdk: jcode}
 ```
 
-従来の scalar と top-level `command` 配下の文字列のみの model 配列は従来どおりです。後者は先頭 entry のみ使用し、同一 model の rate-limit retry を行います。candidate object を含む配列は順序付き候補選択になります。model 解決と環境 override は従来どおり field 全体を置換または継承し、`plan_model` が未設定または空の場合は `model` を継承します。混在実行は候補列全体を事前検証し、backend の型付き証拠により再試行安全性が確定した場合のみ切り替えます。厳格な capability・再送安全条件は [SDK mode](sdk.md#sdk-mode)、Devin の対応範囲は [ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。
+従来の scalar と top-level `command` 配下の文字列のみの model 配列は従来どおりです。後者は先頭 entry のみ使用し、同一 model の rate-limit retry を行います。candidate object を含む配列は順序付き候補選択になります。model 解決と環境 override は従来どおり field 全体を置換または継承し、`plan_model` が未設定または空の場合は `model` を継承します。混在実行は候補列全体を事前検証し、通常は backend の型付き証拠により再試行安全性が確定した場合のみ切り替えます。厳格な capability・再送安全条件は [SDK mode](sdk.md#sdk-mode)、Devin の対応範囲は [ACP 経由の Devin CLI](sdk.md#sdk-devin) を参照してください。
 
 <a id="prompt-languages"></a>
 ### prompt の言語
@@ -407,6 +407,10 @@ retry:
       - provider-c/*
 ```
 
-jcode SDK retry policy があると、429・5xx・429 以外の 4xx・ネットワーク障害のとき、待たずに次の fallback model へ切り替えます。使える fallback が無い場合だけ同じ model で再試行します。`retry:` を宣言すると、`model_fallback: false` や空の chain でもこの分類と backoff が有効になります。従来の動作（limit エラーだけを同じ model で再試行）を保つには、`retry:` block を省き、model を scalar にしてください。fallback entry を持つ workflow-level model array は model fallback を有効にします。`command:` backend は `retry:` を無視します。
+jcode SDK retry policy があると、429・5xx・429 以外の 4xx・ネットワーク障害のとき、待たずに次の fallback model へ切り替えます。使える fallback が無い場合だけ同じ model で再試行します。`retry:` を宣言すると、`model_fallback: false` や空の chain でもこの分類と backoff が有効になります。従来の動作（limit エラーだけを同じ model で再試行）を保つには、`retry:` block を省き、model を scalar にしてください。fallback entry を持つ workflow-level model array は model fallback を有効にします。従来の command 専用ワークフローは `retry:` を無視します。Devin 候補を含むリストで `model_fallback: false` を明示すると、失敗後の切り替えは無効になりますが、安全が確認された同一 model の再試行は引き続き可能です。[Devin ACP の SDK リファレンス](sdk.md#devin-usage-limit-retry)を参照してください。
 
-`devin_prompt_limit_resend`（Devin ACP 専用、既定 off）は、二重実行の可能性を承知した workflow だけが明示する設定です。fresh な session の `session/prompt` が利用上限（例: `Reached free model rate limit`）で、観測済みの活動がないうちに拒否された場合だけ、同じ prompt が次の fallback 候補に送られます。prompt は既に送信済みで、通知なしに実行された可能性があるため、依頼が二度実行され得ます。出力の stream 済み、許可要求、tool 使用、resume 中の session、認証失敗・取消・一般の `unavailable`、および他の backend では、従来どおり barrier が維持されます。
+**Devin ACP の利用上限。** `session/prompt` 送信後の利用上限による拒否を安全に再試行できるのは、新規 session の静かな turn で、副作用ゼロの明示報告（tool 呼び出し、ファイル変更、コマンド実行がすべてゼロ）があり、作業ツリーに変更がないことを確認でき、プロセスを回収できた場合です。fallback が許可され retry 予算が残っていれば、まず次の使用可能な候補に切り替えます。それ以外では、明示された正の reset 待ち時間の全体が `retry.max_delay_ms` 以下で、かつ retry 予算が残っている場合だけ待機し、新規 session で同じ model を再試行します。待ち時間の切り詰めや指数 backoff への置き換えは行いません。
+
+既定で無効の `retry.devin_prompt_limit_resend` は、副作用ゼロを証明できない新規 session の静かな利用上限拒否に対する、別個の互換オプションです。作業ツリーが変更されていないことの確認とプロセスの回収は同様に必要です。切り替え先は別の適格な候補に限り、同じ model への待機後の再送はできません。元の prompt が通知なしで実行された可能性があるため、二重実行を許容できる場合だけ有効にしてください。活動を観測した場合、ツリーが変更されたか比較できない場合、cleanup が不明な場合、resume、cancel、認証エラー、一般の `unavailable` は対象外です。
+
+有効な retry policy がある場合、名前付き model の rate limit は、再送 barrier で再試行できない場合も、同一プロセス内の session 間で共有される 30 分の cooldown を記録します。後続の policy 有効な要求や明示候補列は選択時に cooling 中の model を skip できます。retry policy のない通常の scalar は cooldown で制限されません。cooldown は provider の reset hint とは独立し、安全と確認された同一 model への待機後の再試行を妨げません。

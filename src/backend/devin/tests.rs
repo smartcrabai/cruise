@@ -97,11 +97,12 @@ struct Collected {
     unstarted: bool,
     /// The terminal chunk was [`StreamChunk::PromptLimit`], not `Limit`.
     prompt_limited: bool,
+    devin_refusal: Option<DevinRefusal>,
     final_message: Option<String>,
 }
 
 fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
-    let rx = stream_agent(config, prompt.to_owned())
+    let rx = stream_agent(config, prompt.to_owned(), None)
         .unwrap_or_else(|_| panic!("worker thread must start"));
     let mut collected = Collected::default();
     while let Ok(chunk) = rx.recv() {
@@ -121,6 +122,10 @@ fn run(config: DevinRunnerConfig, prompt: &str) -> Collected {
             }
             StreamChunk::Error(message) => collected.terminal = Some(message),
             StreamChunk::Limit(limit) => collected.terminal = Some(limit.to_string()),
+            StreamChunk::DevinLimit(limit, refusal) => {
+                collected.devin_refusal = Some(refusal);
+                collected.terminal = Some(limit.to_string());
+            }
             StreamChunk::PromptLimit(limit) => {
                 collected.prompt_limited = true;
                 collected.terminal = Some(limit.to_string());
@@ -536,18 +541,159 @@ fn a_prompt_usage_limit_on_a_requested_resume_stays_a_plain_limit() {
 
 #[test]
 fn a_bare_unavailable_prompt_error_is_not_a_limit() {
+    // Numbers in the error data or a reset hint are not an HTTP status.
+    for message in [
+        "Service unavailable",
+        "Error: service unavailable, reset in 429 seconds",
+    ] {
+        let fixture = Fixture::new();
+        let collected = run(
+            fixture.config(&json!({"promptError": {
+                "code": -32010,
+                "message": message,
+                "data": {"cognition.ai/errorKind": "unavailable", "retryAfterSeconds": 429}
+            }})),
+            "x",
+        );
+        assert!(!collected.prompt_limited, "{collected:?}");
+        let terminal = collected.terminal.unwrap_or_default();
+        assert!(terminal.starts_with("Devin failed the turn"), "{terminal}");
+    }
+}
+
+fn raw_stop_report(session: Option<&str>, calls: &str) -> String {
+    let session = session.map_or_else(String::new, |id| format!(r#""sessionId":{},"#, json!(id)));
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"_cognition.ai/agent_stopped","params":{{{session}"stats":{{"toolCalls":{calls},"filesChanged":0,"commandsRun":0}}}}}}"#
+    )
+}
+
+fn run_refusal(scenario: &Value) -> Collected {
     let fixture = Fixture::new();
-    let collected = run(
-        fixture.config(&json!({"promptError": {
-            "code": -32010,
-            "message": "Service unavailable",
-            "data": {"cognition.ai/errorKind": "unavailable", "cognition.ai/retryable": true}
-        }})),
-        "x",
+    let collected = run(fixture.config(scenario), "x");
+    assert!(collected.barrier, "{collected:?}");
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "session/prompt")
+            .count(),
+        1,
     );
-    assert!(!collected.prompt_limited, "{collected:?}");
-    let message = collected.terminal.unwrap_or_default();
-    assert!(message.starts_with("Devin failed the turn"), "{message}");
+    collected
+}
+
+#[test]
+fn only_matching_session_stop_reports_prove_a_refusal_before_or_after_reply() {
+    for key in ["promptFrames", "afterCloseFrames"] {
+        for session in [None, Some("wrong-session"), Some("sess-1")] {
+            let mut scenario = json!({
+                "close": true,
+                "promptErrorAfterTurn": true,
+                "promptError": usage_limit_error(),
+            });
+            scenario[key] = json!([raw_stop_report(session, "0")]);
+            let turn = run_refusal(&scenario);
+            if session == Some("sess-1") {
+                assert!(
+                    matches!(turn.devin_refusal, Some(DevinRefusal::ZeroEffectReport)),
+                    "{key}: {turn:?}"
+                );
+            } else {
+                assert!(
+                    turn.prompt_limited && turn.devin_refusal.is_none(),
+                    "{key}: {turn:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn late_matching_report_does_not_override_failed_cleanup() {
+    let turn = run_refusal(&json!({
+        "close": true,
+        "closeError": {"code": -32603, "message": "close failed"},
+        "promptError": usage_limit_error(),
+        "afterCloseFrames": [raw_stop_report(Some("sess-1"), "0")],
+    }));
+    assert!(
+        matches!(turn.devin_refusal, Some(DevinRefusal::CleanupFailed)),
+        "{turn:?}"
+    );
+}
+
+#[test]
+fn late_nonzero_stop_report_or_batch_defeats_early_proof() {
+    let batch = json!([{"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":"sess-1","update":{"sessionUpdate":"tool_call"},
+    }}]);
+    for late in [
+        json!(raw_stop_report(Some("sess-1"), "1e-9999999999")),
+        batch,
+    ] {
+        let turn = run_refusal(&json!({
+            "close": true,
+            "promptErrorAfterTurn": true,
+            "promptError": usage_limit_error(),
+            "promptFrames": [raw_stop_report(Some("sess-1"), "0")],
+            "afterCloseFrames": [late],
+        }));
+        assert!(
+            !turn.prompt_limited && turn.devin_refusal.is_none(),
+            "{turn:?}"
+        );
+        assert!(
+            turn.terminal
+                .is_some_and(|message| message.contains("rate/usage limit"))
+        );
+    }
+}
+
+#[test]
+fn stop_report_counters_use_the_wire_significand() {
+    for (counter, zero) in [
+        ("1e-9999999999", false),
+        ("-0.000E+99", true),
+        ("0e-9999999999", true),
+    ] {
+        let turn = run_refusal(&json!({
+            "close": true,
+            "promptErrorAfterTurn": true,
+            "promptError": usage_limit_error(),
+            "promptFrames": [raw_stop_report(Some("sess-1"), counter)],
+        }));
+        assert_eq!(
+            matches!(turn.devin_refusal, Some(DevinRefusal::ZeroEffectReport)),
+            zero,
+            "{counter}: {turn:?}"
+        );
+        assert!(!turn.prompt_limited, "{counter}: {turn:?}");
+    }
+}
+
+#[test]
+fn only_direct_stats_counters_count_toward_the_zero_report() {
+    // A zero elsewhere in the frame must neither stand in for a missing
+    // counter nor hide a nonzero one.
+    for params in [
+        r#""stats":{"filesChanged":0,"commandsRun":0},"other":{"toolCalls":0}"#,
+        r#""stats":{"nested":{"toolCalls":0},"toolCalls":3,"filesChanged":0,"commandsRun":0}"#,
+    ] {
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","method":"_cognition.ai/agent_stopped","params":{{"sessionId":"sess-1",{params}}}}}"#
+        );
+        let turn = run_refusal(&json!({
+            "close": true,
+            "promptErrorAfterTurn": true,
+            "promptError": usage_limit_error(),
+            "promptFrames": [frame],
+        }));
+        assert!(
+            !matches!(turn.devin_refusal, Some(DevinRefusal::ZeroEffectReport)),
+            "{params}: {turn:?}"
+        );
+    }
 }
 
 #[test]

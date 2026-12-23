@@ -165,10 +165,11 @@ impl ToolBridge {
         self.shared.tool_calls.load(Ordering::SeqCst)
     }
 
-    /// Close the listener and all live connections and join the threads.
-    /// Equivalent to dropping the bridge.
-    pub(crate) fn stop(mut self) {
+    /// Close the listener and all live connections, join the threads, and
+    /// return the final count of tool calls received.
+    pub(crate) fn stop(mut self) -> usize {
         self.shutdown();
+        self.tool_calls()
     }
 
     fn shutdown(&mut self) {

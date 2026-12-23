@@ -20,7 +20,9 @@ module quint_formal_first {
     unattended: int,
     // Who asked for the changed model under review, shown with that review.
     reason: str,
-    published: bool
+    published: bool,
+    maintenanceRecorded: bool, maintenanceReport: bool, maintenanceCached: bool,
+    prMaintenanceReport: bool
   }
   var diagram: Diagram
   var s: State
@@ -35,7 +37,9 @@ module quint_formal_first {
       formal: formal, canPublish: canPublish, revision: 0, shown: 0, approved: 0,
       epoch: 0, evidence: Set(), prEvidence: Set(),
       lastApproved: 0, verified: 0, code: 0, list: 0, input: 0, rounds: 0, unattended: 0,
-      reason: "", published: false
+      reason: "", published: false,
+      maintenanceRecorded: false, maintenanceReport: false, maintenanceCached: false,
+      prMaintenanceReport: false
     }
   }
   action init = {
@@ -109,7 +113,7 @@ module quint_formal_first {
   // A re-approved model goes straight back to the final check, not through main again.
   action verifyReapproved = all {
     diagram.state == "Model approved", s.approved > 0, s.approved == s.revision, s.list > 0,
-    go("Verify Quint against final behavior", "verify re-approved model", { ...s, reason: "" })
+    go("Resolve repository maintenance", "verify re-approved model", { ...s, reason: "" })
   }
   // The check itself could not finish (tool, report or workspace error): there is no
   // mismatch list, so the same check is retried and no fix round is used.
@@ -119,7 +123,7 @@ module quint_formal_first {
   }
   action retryFinalCheck = all {
     diagram.state == "Final verification blocked",
-    go("Verify Quint against final behavior", "retry approved model", s)
+    go("Resolve repository maintenance", "retry approved model", s)
   }
   // The check finished and disagrees. The numbered list is saved before anything else.
   // With rounds left the AI continues by itself; otherwise the run pauses for a person.
@@ -145,9 +149,13 @@ module quint_formal_first {
         shown: 0, approved: 0, reason: "AI judged the model wrong" })
   }
   // Human only, at any time after the first mismatch.
-  val recovering = Set("Mismatches listed", "Fix implementation", "Fix interrupted",
+  // Repository maintenance is part of each final check.
+  val maintaining = Set("Resolve repository maintenance", "Maintain covered repository models",
+    "Await updated repository model decision", "Repository model in sync", "Repository model update approved",
+    "Write repository maintenance report", "Write repository maintenance marker", "Repository maintenance blocked")
+  val recovering = maintaining.union(Set("Mismatches listed", "Fix implementation", "Fix interrupted",
     "Verify Quint against final behavior", "Final verification blocked",
-    "Paused: fix rounds used up", "Paused: changed model rejected")
+    "Paused: fix rounds used up", "Paused: changed model rejected"))
   action humanFixesModel = all {
     s.list > 0, recovering.contains(diagram.state),
     go("Draft Quint model", "person: fix the model",
@@ -166,7 +174,7 @@ module quint_formal_first {
   }
   action implementationFixed = all {
     diagram.state == "Fix implementation",
-    go("Verify Quint against final behavior", "code fixed; same approved model", { ...s, code: s.code + 1 })
+    go("Resolve repository maintenance", "code fixed; same approved model", { ...s, code: s.code + 1 })
   }
   action fixInterrupted = all {
     diagram.state == "Fix implementation",
@@ -182,7 +190,68 @@ module quint_formal_first {
   }
   action completeFormal = all {
     diagram.state == "Existing main workflow", s.formal,
-    go("Verify Quint against final behavior", "implementation and review complete", { ...s, code: 1 })
+    go("Resolve repository maintenance", "implementation and review complete", { ...s, code: 1 })
+  }
+  // finish_review calls maintain before quint-final. The per-entry classification,
+  // reruns, scratch break and repair bound are detailed in formal_drift.qnt.
+  action noCoverageRecord = all {
+    diagram.state == "Resolve repository maintenance",
+    go("Verify Quint against final behavior", "no repository coverage record", s)
+  }
+  action cachedMaintenance = all {
+    diagram.state == "Resolve repository maintenance", s.maintenanceCached,
+    go("Verify Quint against final behavior", "maintenance fingerprint still matches", s)
+  }
+  action scanCoveredModels = all {
+    diagram.state == "Resolve repository maintenance",
+    go("Maintain covered repository models", "compare changed paths with coverage", { ...s, maintenanceRecorded: false })
+  }
+  action repositoryModelInSync = all {
+    diagram.state == "Maintain covered repository models",
+    go("Repository model in sync", "as-is checks pass; unchanged model and no effect", s)
+  }
+  action repositoryUpdateReady = all {
+    diagram.state == "Maintain covered repository models",
+    go("Await updated repository model decision", "updated checks pass; scratch break fails; PNG ready", s)
+  }
+  action approveRepositoryUpdate = all {
+    diagram.state == "Await updated repository model decision",
+    // The decision is on the shown PNG. Unlike initial review, maintain_one
+    // does not reread the candidate after the prompt returns.
+    go("Repository model update approved", "approve updated PNG", s)
+  }
+  action rejectRepositoryUpdate = all {
+    diagram.state == "Await updated repository model decision",
+    go("Repository maintenance blocked", "reject updated model; stop this run", s)
+  }
+  action recordRepositorySync = all {
+    Set("Repository model in sync", "Repository model update approved").contains(diagram.state),
+    go("Maintain covered repository models", "host moves entry sync to HEAD and accumulates outcome",
+      { ...s, maintenanceRecorded: true })
+  }
+  action noCoveredModelsLeft = all {
+    diagram.state == "Maintain covered repository models",
+    if (s.maintenanceRecorded)
+      go("Write repository maintenance report", "covered entries processed", s)
+    else go("Write repository maintenance marker", "no covered paths changed", s)
+  }
+  action writeMaintenanceReport = all {
+    diagram.state == "Write repository maintenance report",
+    go("Write repository maintenance marker", "save in-sync and approved outcomes", { ...s, maintenanceReport: true })
+  }
+  action finishMaintenance = all {
+    diagram.state == "Write repository maintenance marker",
+    go("Verify Quint against final behavior", "save maintained workspace fingerprint", { ...s, maintenanceCached: true })
+  }
+  action maintenanceFailed = all {
+    Set("Resolve repository maintenance", "Maintain covered repository models",
+      "Await updated repository model decision", "Repository model in sync", "Repository model update approved",
+      "Write repository maintenance report", "Write repository maintenance marker").contains(diagram.state),
+    go("Repository maintenance blocked", "maintenance error or interruption", s)
+  }
+  action retryMaintenance = all {
+    diagram.state == "Repository maintenance blocked",
+    go("Resolve repository maintenance", "resume finalizing run", s)
   }
   // `model` is what the check actually compared with; 0 is one no human ever saw.
   action checkAgainst(model: int, evidence: Set[str]): bool = all {
@@ -206,7 +275,9 @@ module quint_formal_first {
   }
   action publishFormal = all {
     diagram.state == "Main workflow complete", s.canPublish, s.formal,
-    go("PR created", "include available evidence", { ...s, prEvidence: s.evidence, published: true })
+    go("PR created", "include available evidence and maintenance report", {
+      ...s, prEvidence: s.evidence, prMaintenanceReport: s.maintenanceReport, published: true
+    })
   }
   // The two paused states wait here until a person acts; the others are final.
   action stop = all {
@@ -224,6 +295,9 @@ module quint_formal_first {
     // An approval may name any revision; only the one shown counts.
     { nondet revision = 0.to(s.revision).oneOf(); decide("approve", s.epoch, revision) },
     staleAnswer(s.epoch - 1, s.revision), beginImplementation, completeLegacy, completeFormal,
+    noCoverageRecord, cachedMaintenance, scanCoveredModels, repositoryModelInSync, repositoryUpdateReady,
+    approveRepositoryUpdate, rejectRepositoryUpdate, recordRepositorySync, noCoveredModelsLeft,
+    writeMaintenanceReport, finishMaintenance, maintenanceFailed, retryMaintenance,
     // The final check may be handed any model: the approved one, a replaced one, or 0.
     {
       nondet model = 0.to(s.revision).oneOf()
@@ -281,7 +355,9 @@ module quint_formal_first {
     and invVerified and invRounds and invInput and invStops and invCodeKept
 
   action toDecision = start(true, true).then(beginFormal).then(draft).then(checkedAndRendered)
-  action toFormalPublication = toDecision.then(answer("approve")).then(beginImplementation).then(completeFormal)
+  action toMaintenance = toDecision.then(answer("approve")).then(beginImplementation).then(completeFormal)
+  action toFormalPublication = toMaintenance.then(noCoverageRecord)
+  action toRepositoryDecision = toMaintenance.then(scanCoveredModels).then(repositoryUpdateReady)
 
   run formalWithEvidenceTest = toFormalPublication.then(checkAndRecord(evidenceKinds)).then(publishFormal)
     .expect(diagram.state == "PR created" and s.prEvidence == evidenceKinds and invSafety)
@@ -290,7 +366,7 @@ module quint_formal_first {
   run offPublishesNormallyTest = start(false, true).then(beginLegacy).then(completeLegacy).then(publishLegacy)
     .expect(diagram.state == "PR created" and s.revision == 0 and invSafety)
   run execNeverPublishesTest = start(true, false).then(beginFormal).then(draft).then(checkedAndRendered)
-    .then(answer("approve")).then(beginImplementation).then(completeFormal)
+    .then(answer("approve")).then(beginImplementation).then(completeFormal).then(noCoverageRecord)
     .then(checkAndRecord(Set("command output"))).then(finishWithoutPr)
     .expect(diagram.state == "Done without PR" and s.prEvidence == Set() and invSafety)
   run offExecNeverPublishesTest = start(false, false).then(beginLegacy).then(completeLegacy).then(finishWithoutPr)
@@ -312,7 +388,7 @@ module quint_formal_first {
     .expect(diagram.state == "Await model decision" and s.shown == 2 and s.approved == 0 and invSafety)
   run finalVerificationFailureBlocksPrTest = toFormalPublication.then(finalCheckFailed)
     .expect(diagram.state == "Final verification blocked" and s.prEvidence == Set() and invSafety)
-    .then(retryFinalCheck).then(checkAndRecord(Set("command output"))).then(publishFormal)
+    .then(retryFinalCheck).then(noCoverageRecord).then(checkAndRecord(Set("command output"))).then(publishFormal)
     .expect(diagram.state == "PR created" and s.prEvidence == Set("command output") and invSafety)
   run editedAfterApprovalInvalidatesTest = toDecision.then(answer("approve")).then(requestChanged)
     .then(draft).then(checkedAndRendered)
@@ -321,9 +397,9 @@ module quint_formal_first {
     .expect(diagram.state == "Await model decision" and s.shown == 2 and s.approved == 0 and invSafety)
 
   action toMismatch = toFormalPublication.then(mismatchFound)
-  action codeRound = aiFixesCode.then(implementationFixed)
+  action codeRound = aiFixesCode.then(implementationFixed).then(noCoverageRecord)
   action toReview = draft.then(checkedAndRendered)
-  action approveChange = answer("approve").then(verifyReapproved)
+  action approveChange = answer("approve").then(verifyReapproved).then(noCoverageRecord)
   action toRoundsUsedUp = toMismatch.then(codeRound).then(mismatchFound).then(codeRound)
     .then(mismatchFound).then(codeRound).then(mismatchFound)
   action toRejectedChange = toMismatch.then(aiProposesModel).then(toReview).then(answer("reject"))
@@ -331,7 +407,7 @@ module quint_formal_first {
   // Default path: nobody acts between the mismatch and publication.
   run aiFixesCodeAndPublishesTest = toMismatch.then(aiFixesCode)
     .expect(s.input == 1 and s.approved == 1 and s.unattended == 1 and invSafety)
-    .then(implementationFixed).then(checkAndRecord(Set("command output"))).then(publishFormal)
+    .then(implementationFixed).then(noCoverageRecord).then(checkAndRecord(Set("command output"))).then(publishFormal)
     .expect(diagram.state == "PR created" and s.verified == 1 and s.code == 2 and s.unattended == 1 and invSafety)
   run aiProposalNeedsApprovalTest = toMismatch.then(aiProposesModel).then(toReview)
     .expect(diagram.state == "Await model decision" and s.reason == "AI judged the model wrong"
@@ -354,7 +430,7 @@ module quint_formal_first {
 
   run unseenModelIsRefusedTest = toMismatch.then(codeRound).then(refuseOtherModel(0))
     .expect(diagram.state == "Final verification blocked" and s.verified == 0 and invSafety)
-    .then(retryFinalCheck).then(checkAndRecord(Set())).expect(s.verified == 1 and invSafety)
+    .then(retryFinalCheck).then(noCoverageRecord).then(checkAndRecord(Set())).expect(s.verified == 1 and invSafety)
   run unseenModelCannotVerifyTest = toMismatch.then(codeRound).then(checkAgainst(0, Set())).fail()
   run replacedModelCannotVerifyTest = toMismatch.then(aiProposesModel).then(toReview).then(approveChange)
     .then(checkAgainst(1, Set())).fail()
@@ -386,13 +462,40 @@ module quint_formal_first {
     .expect(diagram.state == "Paused: changed model rejected" and s.code == 2 and s.approved == 1
       and not(s.published) and invSafety)
   run rejectedChangeThenCodeFixTest = toRejectedChange.then(humanRequestsCodeFix)
-    .then(implementationFixed).then(checkAndRecord(Set())).then(publishFormal)
+    .then(implementationFixed).then(noCoverageRecord).then(checkAndRecord(Set())).then(publishFormal)
     .expect(diagram.state == "PR created" and s.verified == 1 and s.revision == 2 and s.code == 2 and invSafety)
   run rejectedModelCannotVerifyTest = toRejectedChange.then(humanRequestsCodeFix)
-    .then(implementationFixed).then(checkAgainst(2, Set())).fail()
+    .then(implementationFixed).then(noCoverageRecord).then(checkAgainst(2, Set())).fail()
   run rejectedChangeThenNewModelTest = toRejectedChange.then(humanFixesModel).then(toReview).then(approveChange)
     .expect(s.approved == 3 and s.code == 1 and invSafety)
   run rejectedChangeWaitsForPersonTest = toRejectedChange
     .then(any { aiFixesCode, aiProposesModel, resumeFix, retryFinalCheck, checkAndRecord(Set()),
       finishWithoutPr, publishFormal }).fail()
+
+  run noCoveredChangesTest = toMaintenance.then(scanCoveredModels).then(noCoveredModelsLeft).then(finishMaintenance)
+    .then(checkAndRecord(Set())).then(publishFormal)
+    .expect(s.maintenanceCached and not(s.prMaintenanceReport) and invSafety)
+  run repositoryModelsMaintainedBeforeFinalTest = toMaintenance.then(scanCoveredModels)
+    .then(repositoryModelInSync).then(recordRepositorySync).then(repositoryUpdateReady)
+    .then(approveRepositoryUpdate).then(recordRepositorySync).then(noCoveredModelsLeft)
+    .then(writeMaintenanceReport).then(finishMaintenance).then(checkAndRecord(Set())).then(publishFormal)
+    .expect(s.prMaintenanceReport and s.prEvidence == Set() and s.approved == 1 and invSafety)
+  run updatedRepositoryModelNeedsApprovalBeforeSyncTest = toRepositoryDecision.then(recordRepositorySync).fail()
+  run updatedRepositoryModelNeedsApprovalBeforeFinalCheckTest = toRepositoryDecision.then(checkAndRecord(Set())).fail()
+  run rejectedRepositoryUpdateBlocksFinalCheckTest = toRepositoryDecision.then(rejectRepositoryUpdate)
+    .expect(s.approved == 1 and not(s.maintenanceRecorded) and not(s.maintenanceReport) and invSafety)
+    .then(checkAndRecord(Set())).fail()
+  run interruptedRepositoryReviewStartsAgainTest = toRepositoryDecision.then(maintenanceFailed)
+    .then(retryMaintenance).then(scanCoveredModels).then(repositoryUpdateReady)
+    .expect(diagram.state == "Await updated repository model decision" and not(s.maintenanceRecorded) and invSafety)
+  run retryCanReuseMaintainedWorkspaceTest = toMaintenance.then(scanCoveredModels)
+    .then(repositoryModelInSync).then(recordRepositorySync).then(noCoveredModelsLeft)
+    .then(writeMaintenanceReport).then(finishMaintenance).then(finalCheckFailed)
+    .then(retryFinalCheck).then(cachedMaintenance).then(checkAndRecord(Set())).then(publishFormal)
+    .expect(s.prMaintenanceReport and invSafety)
+  run codeFixMaintainsRepositoryModelsAgainTest = toMismatch.then(aiFixesCode).then(implementationFixed)
+    .then(scanCoveredModels).then(repositoryUpdateReady).then(rejectRepositoryUpdate)
+    .expect(s.rounds == 1 and s.list == 1 and s.code == 2 and not(s.published) and invSafety)
+    .then(humanFixesModel).then(toReview).then(approveChange)
+    .expect(diagram.state == "Verify Quint against final behavior" and s.approved == 2 and invSafety)
 }

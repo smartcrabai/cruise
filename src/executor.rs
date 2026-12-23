@@ -18,11 +18,14 @@ use opentelemetry::trace::FutureExt as OtelFutureExt;
 use crate::backend::devin::{self, DevinRunnerConfig, stream_agent as stream_devin_agent};
 use crate::backend::effort::split_thinking_suffix;
 use crate::backend::jcode::{self, JcodeRunnerConfig, stream_agent as stream_jcode_agent};
-use crate::backend::stream::{ChunkOutcome, ChunkReducer, Folded, LineBuffer, StreamChunk};
+use crate::backend::stream::{
+    ChunkOutcome, ChunkReducer, DevinRefusal, Folded, LineBuffer, StreamChunk,
+};
 use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::config::ModelSpec;
 use crate::error::{CruiseError, Result};
+use crate::file_tracker::{Snapshot, take_current_snapshot};
 use crate::model_selection::{
     ModelCandidates, PromptBackend, Sdk, SdkSessionId, resolve_candidates, resolve_entry,
 };
@@ -216,15 +219,49 @@ fn require_isolation(bubblewrap_probe: impl FnOnce() -> bool) -> Result<bool> {
     }
 }
 
+struct PreparedCandidates {
+    runnable: ModelCandidates,
+    permission_rejected: retry::PermissionRejections,
+}
+
+/// The first request feature a command candidate cannot honor, if any.
+fn unsupported_command_feature(
+    req: &PromptRun<'_>,
+    command_alternative: CommandAlternative<'_>,
+) -> Option<&'static str> {
+    if req.tool_policy.has_explicit() {
+        Some("disallowed_tools")
+    } else if !req.mcp_servers.is_empty() {
+        Some("mcp_servers")
+    } else if req.computer_use {
+        Some("computer_use")
+    } else if req.subagent_model.is_some() {
+        Some("subagent_model")
+    } else if req.resume.is_some() || req.on_session_id.is_some() {
+        Some("an SDK conversation")
+    } else if command_alternative.prompt().is_none()
+        && req
+            .tools
+            .iter()
+            .any(|tool| tool.name != crate::sdk_tools::SKIP_STEP_TOOL)
+    {
+        // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback,
+        // so command candidates may ignore it. Other custom tools are required.
+        Some("required SDK tools")
+    } else {
+        None
+    }
+}
+
 /// Validate the chain and return the candidates this request may run.
 ///
 /// A command CLI manages its own tools, so a read-only/edit request skips
-/// command candidates and uses the remaining jcode candidates in order.
+/// command candidates and uses the remaining SDK candidates in order.
 fn runnable_candidates(
     candidates: ModelCandidates,
     req: &PromptRun<'_>,
     command_alternative: CommandAlternative<'_>,
-) -> Result<ModelCandidates> {
+) -> Result<PreparedCandidates> {
     use crate::config::PermissionMode;
     let invalid = |index: usize, feature| {
         CruiseError::InvalidStepConfig(format!(
@@ -242,28 +279,7 @@ fn runnable_candidates(
         match &candidate.backend {
             PromptBackend::Command(_) if skips_command => skipped.push(index + 1),
             PromptBackend::Command(argv) => {
-                let unsupported = if req.tool_policy.has_explicit() {
-                    Some("disallowed_tools")
-                } else if !req.mcp_servers.is_empty() {
-                    Some("mcp_servers")
-                } else if req.computer_use {
-                    Some("computer_use")
-                } else if req.subagent_model.is_some() {
-                    Some("subagent_model")
-                } else if req.resume.is_some() || req.on_session_id.is_some() {
-                    Some("an SDK conversation")
-                } else if command_alternative.prompt().is_none()
-                    && req
-                        .tools
-                        .iter()
-                        .any(|tool| tool.name != crate::sdk_tools::SKIP_STEP_TOOL)
-                {
-                    // `skip_step` has the plain-text NO_CHANGES_INTENTIONAL fallback,
-                    // so command candidates may ignore it. Other custom tools are required.
-                    Some("required SDK tools")
-                } else {
-                    None
-                };
+                let unsupported = unsupported_command_feature(req, command_alternative);
                 if let Some(feature) = unsupported {
                     return Err(invalid(index, feature));
                 }
@@ -288,7 +304,10 @@ fn runnable_candidates(
         }
     }
     if skipped.is_empty() {
-        return Ok(candidates);
+        return Ok(PreparedCandidates {
+            runnable: candidates,
+            permission_rejected: Vec::new(),
+        });
     }
     let numbers = skipped
         .iter()
@@ -310,10 +329,24 @@ fn runnable_candidates(
             "skipping command model candidate(s) {numbers}: command cannot honor {mode} permission"
         ));
     }
-    Ok(candidates
-        .into_iter()
-        .filter(|candidate| !candidate.backend.is_command())
-        .collect())
+    let rejection = if req.permission == PermissionMode::ReadOnly {
+        "command cannot honor read-only permission"
+    } else {
+        "command cannot honor edit permission"
+    };
+    let mut runnable = Vec::new();
+    let mut permission_rejected = Vec::new();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if !candidate.backend.is_command() {
+            runnable.push(candidate);
+        } else if candidate.model.is_some() {
+            permission_rejected.push((index, candidate, rejection));
+        }
+    }
+    Ok(PreparedCandidates {
+        runnable,
+        permission_rejected,
+    })
 }
 
 /// Prompt-execution backend.
@@ -562,8 +595,9 @@ impl Executor {
         let candidates = has_candidate_backends
             .then(|| resolve_candidates(req.model, self.default_backend()))
             .map(|candidates| {
-                let candidates = runnable_candidates(candidates, &req, command_alternative)?;
-                isolatable_candidates(candidates, strict_isolation)
+                let mut candidates = runnable_candidates(candidates, &req, command_alternative)?;
+                candidates.runnable = isolatable_candidates(candidates.runnable, strict_isolation)?;
+                Ok::<_, CruiseError>(candidates)
             })
             .transpose()?;
         if candidates.is_none() && matches!(self, Self::Command { .. }) && req.resume.is_some() {
@@ -589,6 +623,7 @@ impl Executor {
 
         let has_sdk = candidates.as_ref().map_or(self.is_sdk(), |candidates| {
             candidates
+                .runnable
                 .iter()
                 .any(|candidate| !candidate.backend.is_command())
         });
@@ -607,6 +642,7 @@ impl Executor {
             .as_ref()
             .map_or(matches!(self, Self::Jcode), |candidates| {
                 candidates
+                    .runnable
                     .iter()
                     .any(|candidate| candidate.backend.supports_bubblewrap())
             });
@@ -886,12 +922,18 @@ async fn stream_to_outcome(
                 // The backend receives the same token. Keep the receiver alive
                 // until its worker finishes cleanup; dropping it or returning
                 // here would let detached CLI processes outlive this request.
+                let mut limit = None;
                 while let Some(chunk) = rx.recv().await {
-                    if let StreamChunk::Usage(round) = chunk {
-                        usage.add(round);
+                    match chunk {
+                        StreamChunk::Usage(round) => usage.add(round),
+                        StreamChunk::Limit(_) | StreamChunk::PromptLimit(_) | StreamChunk::DevinLimit(..) => {
+                            limit = reducer.step(chunk, &mut |_| {});
+                        }
+                        _ => {}
                     }
                 }
-                return Err(CruiseError::Interrupted);
+                // Preserve a confirmed limit so its cooldown is not lost.
+                break limit.ok_or(CruiseError::Interrupted)?;
             },
             maybe = rx.recv() => match maybe {
                 Some(chunk) => {
@@ -935,7 +977,9 @@ async fn stream_to_outcome(
             }
         }
     };
-    if let Some(cb) = on_delta {
+    if let Some(cb) = on_delta
+        && !cancel_token.is_some_and(CancellationToken::is_cancelled)
+    {
         line_buf.flush(|line| {
             streamed = true;
             cb(line);
@@ -970,11 +1014,7 @@ enum AttemptFailure {
     Limited {
         message: String,
         streamed: bool,
-    },
-    /// A sent Devin prompt refused for a usage limit; see [`Failure::PromptLimited`].
-    PromptLimited {
-        message: String,
-        streamed: bool,
+        replay: LimitReplay,
     },
     Failed {
         message: String,
@@ -990,15 +1030,146 @@ enum AttemptFailure {
     },
 }
 
+#[derive(Clone, Copy)]
+enum LimitReplay {
+    Classified,
+    Blocked(&'static str),
+    LegacyOptIn,
+    EffectFree,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static DEVIN_SCAN_HOOK: Arc<dyn Fn() + Send + Sync>;
+    pub(crate) static DEVIN_TEST_BINARY: std::path::PathBuf;
+}
+
+async fn scan_devin_tree(req: &PromptRun<'_>) -> Result<Option<Snapshot>> {
+    let root = req
+        .working_dir
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    #[cfg(test)]
+    let hook = DEVIN_SCAN_HOOK.try_with(Clone::clone).ok();
+    let scan = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        take_current_snapshot(&root)
+    });
+    tokio::select! {
+        biased;
+        () = maybe_cancelled(req.cancel_token) => Err(CruiseError::Interrupted),
+        result = scan => Ok(result.ok().and_then(std::result::Result::ok)),
+    }
+}
+
+async fn devin_limit_replay(
+    req: &PromptRun<'_>,
+    before: Option<Snapshot>,
+    streamed: bool,
+    refusal: Option<DevinRefusal>,
+    opt_in: bool,
+) -> LimitReplay {
+    if req.resume.is_some() {
+        return LimitReplay::Blocked("resumed session");
+    }
+    if req
+        .cancel_token
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return LimitReplay::Blocked("cancelled");
+    }
+    if streamed {
+        return LimitReplay::Blocked("output/tool activity");
+    }
+    if refusal == Some(DevinRefusal::CleanupFailed) {
+        return LimitReplay::Blocked("session cleanup failed");
+    }
+    let changed = if let Some(before) = before {
+        match scan_devin_tree(req).await {
+            Err(_) => return LimitReplay::Blocked("cancelled"),
+            Ok(after) => after.map(|after| before != after),
+        }
+    } else {
+        None
+    };
+    if req
+        .cancel_token
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return LimitReplay::Blocked("cancelled");
+    }
+    match changed {
+        Some(false) if refusal == Some(DevinRefusal::ZeroEffectReport) => LimitReplay::EffectFree,
+        Some(false) if opt_in => LimitReplay::LegacyOptIn,
+        Some(false) => LimitReplay::Blocked("no zero-effect report"),
+        Some(true) => LimitReplay::Blocked("working tree changed"),
+        None => LimitReplay::Blocked("working tree comparison unavailable"),
+    }
+}
+
+fn limit_reset_notice(message: &str) -> String {
+    retry::parse_usage_reset(message).map_or_else(
+        || "no usable provider reset delay is available".to_owned(),
+        |delay| format!("provider reset in {delay:?}"),
+    )
+}
+
+fn notify_limit_stop(
+    on_notice: Option<&(dyn Fn(&str) + Send + Sync)>,
+    backend: &str,
+    model: Option<&str>,
+    reason: &str,
+    cooling: bool,
+    message: &str,
+) {
+    if let Some(cb) = on_notice {
+        let model = model.unwrap_or("(default)");
+        let cooldown = if cooling {
+            "; cooling down for 30 minutes"
+        } else {
+            ""
+        };
+        let reset = limit_reset_notice(message);
+        cb(&format!(
+            "Warning: {backend} model {model} hit a usage limit; not switching: {reason}{cooldown}; {reset}\n  Error: {message}"
+        ));
+    }
+}
+
+fn notify_candidate_exhaustion(
+    on_notice: Option<&(dyn Fn(&str) + Send + Sync)>,
+    engine: &FallbackEngine,
+    message: &str,
+) {
+    if let Some(cb) = on_notice
+        && let Some(detail) = engine.exhaustion_detail()
+    {
+        cb(&format!(
+            "Warning: all configured models are unavailable: {detail}\n  Last error: {message}"
+        ));
+    }
+}
+
 impl AttemptFailure {
     /// The failure as the engine sees it, plus whether the turn's text reached
     /// the user.
     fn failure(&self) -> (Failure<'_>, bool) {
         match self {
-            AttemptFailure::Limited { message, streamed } => (Failure::Limited(message), *streamed),
-            AttemptFailure::PromptLimited { message, streamed } => {
-                (Failure::PromptLimited(message), *streamed)
-            }
+            AttemptFailure::Limited {
+                message,
+                streamed,
+                replay,
+            } => (
+                match replay {
+                    LimitReplay::LegacyOptIn => Failure::PromptLimited(message),
+                    LimitReplay::EffectFree => Failure::EffectFreeLimit(message),
+                    LimitReplay::Classified | LimitReplay::Blocked(_) => Failure::Limited(message),
+                },
+                *streamed,
+            ),
             AttemptFailure::Failed { message, streamed } => (Failure::Failed(message), *streamed),
             // Nothing was sent, so nothing was streamed.
             AttemptFailure::Unusable { message, .. } => (Failure::Unusable(message), false),
@@ -1010,7 +1181,6 @@ impl AttemptFailure {
     fn message(&self) -> &str {
         match self {
             AttemptFailure::Limited { message, .. }
-            | AttemptFailure::PromptLimited { message, .. }
             | AttemptFailure::Failed { message, .. }
             | AttemptFailure::Unusable { message, .. }
             | AttemptFailure::Unstarted { message, .. } => message,
@@ -1020,9 +1190,9 @@ impl AttemptFailure {
     /// The error to surface once the engine gives up.
     fn into_error(self) -> CruiseError {
         match self {
-            AttemptFailure::Limited { message, .. }
-            | AttemptFailure::PromptLimited { message, .. }
-            | AttemptFailure::Failed { message, .. } => CruiseError::CommandError(message),
+            AttemptFailure::Limited { message, .. } | AttemptFailure::Failed { message, .. } => {
+                CruiseError::CommandError(message)
+            }
             AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
                 error
             }
@@ -1035,9 +1205,7 @@ impl AttemptFailure {
             AttemptFailure::Unusable { error, .. } | AttemptFailure::Unstarted { error, .. } => {
                 error.telemetry_type()
             }
-            AttemptFailure::Limited { .. }
-            | AttemptFailure::PromptLimited { .. }
-            | AttemptFailure::Failed { .. } => "command_error",
+            AttemptFailure::Limited { .. } | AttemptFailure::Failed { .. } => "command_error",
         }
     }
 }
@@ -1081,7 +1249,21 @@ async fn run_with_candidates(
     )
         -> std::result::Result<std::sync::mpsc::Receiver<StreamChunk>, PromptAttemptError>,
 ) -> Result<(PromptOutcome, bool)> {
-    run_with_candidates_inner(req, base, policy, candidates, command_prompt, false, start).await
+    let candidates = candidates.map(|runnable| PreparedCandidates {
+        runnable,
+        permission_rejected: Vec::new(),
+    });
+    let mut start = start;
+    run_with_candidates_inner(
+        req,
+        base,
+        policy,
+        candidates,
+        command_prompt,
+        false,
+        |sdk, model, _| start(sdk, model),
+    )
+    .await
 }
 
 #[expect(
@@ -1092,12 +1274,13 @@ async fn run_with_candidates_inner(
     req: &PromptRun<'_>,
     base: PromptBackend,
     policy: Option<Arc<RetryPolicy>>,
-    candidates: Option<ModelCandidates>,
+    candidates: Option<PreparedCandidates>,
     command_prompt: Option<&str>,
     strict_isolation: bool,
     mut start: impl FnMut(
         Sdk,
         Option<&str>,
+        Option<String>,
     ) -> std::result::Result<
         std::sync::mpsc::Receiver<StreamChunk>,
         PromptAttemptError,
@@ -1106,9 +1289,15 @@ async fn run_with_candidates_inner(
     let explicit_backends = candidates.is_some();
     let availability = crate::model_selection::availability(req.model, base.clone())?;
     let on_delta = req.stream.and_then(|s| s.on_stdout);
-    let candidates = candidates.unwrap_or_else(|| resolve_candidates(req.model, base.clone()));
-    // Mixed chains (a command or Devin candidate) switch only on positive
-    // evidence that the previous attempt never sent its prompt.
+    let PreparedCandidates {
+        runnable: candidates,
+        permission_rejected,
+    } = candidates.unwrap_or_else(|| PreparedCandidates {
+        runnable: resolve_candidates(req.model, base.clone()),
+        permission_rejected: Vec::new(),
+    });
+    // Mixed chains (a command or Devin candidate) require typed replay
+    // evidence, not a retry classification based on error text alone.
     let typed_replay = candidates
         .iter()
         .any(|candidate| candidate.backend != Sdk::Jcode.into());
@@ -1124,21 +1313,23 @@ async fn run_with_candidates_inner(
         req.max_retries,
         explicit_backends,
     );
+    engine.set_permission_rejections(permission_rejected);
     let mut model_reported = false;
     let startup_reason = engine.startup_reason().cloned();
     if engine.startup_blocked() {
-        if strict_isolation {
-            return Err(no_isolatable_candidate_error());
+        let mut message = "all configured models are unavailable".to_owned();
+        if let Some(detail) = engine.exhaustion_detail() {
+            message.push_str(": ");
+            message.push_str(&detail);
         }
-        let message = match &startup_reason {
-            Some(Unavailable::TimeWindow(window)) => format!(
-                "all configured models are unavailable: '{}' is disabled during `{window}` and no other candidate is usable (remaining candidates are disabled or cooling down)",
-                engine.model().unwrap_or_default()
-            ),
-            _ => "all configured models are unavailable (candidates are disabled or cooling down)"
-                .to_owned(),
-        };
-        return Err(CruiseError::Other(message));
+        if let Some(cb) = req.on_notice {
+            cb(&format!("Warning: {message}"));
+        }
+        return Err(if strict_isolation {
+            no_isolatable_candidate_error()
+        } else {
+            CruiseError::Other(message)
+        });
     }
     let mut startup_switch = engine.take_startup_switch();
     if let Some((from, to)) = &startup_switch
@@ -1147,15 +1338,20 @@ async fn run_with_candidates_inner(
         let transition = transition_notice(&primary.backend, Some(from), engine.backend(), to);
         let reason = match &startup_reason {
             Some(Unavailable::TimeWindow(window)) => format!("disabled during `{window}`"),
-            _ => "still cooling down from an earlier failure".to_owned(),
+            Some(Unavailable::CoolingDown(remaining)) => format!(
+                "still cooling down from an earlier failure, {}s remaining",
+                remaining
+                    .as_secs()
+                    .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+            ),
+            None => "unusable".to_owned(),
         };
         cb(&format!("Warning: Fallback: {transition} ({reason})"));
     }
 
     let mut attempt_number = 0;
-    // Set once a sent Devin prompt was refused for a usage limit: its effects
-    // are uncertain, so every later terminal error of this run keeps the
-    // replay protection the barrier would have applied.
+    // A legacy opt-in refusal has uncertain effects, so later terminal errors
+    // must retain replay protection even if the final attempt never started.
     let mut sent_prompt_refused = false;
     loop {
         if req
@@ -1203,7 +1399,22 @@ async fn run_with_candidates_inner(
                 }
                 PromptBackend::Sdk(sdk) => *sdk,
             };
-            let rx_std = match start(sdk, model.as_deref()) {
+            let snapshot = if sdk == Sdk::Devin {
+                scan_devin_tree(req).await?
+            } else {
+                None
+            };
+            let cooldown_model = if sdk == Sdk::Devin
+                && engine.cooldown_applies(retry::RetryClass::RateLimit, model.as_deref())
+            {
+                model.clone()
+            } else {
+                None
+            };
+            if req.cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CruiseError::Interrupted);
+            }
+            let rx_std = match start(sdk, model.as_deref(), cooldown_model) {
                 Ok(rx_std) => rx_std,
                 Err(PromptAttemptError::Safe(error)) if req.resume.is_none() => {
                     return Ok(AttemptCompletion::Retry(AttemptFailure::Unstarted { message: error.to_string(), error }));
@@ -1237,7 +1448,9 @@ async fn run_with_candidates_inner(
             )
             .await?;
             let streamed = folded.streamed;
-            // The SDK cannot prove absence of effects after prompt submission.
+            // Unless Devin supplies separate proof, do not replay a sent
+            // prompt in a typed chain or a resumed session.
+            let cancelled = req.cancel_token.is_some_and(CancellationToken::is_cancelled);
             let retry_barrier = folded.retry_barrier || req.resume.is_some() || typed_replay;
             match folded.outcome {
                 ChunkOutcome::Done {
@@ -1258,21 +1471,32 @@ async fn run_with_candidates_inner(
                     "{label} stream closed before completion"
                 ))),
                 ChunkOutcome::Limited { message, .. } => {
-                    let failed = AttemptFailure::Limited { message, streamed };
-                    Ok(if retry_barrier {
-                        AttemptCompletion::Barrier(failed)
+                    Ok(if retry_barrier || cancelled {
+                        let reason = if req.resume.is_some() {
+                            "resumed session"
+                        } else if cancelled {
+                            "cancelled"
+                        } else if sdk == Sdk::Devin || streamed {
+                            "output/tool activity"
+                        } else {
+                            "no zero-effect report"
+                        };
+                        AttemptCompletion::Barrier(AttemptFailure::Limited {
+                            message, streamed, replay: LimitReplay::Blocked(reason),
+                        })
                     } else {
-                        AttemptCompletion::Retry(failed)
+                        AttemptCompletion::Retry(AttemptFailure::Limited {
+                            message, streamed, replay: LimitReplay::Classified,
+                        })
                     })
                 }
-                ChunkOutcome::PromptLimited(message) => {
-                    let failed = AttemptFailure::PromptLimited { message, streamed };
-                    // Opt-in only: the prompt was sent, so this crosses the
-                    // replay barrier knowingly and never for a resumed turn.
-                    Ok(if engine.resends_after_prompt_limit() && req.resume.is_none() {
-                        AttemptCompletion::Retry(failed)
-                    } else {
-                        AttemptCompletion::Barrier(failed)
+                ChunkOutcome::DevinLimited(message, refusal) => {
+                    let replay = devin_limit_replay(req, snapshot, streamed, refusal,
+                        engine.resends_after_prompt_limit()).await;
+                    let failed = AttemptFailure::Limited { message, streamed, replay };
+                    Ok(match replay {
+                        LimitReplay::LegacyOptIn | LimitReplay::EffectFree => AttemptCompletion::Retry(failed),
+                        _ => AttemptCompletion::Barrier(failed),
                     })
                 }
                 ChunkOutcome::Unstarted(message)
@@ -1300,12 +1524,8 @@ async fn run_with_candidates_inner(
             Ok(AttemptCompletion::Done(_)) => Some("success"),
             Ok(AttemptCompletion::Retry(AttemptFailure::Unusable { .. })) => None,
             Ok(
-                AttemptCompletion::Retry(
-                    AttemptFailure::Limited { .. } | AttemptFailure::PromptLimited { .. },
-                )
-                | AttemptCompletion::Barrier(
-                    AttemptFailure::Limited { .. } | AttemptFailure::PromptLimited { .. },
-                ),
+                AttemptCompletion::Retry(AttemptFailure::Limited { .. })
+                | AttemptCompletion::Barrier(AttemptFailure::Limited { .. }),
             ) => Some("limited"),
             Err(CruiseError::Interrupted) => Some("interrupted"),
             Ok(_) | Err(_) => Some("error"),
@@ -1343,9 +1563,43 @@ async fn run_with_candidates_inner(
             }
             Ok(AttemptCompletion::Barrier(failed)) => {
                 let (failure, _) = failed.failure();
-                let error_type = engine
-                    .classify_failure(failure)
-                    .map_or_else(|| failed.error_type(), retry::RetryClass::telemetry_type);
+                let class = engine.classify_failure(failure);
+                if let AttemptFailure::Limited {
+                    replay: LimitReplay::Blocked(reason),
+                    ..
+                } = &failed
+                {
+                    if let Some(class) = class {
+                        let cooling = if backend == Sdk::Devin.into() {
+                            engine.cooldown_applies(class, model.as_deref())
+                        } else {
+                            engine.cool_down(class)
+                        };
+                        notify_limit_stop(
+                            req.on_notice,
+                            label,
+                            model.as_deref(),
+                            reason,
+                            cooling,
+                            failed.message(),
+                        );
+                    }
+                    // A confirmed Devin refusal keeps its original error and
+                    // replay barrier even if cancellation invalidated proof.
+                    // Cancellation before a limit or during a retry is still
+                    // reported as Interrupted.
+                    if backend != Sdk::Devin.into()
+                        && req
+                            .cancel_token
+                            .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        attempt.finish("interrupted");
+                        return Err(CruiseError::Interrupted);
+                    }
+                    notify_candidate_exhaustion(req.on_notice, &engine, failed.message());
+                }
+                let error_type =
+                    class.map_or_else(|| failed.error_type(), retry::RetryClass::telemetry_type);
                 attempt.set_error_type(error_type);
                 attempt.finish("error");
                 let error = failed.into_error();
@@ -1356,7 +1610,13 @@ async fn run_with_candidates_inner(
                 });
             }
             Ok(AttemptCompletion::Retry(failed)) => {
-                sent_prompt_refused |= matches!(failed, AttemptFailure::PromptLimited { .. });
+                sent_prompt_refused |= matches!(
+                    failed,
+                    AttemptFailure::Limited {
+                        replay: LimitReplay::LegacyOptIn,
+                        ..
+                    }
+                );
                 failed
             }
         };
@@ -1403,21 +1663,35 @@ async fn run_with_candidates_inner(
         let delay = match action {
             RetryAction::GiveUp => {
                 // A refused Devin prompt was already sent, so its error keeps
-                // the replay protection the barrier would have applied.
-                let prompt_sent =
-                    sent_prompt_refused || matches!(failed, AttemptFailure::PromptLimited { .. });
-                let error = failed.into_error();
-                if strict_isolation
+                // replay protection only if its effects were uncertain.
+                if matches!(
+                    failure,
+                    Failure::PromptLimited(_) | Failure::EffectFreeLimit(_)
+                ) {
+                    let cooling = retry_class
+                        .is_some_and(|class| engine.cooldown_applies(class, model.as_deref()));
+                    notify_limit_stop(
+                        req.on_notice,
+                        label,
+                        model.as_deref(),
+                        engine.limit_stop_reason(failure),
+                        cooling,
+                        failed.message(),
+                    );
+                }
+                notify_candidate_exhaustion(req.on_notice, &engine, failed.message());
+                let error = if strict_isolation
                     && matches!(
                         retry_class,
                         Some(
                             retry::RetryClass::ModelUnusable | retry::RetryClass::LaunchUnavailable
                         )
-                    )
-                {
-                    return Err(no_isolatable_candidate_error());
-                }
-                return Err(if prompt_sent {
+                    ) {
+                    no_isolatable_candidate_error()
+                } else {
+                    failed.into_error()
+                };
+                return Err(if sent_prompt_refused {
                     error.forbid_prompt_replay()
                 } else {
                     error
@@ -1433,6 +1707,27 @@ async fn run_with_candidates_inner(
                 if let Some(cb) = req.on_notice {
                     let transition =
                         transition_notice(&backend, from.as_deref(), engine.backend(), &to);
+                    let detail = if matches!(failed, AttemptFailure::Limited { .. }) {
+                        let reset = limit_reset_notice(failed.message());
+                        let cooldown = if retry_class
+                            .is_some_and(|class| engine.cooldown_applies(class, from.as_deref()))
+                        {
+                            format!(
+                                "; {} excluded for 30 minutes",
+                                from.as_deref().unwrap_or_default()
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let replay_reason = match failure {
+                            Failure::EffectFreeLimit(_) => "; effect-free refusal",
+                            Failure::PromptLimited(_) => "; legacy opt-in for an unproven refusal",
+                            _ => "",
+                        };
+                        format!("{detail}{replay_reason}; {reset}{cooldown}")
+                    } else {
+                        detail
+                    };
                     cb(&format!(
                         "Warning: Fallback: {transition} ({detail}, attempt {attempt}/{of})\n  Error: {}",
                         failed.message(),
@@ -1450,11 +1745,24 @@ async fn run_with_candidates_inner(
                 of,
             } => {
                 if let Some(cb) = req.on_notice {
-                    cb(&format!(
-                        "{} detected. Retrying in {:.1}s... ({attempt}/{of})",
-                        class.label(),
-                        delay.as_secs_f64(),
-                    ));
+                    if matches!(failure, Failure::EffectFreeLimit(_)) {
+                        let cooldown = if engine.cooldown_applies(class, model.as_deref()) {
+                            "; cooling down for 30 minutes from refusal"
+                        } else {
+                            ""
+                        };
+                        let model = model.as_deref().unwrap_or("(default)");
+                        cb(&format!(
+                            "Effect-free usage limit for {label} model {model}. Retrying in {delay:?} after provider reset ({attempt}/{of}){cooldown}\n  Error: {}",
+                            failed.message(),
+                        ));
+                    } else {
+                        cb(&format!(
+                            "{} detected. Retrying in {:.1}s... ({attempt}/{of})",
+                            class.label(),
+                            delay.as_secs_f64(),
+                        ));
+                    }
                 }
                 delay
             }
@@ -1481,7 +1789,7 @@ async fn run_sdk(
     req: PromptRun<'_>,
     sandbox_access: crate::backend::jcode::SandboxAccess,
     base: PromptBackend,
-    candidates: Option<ModelCandidates>,
+    candidates: Option<PreparedCandidates>,
     command_prompt: Option<&str>,
     strict_isolation: bool,
 ) -> Result<(PromptOutcome, bool)> {
@@ -1499,14 +1807,15 @@ async fn run_sdk(
     let subagent = req
         .subagent_model
         .map(|entry| resolve_entry(entry, Sdk::Jcode));
-    run_with_candidates_inner(
+    // Boxed: the retry state machine is large and `run_sdk` is nested in many futures.
+    Box::pin(run_with_candidates_inner(
         &req,
         base,
         retry::active_policy(),
         candidates,
         command_prompt,
         strict_isolation,
-        |sdk, model_ref| {
+        |sdk, model_ref, cooldown_model| {
             if sandbox_access.require_bubblewrap
                 && req
                     .cancel_token
@@ -1526,6 +1835,7 @@ async fn run_sdk(
                 return stream_devin_agent(
                     build_devin_config(&req, model_ref)?,
                     req.prompt.to_string(),
+                    cooldown_model,
                 );
             }
             let subagent_model = subagent
@@ -1543,7 +1853,7 @@ async fn run_sdk(
                 req.prompt.to_string(),
             )
         },
-    )
+    ))
     .await
 }
 
@@ -1590,13 +1900,20 @@ fn build_devin_config(
     if let Some(model) = &model {
         devin::validate_model(model).map_err(stop)?;
     }
+    let resolve = || {
+        devin::resolve_binary(path.as_deref(), Some(&cwd)).map_err(|error| match error {
+            devin::ResolveError::NotFound(error) => PromptAttemptError::Safe(error),
+            devin::ResolveError::Invalid(error) => stop(error),
+        })
+    };
+    #[cfg(test)]
+    let binary = DEVIN_TEST_BINARY
+        .try_with(Clone::clone)
+        .map_or_else(|_| resolve(), Ok)?;
+    #[cfg(not(test))]
+    let binary = resolve()?;
     Ok(DevinRunnerConfig {
-        binary: devin::resolve_binary(path.as_deref(), Some(&cwd)).map_err(
-            |error| match error {
-                devin::ResolveError::NotFound(error) => PromptAttemptError::Safe(error),
-                devin::ResolveError::Invalid(error) => stop(error),
-            },
-        )?,
+        binary,
         model,
         cwd,
         env: req.env.clone(),
@@ -3311,7 +3628,11 @@ mod tests {
                 .contains("all configured models are unavailable"),
             "unexpected error: {error}"
         );
-        assert_eq!(recorded(&notices), [] as [String; 0]);
+        let notices = recorded(&notices);
+        assert!(!notices.iter().any(|notice| notice.starts_with("Model:")));
+        assert!(notices.iter().any(|notice| {
+            notice.contains(primary) && notice.contains(spare) && notice.contains("remaining")
+        }));
     }
 
     #[tokio::test]
@@ -3894,7 +4215,14 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("after retryable failures"), "{error}");
-        assert_eq!(recorded(&notices), [] as [String; 0]);
+        let notices = recorded(&notices);
+        assert!(!notices.iter().any(|notice| notice.starts_with("Model:")));
+        assert!(notices.iter().any(|notice| {
+            notice.contains(primary)
+                && notice.contains(spare)
+                && notice.contains("remaining")
+                && notice.contains("00:00-24:00")
+        }));
     }
 
     #[tokio::test]

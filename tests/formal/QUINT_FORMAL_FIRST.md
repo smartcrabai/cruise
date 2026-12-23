@@ -44,6 +44,11 @@ the same round and list. Only these human actions renew the rounds:
 
 Choosing "fix the model" does not renew them by itself; approving the result does.
 
+**Repository models first.** Each final check, also after a fix or an approved change,
+starts at `Resolve repository maintenance`: covered repository models are brought back in
+line before the comparison. The diagram leaves these steps out. A rejected or failed
+update blocks the check without using a fix round.
+
 **Pauses instead of dead ends.** Both pauses publish nothing, keep the code and the
 newest list, survive a restart and wait for a person. The AI cannot leave them.
 
@@ -81,7 +86,7 @@ bash scripts/setup_formal.sh
 bash scripts/check_quint_formal_first.sh
 ```
 
-The existing CI step runs this script: typecheck, 37 witnesses, 1,000 seeded
+The existing CI step runs this script: typecheck, 45 witnesses, 1,000 seeded
 executions of up to 16 transitions, and a PNG drawn from the witnesses.
 `manager_quint_file.qnt` imports this model, so also run
 `bash scripts/check_manager_specs.sh` after changing it.

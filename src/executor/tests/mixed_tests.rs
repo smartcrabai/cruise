@@ -2,6 +2,10 @@ use super::*;
 use serde_json::json;
 
 #[cfg(unix)]
+#[path = "mixed_tests/devin_refusal.rs"]
+mod devin_refusal;
+
+#[cfg(unix)]
 #[tokio::test]
 async fn mixed_safe_sdk_failure_uses_same_named_command_model_and_stdin() {
     let spec = disabled_window_spec(json!([
@@ -45,22 +49,29 @@ async fn mixed_safe_sdk_failure_uses_same_named_command_model_and_stdin() {
 #[tokio::test]
 async fn mixed_sdk_stream_outcomes_do_not_dispatch_command() {
     let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
-    let spec = disabled_window_spec(json!([
-        "test-mixed-stream/sdk", {"model": "external", "command": ["/bin/sh", "-c", "echo bad >> invoked"]}
-    ]));
     let env = HashMap::new();
-    let mut req = base_req(&env);
-    req.model = Some(&spec);
-    req.working_dir = Some(temp.path());
-    req.max_retries = 2;
-    for chunks in [
+    for (case, chunks) in [
         vec![limit_chunk()],
         vec![StreamChunk::Delta("partial".into()), limit_chunk()],
         vec![StreamChunk::RetryBarrier, limit_chunk()],
         vec![StreamChunk::Error("HTTP 401 Unauthorized".into())],
         vec![StreamChunk::Error("SDK transport disconnected".into())],
         vec![],
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each request exercises a different outcome, not startup cooldown.
+        let spec = disabled_window_spec(json!([
+            format!("test-mixed-stream/sdk-{case}"),
+            {"model": "external", "command": ["/bin/sh", "-c", "echo bad >> invoked"]}
+        ]));
+        let req = PromptRun {
+            model: Some(&spec),
+            working_dir: Some(temp.path()),
+            max_retries: 2,
+            ..base_req(&env)
+        };
         let mut chunks = Some(chunks);
         let result = run_with_candidates(
             &req,
@@ -81,6 +92,299 @@ async fn mixed_sdk_stream_outcomes_do_not_dispatch_command() {
         assert!(
             !temp.path().join("invoked").exists(),
             "command received SDK prompt after uncertain outcome"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_jcode_post_send_client_error_does_not_dispatch_command() {
+    // A Jcode error after the prompt was sent carries no proof that nothing
+    // ran (tool calls emit no replay barrier), whatever its wording says.
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let env = HashMap::new();
+    for (case, detail) in [
+        "HTTP 400 Bad Request: context length exceeded",
+        "Copilot API error (HTTP 400 Bad Request): unsupported_api_for_model",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let spec = disabled_window_spec(json!([
+            {"model": format!("test-mixed-reroute/sdk-{case}"), "sdk": "jcode"},
+            {"model": "external", "command": ["/bin/sh", "-c", "echo bad >> invoked"]}
+        ]));
+        let req = PromptRun {
+            model: Some(&spec),
+            working_dir: Some(temp.path()),
+            max_retries: 2,
+            ..base_req(&env)
+        };
+        let mut attempted = Some(detail);
+        let result = run_with_candidates(
+            &req,
+            Sdk::Jcode.into(),
+            Some(fast_policy(&[])),
+            Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+            None,
+            |_, _| {
+                Ok(canned(vec![StreamChunk::Error(
+                    attempted
+                        .take()
+                        .unwrap_or_else(|| panic!("SDK prompt was replayed"))
+                        .into(),
+                )]))
+            },
+        )
+        .await;
+        assert!(result.is_err(), "{detail}");
+        assert!(!temp.path().join("invoked").exists(), "{detail}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_jcode_usage_limit_blocks_replay_and_cools_down_for_the_next_run() {
+    let primary = "test-mixed-jcode-limit/primary";
+    let spare = "test-mixed-jcode-limit/command";
+    let detail = "HTTP 429 Too Many Requests: mixed Jcode fixture quota";
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let marker = temp.path().join("invoked");
+    let spec = disabled_window_spec(json!([
+        {"model": primary, "sdk": "jcode"},
+        {"model": spare, "command": ["/bin/sh", "-c", "printf x >> invoked; /bin/cat"]}
+    ]));
+    let env = HashMap::new();
+    let notices = recorder();
+    let on_notice = |message: &str| record(&notices, message);
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+    req.max_retries = 2;
+    req.on_notice = Some(&on_notice);
+    // No explicit RetryBarrier chunk: the mixed chain must treat a typed
+    // Jcode limit as an uncertain result on its own.
+    let mut reply = Some(canned(vec![StreamChunk::Limit(LimitError {
+        provider: "jcode".into(),
+        detail: detail.into(),
+    })]));
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| {
+            Ok(reply
+                .take()
+                .unwrap_or_else(|| panic!("Jcode prompt was replayed")))
+        },
+    )
+    .await
+    else {
+        panic!("an uncertain Jcode limit must not dispatch the command");
+    };
+    assert!(error.prompt_replay_blocked(), "{error}");
+    assert!(!crate::auto_requeue::is_eligible_error(&error));
+    assert!(error.to_string().contains(detail), "{error}");
+    assert!(!marker.exists(), "the refused prompt reached the command");
+    let first_notices = recorded(&notices);
+    assert!(
+        first_notices.iter().any(|notice| {
+            notice.contains(primary)
+                && notice.contains("not switching")
+                && notice.contains("no zero-effect report")
+                && notice.contains("30 minutes")
+                && notice.contains(detail)
+        }),
+        "missing stop and cooldown notice: {first_notices:?}"
+    );
+
+    // A new request and policy in the same process must see the cooldown.
+    // The shell records a real invocation and echoes only the new prompt.
+    let later_notices = recorder();
+    let on_later_notice = |message: &str| record(&later_notices, message);
+    let mut later = base_req(&env);
+    later.model = Some(&spec);
+    later.working_dir = Some(temp.path());
+    later.prompt = "a separate prompt after the rate limit";
+    later.on_notice = Some(&on_later_notice);
+    let (outcome, command) = run_with_candidates(
+        &later,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, _| panic!("a new run dispatched the cooling Jcode model"),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert!(command);
+    assert_eq!(outcome.result.output, later.prompt);
+    assert_eq!(std::fs::read(&marker).unwrap_or_default().as_slice(), b"x");
+    let later_notices = recorded(&later_notices);
+    assert!(
+        later_notices.iter().any(|notice| {
+            notice.contains(primary) && notice.contains(spare) && notice.contains("cooling down")
+        }),
+        "missing startup cooldown notice: {later_notices:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_exhaustion_reports_unusable_windowed_and_cooling_candidates() {
+    let cooling = "test-mixed-diagnostics/cooling";
+    let windowed = "test-mixed-diagnostics/windowed";
+    let unavailable = "test-mixed-diagnostics/launch-unavailable";
+    let env = HashMap::new();
+    let mut seed = base_req(&env);
+    seed.model = fixture_model(Some(cooling));
+    // Seed via the existing Jcode-only limit path, independently of the
+    // mixed barrier behavior exercised above.
+    assert!(
+        run_with_fallback(&seed, "jcode", Some(fast_policy(&[])), |_| {
+            Ok(canned(vec![limit_chunk()]))
+        })
+        .await
+        .is_err()
+    );
+
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let spec = disabled_window_spec(json!([
+        {"model": unavailable, "sdk": "jcode"},
+        {"model": windowed, "command": ["/bin/sh", "-c", "touch invoked"], "disabled_during": ["00:00-24:00"]},
+        {"model": cooling, "sdk": "jcode"}
+    ]));
+    let notices = recorder();
+    let on_notice = |message: &str| record(&notices, message);
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.working_dir = Some(temp.path());
+    req.max_retries = 1;
+    req.on_notice = Some(&on_notice);
+    let original_error = "fixture backend launch temporarily unavailable";
+    let Err(error) = run_with_candidates(
+        &req,
+        Sdk::Jcode.into(),
+        Some(fast_policy(&[])),
+        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        None,
+        |_, model| {
+            assert_eq!(model, Some(unavailable), "unexpected backend launch");
+            // ENOENT from a missing command is not a typed safe launch failure.
+            Err(PromptAttemptError::Safe(CruiseError::ProcessSpawnError(
+                original_error.into(),
+            )))
+        },
+    )
+    .await
+    else {
+        panic!("all three candidates are unavailable");
+    };
+    assert!(!temp.path().join("invoked").exists());
+    assert!(error.to_string().contains(original_error), "{error}");
+    let mut diagnostics = recorded(&notices);
+    diagnostics.push(error.to_string());
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            let diagnostic = diagnostic.to_ascii_lowercase();
+            [
+                unavailable,
+                windowed,
+                cooling,
+                "00:00-24:00",
+                original_error,
+            ]
+            .iter()
+            .all(|fragment| diagnostic.contains(fragment))
+                && (diagnostic.contains("cooldown") || diagnostic.contains("cooling down"))
+                && diagnostic.contains("unusable")
+        }),
+        "missing candidate reasons or original error: {diagnostics:?}"
+    );
+}
+
+#[tokio::test]
+async fn all_cooling_startup_error_names_each_candidate_with_remaining_cooldown() {
+    let primary = "test-startup-cooldown-diagnostics/primary";
+    let spare = "test-startup-cooldown-diagnostics/spare";
+    let env = HashMap::new();
+    for model in [primary, spare] {
+        let mut seed = base_req(&env);
+        seed.model = fixture_model(Some(model));
+        let Err(error) = run_with_fallback(&seed, "jcode", Some(fast_policy(&[])), |started| {
+            assert_eq!(started, Some(model));
+            Ok(canned(vec![limit_chunk()]))
+        })
+        .await
+        else {
+            panic!("the usage-limit seed must fail for {model}");
+        };
+        assert!(error.to_string().contains("429"), "{error}");
+    }
+
+    let spec = disabled_window_spec(json!([primary, spare]));
+    let notices = recorder();
+    let on_notice = |message: &str| record(&notices, message);
+    let mut req = base_req(&env);
+    req.model = Some(&spec);
+    req.on_notice = Some(&on_notice);
+    let Err(error) = run_with_fallback(&req, "jcode", Some(fast_policy(&[])), |_| {
+        panic!("a fully cooling chain must not start a backend")
+    })
+    .await
+    else {
+        panic!("startup must fail when every candidate is cooling");
+    };
+    assert!(
+        !recorded(&notices)
+            .iter()
+            .any(|notice| notice.starts_with("Model:"))
+    );
+    assert!(
+        !error.prompt_replay_blocked(),
+        "no prompt was sent: {error}"
+    );
+    let diagnostic = error.to_string();
+    for (model, other) in [(primary, spare), (spare, primary)] {
+        let (_, entry) = diagnostic
+            .split_once(model)
+            .unwrap_or_else(|| panic!("missing {model} in startup error: {diagnostic}"));
+        let entry = entry.split_once(other).map_or(entry, |(entry, _)| entry);
+        let entry = entry.to_ascii_lowercase();
+        assert!(
+            entry.contains("cool"),
+            "no cooldown reason for {model}: {diagnostic}"
+        );
+        // Accept a compact duration (29m) or a spelled-out duration (29 minutes).
+        let tokens: Vec<_> = entry
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.')
+            .filter(|word| !word.is_empty())
+            .collect();
+        assert!(
+            tokens.iter().enumerate().any(|(i, token)| {
+                let unit = token.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+                let amount = &token[..token.len() - unit.len()];
+                let unit = if unit.is_empty() {
+                    tokens.get(i + 1).copied().unwrap_or_default()
+                } else {
+                    unit
+                };
+                amount.parse::<f64>().is_ok_and(|value| value > 0.0)
+                    && matches!(
+                        unit,
+                        "m" | "min"
+                            | "minute"
+                            | "minutes"
+                            | "s"
+                            | "sec"
+                            | "second"
+                            | "seconds"
+                            | "ms"
+                    )
+            }),
+            "no remaining cooldown duration for {model}: {diagnostic}"
         );
     }
 }
@@ -209,6 +513,7 @@ fn restricted_permission_skips_command_candidates_in_order() {
         )
         .unwrap_or_else(|error| panic!("{permission:?}: {error}"));
         let models = candidates
+            .runnable
             .iter()
             .map(|candidate| (candidate.backend.is_command(), candidate.model.as_deref()))
             .collect::<Vec<_>>();
@@ -243,7 +548,10 @@ async fn restricted_permission_never_starts_a_leading_command_candidate() {
         let Err(error) = Executor::Jcode.run(req).await else {
             panic!("{permission:?}: a window-blocked jcode candidate cannot run");
         };
-        assert!(!error.to_string().contains("cannot honor"), "{error}");
+        assert!(
+            error.to_string().contains("cannot honor"),
+            "startup error must name the permission-skipped command: {error}"
+        );
         assert!(!temp.path().join("invoked").exists());
     }
 }
@@ -624,10 +932,13 @@ async fn strict_safe_sdk_refusal_stops_as_no_isolatable_candidate() {
         &req,
         Sdk::Jcode.into(),
         Some(fast_policy(&[])),
-        Some(candidates),
+        Some(PreparedCandidates {
+            runnable: candidates,
+            permission_rejected: Vec::new(),
+        }),
         None,
         true,
-        |_, _| {
+        |_, _, _| {
             Err(PromptAttemptError::Safe(CruiseError::IoError(
                 std::io::Error::from(std::io::ErrorKind::WouldBlock),
             )))
@@ -663,10 +974,13 @@ async fn strict_isolation_init_failure_stops_without_switching_candidates() {
         &req,
         Sdk::Jcode.into(),
         Some(fast_policy(&[])),
-        Some(resolve_candidates(Some(&spec), Sdk::Jcode)),
+        Some(PreparedCandidates {
+            runnable: resolve_candidates(Some(&spec), Sdk::Jcode),
+            permission_rejected: Vec::new(),
+        }),
         None,
         true,
-        |_, _| {
+        |_, _, _| {
             starts += 1;
             Ok(canned(vec![
                 StreamChunk::RetryBarrier,
