@@ -333,6 +333,28 @@ Review 会修复已确认的缺陷；当 review 轮次更改了文件时，会�
 
 WebUI 的 Directory 来源提供 **Exec** 按钮；对于 `force_exec` workflow，**Execute** 会替代 **Create & plan**。两者都在指定的、已存在的绝对路径工作目录中直接执行。与 CLI 的退出方式不同，WebUI exec 会拒绝图片附件和 `#N` issue 输入，而不会悄悄转为规划；需要使用这些输入或为 `force_exec` workflow 规划时，请使用 **Create draft**。Repository 来源不会执行 exec。
 
+<a id="cruise-trust"></a>
+## `cruise trust`
+
+```
+cruise trust [PATH]...          # 信任目录（默认：git 根目录，否则为当前目录）
+cruise trust --untrust [PATH]   # 取消信任；不会停止正在运行的进程
+cruise trust --show             # 当前目录及其父目录的状态
+cruise trust --list             # 所有记录
+```
+
+AI 工具会从启动目录读取设置。当目录中存在以下文件时，在你信任该目录之前，Cruise 不会启动任何 workflow 或 backend 进程（包括 command step）：`.mcp.json`, `.jcode/mcp.json`, `.jcode/config.toml`, `.claude.json`, `.claude/mcp.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.codex/config.toml`, `.github/mcp.json`, `.windsurf/mcp_config.json`, `.windsurf/hooks.json`, `.devin/config.json`, `.devin/config.local.json`, `.devin/mcp_config.json`, `.devin/mcp_config.local.json`, `.devin/hooks.json`, `.devin/hooks.v1.json`。只检查文件是否存在。检查范围是从 git 根目录到工作目录的每一层（仓库之外只检查工作目录）；直接位于主目录下的文件会被忽略。
+
+这将信任此目录下的所有仓库。以后内容变更、切换分支或检出 fork 的 PR 时不再确认。如果你检出他人可写入的分支或 fork PR，其中的 AI 设置会在你的机器上运行。
+
+- 记录以解析后的路径和文件系统标识指向目录，因此移动或重建的目录需要重新信任，指向受信任目录树之外的 symlink 不受信任。仅当 main checkout 反向链接到 linked worktree 时，该 worktree 才继承信任。
+- 记录保存在 `$XDG_STATE_HOME/cruise/trust.json`（默认 `~/.local/state/cruise/`），仅本人可读。文件损坏、是 symlink 或他人可读时，任何目录都不受信任；删除后重新信任。workflow 的 `env` 不会改变读取位置。
+- `plan`、`run`、`exec` 的 `--trust-workspace` 在不记录的情况下信任该 session 的目录，适用于 CI 和一次性 checkout；恢复执行时仍然有效。
+- `--repo` 的 clone 每次都是新目录，因此每次都会停止：请信任本地 clone 或使用 `--trust-workspace`。
+- 被阻止的 session 会保留；信任后用 `cruise run <id>` 继续。`run --all` 只让该 session 失败，Manager 的 Goal 会保持 blocked，直到执行 `cruise manager resume <goal>`。daemon API 返回带 `trust` 对象的 409，WebUI 显示带 **信任** 按钮的提示条。通过 `cruise ssh` 时由远端判断。
+- 检查发生在每次启动之前；检查与启动之间由其他进程写入的文件无法发现。
+- Cruise 自身的 git / forge 命令不受限制，workflow YAML 和 `mise.toml` 不属于 AI 设置。
+
 <a id="cruise---plan"></a>
 ## `cruise --plan`
 

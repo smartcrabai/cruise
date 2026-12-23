@@ -246,6 +246,7 @@ fn manager_fixtures() -> Vec<(&'static str, Value)> {
     ]
 }
 
+#[expect(clippy::too_many_lines, reason = "one literal per template")]
 fn shell_fixtures() -> Vec<(&'static str, Value)> {
     vec![
         (
@@ -308,11 +309,24 @@ fn shell_fixtures() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "components/trust-band",
+            value(&super::view::TrustBandVm {
+                blocked: "Nothing was started.".to_string(),
+                files: "AI settings: .mcp.json".to_string(),
+                record_error: None,
+                how: "cruise trust /work/repo".to_string(),
+                warning: "Everything below is trusted.".to_string(),
+                button: "Trust".to_string(),
+                vals: "{\"path\":\"/work/repo\"}".to_string(),
+            }),
+        ),
+        (
             "session-detail",
             value(&SessionDetailVm {
                 id: "s1".to_string(),
                 header: RawHtml::new("<header id=\"session-header-s1\"></header>"),
                 sync: RawHtml::new("<div id=\"session-sync-s1\"></div>"),
+                trust_band: RawHtml::empty(),
                 ask_panel: RawHtml::empty(),
                 quint_review: RawHtml::empty(),
                 settings: RawHtml::empty(),
@@ -444,6 +458,7 @@ fn new_session_fixtures() -> Vec<(&'static str, Value)> {
             config_select: RawHtml::new("<select></select>"),
             steps: RawHtml::new("<ul></ul>"),
             attachments: RawHtml::empty(),
+            trust_band: RawHtml::empty(),
             error: Some("something went wrong".to_string()),
         }),
     )]

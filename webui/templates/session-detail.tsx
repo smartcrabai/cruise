@@ -3,6 +3,7 @@ export default function SessionDetail(props) {
     <div id="session-detail" data-session-id={props.id} class="flex flex-col md:h-full">
       {props.header}
       {props.sync}
+      {props.trustBand}
       <div id={`ask-panel-${props.id}`}>
         {props.askPanel}
       </div>

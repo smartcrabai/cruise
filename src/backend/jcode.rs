@@ -131,6 +131,8 @@ const ROOT_LOCK_FILE: &str = ".cruise-session-prune.lock";
 /// provider credentials.
 #[derive(Default)]
 pub(crate) struct JcodeRunnerConfig {
+    /// `--trust-workspace`; the worker thread cannot read the task-local.
+    pub(crate) trust_workspace: bool,
     pub(crate) binary: Option<PathBuf>,
     pub tool_policy: crate::tool_policy::ToolPolicy,
     pub(crate) permission: crate::config::PermissionMode,
@@ -457,6 +459,8 @@ fn launch_client(
     failure_recorded: &mut bool,
     isolated: bool,
 ) -> std::result::Result<Runtime, String> {
+    crate::trust::check_with(config.cwd.as_deref(), config.trust_workspace)
+        .map_err(|error| error.to_string())?;
     if !isolated {
         #[cfg(unix)]
         validate_sdk_socket_paths(&home.sdk_home).inspect_err(|_| {

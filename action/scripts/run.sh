@@ -245,6 +245,17 @@ emit_and_exit() { # $1=session_id $2=pr_url $3=commit_url $4=plan_comment_url $5
   exit "$5"
 }
 
+# The workflow's checkout is what the job was asked to work on, so trust it for
+# this run only. Releases without the directory trust gate reject the flag.
+trust_args=()
+detect_trust_flag() {
+  local help
+  help="$(cruise --help 2>/dev/null)"
+  case "$help" in
+    *--trust-workspace*) trust_args=(--trust-workspace) ;;
+  esac
+}
+
 do_run() {
   local plan_file plan_source resolve_rc
   plan_file="$(mktemp)"
@@ -255,7 +266,7 @@ do_run() {
   fi
   echo "cruise: plan source = $plan_source" | tee -a "$LOG_FILE"
 
-  cruise --plan stdin --skip-planning < "$plan_file" 2>&1 | tee -a "$LOG_FILE"
+  cruise --plan stdin --skip-planning ${trust_args[@]+"${trust_args[@]}"} < "$plan_file" 2>&1 | tee -a "$LOG_FILE"
   local plan_exit=$?
   local session_id
   session_id="$(latest_session_id)"
@@ -267,7 +278,7 @@ do_run() {
   : > "$CRUISE_DIR/tell-seen.txt"
   CRUISE_DIR="$CRUISE_DIR" bash "$SCRIPT_DIR/tell-poller.sh" watch "$session_id" "$ENTITY_NUMBER" "$POLL_SINCE" >>"$LOG_FILE" 2>&1 &
   poller_pid=$!
-  cruise run "$session_id" ${flag_args[@]+"${flag_args[@]}"} 2>&1 | tee -a "$LOG_FILE"
+  cruise run "$session_id" ${trust_args[@]+"${trust_args[@]}"} ${flag_args[@]+"${flag_args[@]}"} 2>&1 | tee -a "$LOG_FILE"
   local run_exit=$?
   stop_poller
   CRUISE_DIR="$CRUISE_DIR" bash "$SCRIPT_DIR/tell-poller.sh" sweep "$session_id" "$ENTITY_NUMBER" "$POLL_SINCE" >>"$LOG_FILE" 2>&1 || echo "::warning::cruise: final instruction sweep failed"
@@ -315,7 +326,7 @@ do_exec() {
   echo "cruise: plan source = $plan_source" | tee -a "$LOG_FILE"
   plan_content="$(cat "$plan_file")"
 
-  cruise exec -c "$EXEC_CONFIG_PATH" -- "$plan_content" 2>&1 | tee -a "$LOG_FILE"
+  cruise exec -c "$EXEC_CONFIG_PATH" ${trust_args[@]+"${trust_args[@]}"} -- "$plan_content" 2>&1 | tee -a "$LOG_FILE"
   local exec_exit=$?
   local session_id
   session_id="$(latest_session_id)"
@@ -364,7 +375,7 @@ do_plan() {
   input_file="$(mktemp)"
   { printf '%s\n\n%s\n' "$title" "$issue_body"; } > "$input_file"
 
-  cruise plan < "$input_file" 2>&1 | tee -a "$LOG_FILE"
+  cruise plan ${trust_args[@]+"${trust_args[@]}"} < "$input_file" 2>&1 | tee -a "$LOG_FILE"
   local plan_exit=$?
   local session_id
   session_id="$(latest_session_id)"
@@ -435,7 +446,7 @@ do_fix() {
     echo "Revise the plan above to incorporate the user's feedback. Output the complete, revised plan (not just a diff)."
   } > "$input_file"
 
-  cruise plan < "$input_file" 2>&1 | tee -a "$LOG_FILE"
+  cruise plan ${trust_args[@]+"${trust_args[@]}"} < "$input_file" 2>&1 | tee -a "$LOG_FILE"
   local plan_exit=$?
   local session_id
   session_id="$(latest_session_id)"
@@ -461,6 +472,8 @@ do_fix() {
 
   emit_and_exit "$session_id" "" "" "$comment_url" 0
 }
+
+detect_trust_flag
 
 case "$COMMAND" in
   run) do_run ;;

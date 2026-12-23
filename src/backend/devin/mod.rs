@@ -64,6 +64,8 @@ const AUTH_HINT: &str = "Devin authentication required: run `devin auth login` o
 /// One `sdk: devin` prompt attempt. Deliberately not `Debug`: `env` may contain
 /// credentials.
 pub(crate) struct DevinRunnerConfig {
+    /// `--trust-workspace`; the launching thread cannot read the task-local.
+    pub(crate) trust_workspace: bool,
     pub(crate) binary: PathBuf,
     pub(crate) model: Option<String>,
     pub(crate) cwd: PathBuf,
@@ -231,6 +233,10 @@ fn run_attempt(
     cooldown_model: Option<&str>,
     #[cfg(test)] fail_reap: Option<&std::sync::atomic::AtomicBool>,
 ) -> (StreamChunk, Option<Host>) {
+    // A held host already runs, but a new turn is still refused.
+    if let Err(error) = crate::trust::check_with(Some(&config.cwd), config.trust_workspace) {
+        return (StreamChunk::Error(error.to_string()), None);
+    }
     let held = config.resume_session_id.as_deref().and_then(take_host);
     let mut host = match held {
         Some(host) if host.reusable_for(config) => host,
@@ -423,6 +429,8 @@ impl DevinRunnerConfig {
 
 impl Host {
     fn launch(config: &DevinRunnerConfig) -> std::result::Result<Self, Launch> {
+        crate::trust::check_with(Some(&config.cwd), config.trust_workspace)
+            .map_err(|error| Launch::Failed(error.to_string()))?;
         let config_dir = private_dir().map_err(|error| {
             Launch::Failed(format!(
                 "could not create a private Devin config directory: {error}"

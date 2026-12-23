@@ -150,6 +150,10 @@ new_session() { # $1=id -> appends a session record, creates its session dir
 }
 
 case "$1" in
+  --help)
+    [ "${CRUISE_STUB_NO_TRUST_FLAG:-false}" = "true" ] || echo "      --trust-workspace"
+    exit 0
+    ;;
   list)
     cat "$SESSIONS"
     exit 0
@@ -189,8 +193,8 @@ case "$1" in
     exit "$code"
     ;;
   exec)
-    # $2=-c $3=config_path $4=-- $5=plan text
-    printf '%s' "${5:-}" > "$STATE/exec_input.txt"
+    # exec -c <config_path> [--trust-workspace] -- <plan text>
+    printf '%s' "${@: -1}" > "$STATE/exec_input.txt"
     echo "cruise-stub: exec running"
     code="${CRUISE_STUB_EXEC_EXIT:-0}"
     id="${CRUISE_STUB_SESSION_ID:-sess-exec}"
@@ -243,12 +247,12 @@ set_defaults() {
     CRUISE_STUB_STATE CRUISE_STUB_WORKSPACE CRUISE_STUB_SESSION_ID
   GITHUB_SERVER_URL="" CRUISE_STUB_PR_URL="" CRUISE_STUB_CREATE_EXIT="" CRUISE_STUB_RUN_EXIT="" CRUISE_STUB_RUN_COMMIT="" \
   CRUISE_STUB_PR_SKIPPED_REASON="" CRUISE_STUB_RUN_PHASE="" CRUISE_STUB_HIDE_SESSION_AFTER_RUN="" \
-  CRUISE_STUB_EXEC_EXIT="" CRUISE_STUB_EXEC_CHANGES="" CRUISE_STUB_PLAN_EXIT="" CRUISE_STUB_PLAN_MD="" CRUISE_STUB_PLAN_MD_EMPTY="" \
+  CRUISE_STUB_NO_TRUST_FLAG="" CRUISE_STUB_EXEC_EXIT="" CRUISE_STUB_EXEC_CHANGES="" CRUISE_STUB_PLAN_EXIT="" CRUISE_STUB_PLAN_MD="" CRUISE_STUB_PLAN_MD_EMPTY="" \
   GH_STUB_COMMENTS_JSON="" GH_STUB_COMMENTS_FAIL="" GH_STUB_ISSUE_TITLE="" GH_STUB_ISSUE_BODY="" \
   GH_STUB_POST_HTML_URL="" GH_STUB_PATCH_HTML_URL="" GH_STUB_LAST_BODY_FILE="" GH_STUB_LAST_PATCH_ENDPOINT_FILE=""
   export GITHUB_SERVER_URL CRUISE_STUB_PR_URL CRUISE_STUB_CREATE_EXIT CRUISE_STUB_RUN_EXIT CRUISE_STUB_RUN_COMMIT \
     CRUISE_STUB_PR_SKIPPED_REASON CRUISE_STUB_RUN_PHASE CRUISE_STUB_HIDE_SESSION_AFTER_RUN \
-    CRUISE_STUB_EXEC_EXIT CRUISE_STUB_EXEC_CHANGES CRUISE_STUB_PLAN_EXIT CRUISE_STUB_PLAN_MD CRUISE_STUB_PLAN_MD_EMPTY \
+    CRUISE_STUB_NO_TRUST_FLAG CRUISE_STUB_EXEC_EXIT CRUISE_STUB_EXEC_CHANGES CRUISE_STUB_PLAN_EXIT CRUISE_STUB_PLAN_MD CRUISE_STUB_PLAN_MD_EMPTY \
     GH_STUB_COMMENTS_JSON GH_STUB_COMMENTS_FAIL GH_STUB_ISSUE_TITLE GH_STUB_ISSUE_BODY \
     GH_STUB_POST_HTML_URL GH_STUB_PATCH_HTML_URL GH_STUB_LAST_BODY_FILE GH_STUB_LAST_PATCH_ENDPOINT_FILE
 }
@@ -571,7 +575,7 @@ export FLAGS_INPUT
 run_run
 check "flags: run with flags input succeeds" $([ "$RUN_STATUS" -eq 0 ]; echo $?) "$RUN_OUT"
 assert_eq "flags: each non-blank, non-comment line becomes a --flag argument on cruise run" \
-  "run sess-$REPO_COUNTER --flag deploy=on --flag lint=off" "$(cat "$CRUISE_STATE/run_args.txt")"
+  "run sess-$REPO_COUNTER --trust-workspace --flag deploy=on --flag lint=off" "$(cat "$CRUISE_STATE/run_args.txt")"
 
 begin_case
 COMMAND=run
@@ -580,7 +584,18 @@ CRUISE_STUB_PR_URL="https://github.com/owner/repo/pull/25"
 run_run
 check "flags: run without flags input succeeds" $([ "$RUN_STATUS" -eq 0 ]; echo $?) "$RUN_OUT"
 assert_eq "flags: no --flag arguments are passed when the input is unset" \
-  "run sess-$REPO_COUNTER" "$(cat "$CRUISE_STATE/run_args.txt")"
+  "run sess-$REPO_COUNTER --trust-workspace" "$(cat "$CRUISE_STATE/run_args.txt")"
+assert_contains "trust: the session is created with --trust-workspace" \
+  "$(cat "$STUB_LOG")" "cruise --plan stdin --skip-planning --trust-workspace"
+
+begin_case
+COMMAND=run; CRUISE_STUB_NO_TRUST_FLAG=true
+GH_STUB_COMMENTS_JSON='[]'; GH_STUB_ISSUE_TITLE="T"; GH_STUB_ISSUE_BODY="B"
+CRUISE_STUB_PR_URL="https://github.com/owner/repo/pull/26"
+run_run
+check "trust: a release without the trust gate still runs" $([ "$RUN_STATUS" -eq 0 ]; echo $?) "$RUN_OUT"
+refute_contains "trust: the unknown flag is not passed to such a release" \
+  "$(cat "$STUB_LOG")" "--trust-workspace"
 
 begin_case
 COMMAND=run; CRUISE_STUB_CREATE_EXIT=1
@@ -669,7 +684,7 @@ COMMAND=exec
 GH_STUB_COMMENTS_JSON='[]'; GH_STUB_ISSUE_TITLE="Exec Title"; GH_STUB_ISSUE_BODY="Exec body."
 run_run
 exec_argv="$(grep -F 'cruise exec' "$STUB_LOG")"
-assert_contains "exec: invokes cruise exec -c EXEC_CONFIG_PATH -- <plan text>" "$exec_argv" "exec -c $EXEC_CONFIG --"
+assert_contains "exec: invokes cruise exec -c EXEC_CONFIG_PATH -- <plan text>" "$exec_argv" "exec -c $EXEC_CONFIG --trust-workspace --"
 assert_contains "exec: plan text passed to cruise exec includes the resolved plan source" "$(cat "$CRUISE_STATE/exec_input.txt")" "Exec Title"
 
 begin_case

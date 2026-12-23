@@ -178,6 +178,7 @@ pub async fn run(args: ListArgs) -> Result<()> {
                         cleanup_after_pr: false,
                         no_cleanup_after_pr: false,
                         flags: vec![],
+                        trust_workspace: false,
                     })
                     .await;
                 }
@@ -405,6 +406,7 @@ async fn run_global_action(
                     cleanup_after_pr: false,
                     no_cleanup_after_pr: false,
                     flags: vec![],
+                    trust_workspace: false,
                 },
                 attach_only,
             )
@@ -463,6 +465,7 @@ async fn new_session() -> Result<()> {
                 rate_limit_retries: DEFAULT_RATE_LIMIT_RETRIES,
                 images: vec![],
                 flags: vec![],
+                trust_workspace: false,
             }))
             .await
         }
@@ -474,7 +477,7 @@ async fn new_session() -> Result<()> {
             let InputResult::Submitted(task) = prompt_multiline(&prompt)? else {
                 return Ok(());
             };
-            crate::plan_cmd::launch_background_task(&task, false, None, &[], true, &[]).await
+            crate::plan_cmd::launch_background_task(&task, false, None, &[], true, &[], false).await
         }
         Some(NewSessionMode::Draft) => {
             crate::draft_cmd::run(crate::cli::DraftArgs {

@@ -4,6 +4,8 @@
 
 ### Breaking
 
+- Directories holding AI-tool settings files (`.mcp.json`, `.claude/settings.json`, `.devin/config.json`, and others) need directory trust: run `cruise trust` on them or on a parent before starting sessions there. `--trust-workspace` on `plan`, `run`, and `exec` trusts one session's directory without recording it; the GitHub Action passes it. See [`cruise trust`](docs/en/cli-reference.md#cruise-trust).
+
 - Replace the `cruise manager` slash-command prompt with one-shot subcommands. Run `cruise manager --help` for the command list or `cruise manager status --json` for scriptable status. Non-interactive approval requires both `--yes` and a matching `--revision N`.
 
 - Remove the `claude` and `opencode` SDK backends; configurations must use `sdk: jcode` or external `command:` mode. Workflow MCP servers now support only `stdio`; HTTP/SSE entries are no longer supported.

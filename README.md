@@ -38,6 +38,8 @@ The default workflow uses `sdk: jcode`: authenticate a provider (`jcode login <p
 cruise plan "Add retry logic to the uploader"
 cruise run
 ```
+
+A repository with AI-tool settings (such as `.mcp.json` or `.claude/settings.json`) starts nothing until you run `cruise trust` in it: see [`cruise trust`](docs/en/cli-reference.md#cruise-trust).
 Session commands connect to a per-user resident daemon and start it on demand. Use `cruise daemon status` to inspect it and `cruise daemon restart` to restart it; `cruise webui` prints a login URL with a single-use, five-minute nonce (never the API token) and can open it with `--open`.
 
 Browse the [English topic index](docs/en/README.md) for CLI, session, SDK, workflow, GitHub Actions, and telemetry guides.

@@ -24,6 +24,9 @@ pub struct ExecStartRequest {
     #[serde(default = "super::default_rate_limit_retries")]
     pub rate_limit_retries: usize,
     pub context: crate::request_context::RequestContext,
+    /// `--trust-workspace`: skip the directory trust gate for this session.
+    #[serde(default)]
+    pub trust_workspace: bool,
 }
 
 impl ExecStartRequest {
@@ -69,6 +72,7 @@ impl ExecStartRequest {
             max_retries: None,
             rate_limit_retries: super::default_rate_limit_retries(),
             context: crate::request_context::RequestContext::for_dir(base),
+            trust_workspace: false,
         })
     }
 }
@@ -91,11 +95,23 @@ impl CruiseApplication {
     ) -> Result<String> {
         let state = self.create_exec_session(&request)?;
         let session_id = state.id.clone();
+        if let Some(mut untrusted) = if state.trust_workspace {
+            None
+        } else {
+            crate::trust::inspect(Some(&state.base_dir))?
+        } {
+            // Keep the session so `cruise run` can continue it after trust.
+            let error = CruiseError::Untrusted(Box::new(untrusted.clone()));
+            let _ = self.persist_setup_failure(&session_id, error, &sink, None);
+            untrusted.session_id = Some(session_id);
+            return Err(CruiseError::Untrusted(Box::new(untrusted)));
+        }
         let claim = self.runtime().try_begin(&session_id, OperationKind::Run)?;
         let run_request = RunRequest {
             max_retries: request.max_retries,
             rate_limit_retries: request.rate_limit_retries,
             context: Some(request.context),
+            trust_workspace: request.trust_workspace,
             ..RunRequest::default()
         };
         let application = self.clone();
@@ -130,6 +146,7 @@ impl CruiseApplication {
         session.allow_dirty_working_tree = true;
         session.phase = SessionPhase::Planned;
         session.exec = true;
+        session.trust_workspace = request.trust_workspace;
         session.exec_max_retries = request.max_retries;
         session.flags = request.flags.clone();
         let mut nodes = crate::workflow::list_skippable_steps(&config)?;

@@ -217,6 +217,10 @@ CI で使う config に `option:` ステップを含めないでください。�
 空行と `#` で始まる行は無視されます。各値は export 前に mask されます（`::add-mask::`）。予約済みの名前、すなわち `GITHUB_TOKEN`、`GH_TOKEN`、`PATH`、`HOME`、`SHELL`、git identity 変数（`GIT_AUTHOR_*`/`GIT_COMMITTER_*`）、`JCODE_HOME`、`XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME`、および `CRUISE_`/`GITHUB_`/`ACTIONS_`/`RUNNER_` で始まる名前は、この Action 自身が管理するため上書きせず `::warning::` を出してスキップされます。raw な `CRUISE_*` 変数の代わりに専用の `model` / `plan_model` / `config` input を使ってください。`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` はここでの予約名ではありません。専用の `anthropic_api_key` / `openai_api_key` input の代わり、または併用で `env` に渡せます。
 
 <a id="exec-caveats"></a>
+## ディレクトリの信頼
+
+action は `--trust-workspace` を渡すため、checkout したリポジトリの AI 設定でジョブは止まりません（[`cruise trust`](cli-reference.md#cruise-trust) を参照）。その設定は runner 上で有効になります。内容を受け入れられる checkout に対してだけ cruise を起動してください。
+
 ## exec の注意点
 
 `exec` は PR とレビュー段階を経ずに **default branch へ直接 push** します。そのため次の点に注意してください。

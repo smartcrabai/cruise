@@ -175,6 +175,7 @@ pub(crate) struct SessionDetailVm {
     pub(crate) id: String,
     pub(crate) header: RawHtml,
     pub(crate) sync: RawHtml,
+    pub(crate) trust_band: RawHtml,
     pub(crate) ask_panel: RawHtml,
     pub(crate) quint_review: RawHtml,
     pub(crate) settings: RawHtml,
@@ -455,7 +456,21 @@ pub(crate) struct NewSessionVm {
     pub(crate) config_select: RawHtml,
     pub(crate) steps: RawHtml,
     pub(crate) attachments: RawHtml,
+    pub(crate) trust_band: RawHtml,
     pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrustBandVm {
+    pub(crate) blocked: String,
+    pub(crate) files: String,
+    pub(crate) record_error: Option<String>,
+    pub(crate) how: String,
+    pub(crate) warning: String,
+    pub(crate) button: String,
+    /// JSON body of the trust button's request.
+    pub(crate) vals: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

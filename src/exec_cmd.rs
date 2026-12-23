@@ -12,6 +12,7 @@ pub(crate) struct ExecRequest {
     pub rate_limit_retries: usize,
     pub dry_run: bool,
     pub flags: Vec<(String, bool)>,
+    pub trust_workspace: bool,
 }
 
 pub async fn run(args: ExecArgs) -> Result<()> {
@@ -29,6 +30,7 @@ pub async fn run(args: ExecArgs) -> Result<()> {
                 rate_limit_retries: args.rate_limit_retries,
                 dry_run: args.dry_run,
                 flags: Vec::new(),
+                trust_workspace: args.trust_workspace,
             },
         )
         .await;
@@ -45,6 +47,7 @@ pub async fn run(args: ExecArgs) -> Result<()> {
             rate_limit_retries: args.rate_limit_retries,
             dry_run: args.dry_run,
             flags: args.flags,
+            trust_workspace: args.trust_workspace,
         },
     )
     .await
@@ -93,6 +96,7 @@ pub(crate) async fn run_resolved(
             max_retries: req.max_retries,
             rate_limit_retries: req.rate_limit_retries,
             context,
+            trust_workspace: req.trust_workspace,
         };
 
         let client = crate::daemon::client::DaemonClient::connect().await?;

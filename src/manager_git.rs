@@ -622,6 +622,7 @@ fn run_verification_check_inner(
     };
     let stdout = open_log(stdout_log)?;
     let stderr = open_log(stderr_log)?;
+    crate::trust::check_with(Some(worktree), false).map_err(|e| e.to_string())?;
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])

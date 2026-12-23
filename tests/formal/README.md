@@ -12,6 +12,9 @@ fixes the code by default, a changed model needs a new approval, and after three
 the run pauses with its code until a person decides. See `QUINT_FORMAL_FIRST.md` for the
 design, its diagram, its limits and the unbounded inductive check.
 
+For the directory trust gate, see `TRUST.md` and run
+`bash scripts/check_trust_specs.sh`.
+
 For the daemon lifecycle, see `DAEMON.md` and run `bash scripts/check_daemon_specs.sh`.
 The `daemon.qnt` model checks locked autostart, single ownership, identity-checked
 signals, session preservation, registry-removal/takeover exit, bind fallback vs

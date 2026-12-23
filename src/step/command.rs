@@ -151,6 +151,7 @@ fn spawn_command<S: std::hash::BuildHasher>(
     cwd: Option<&std::path::Path>,
     quiet: bool,
 ) -> Result<AsyncGroupChild> {
+    crate::trust::check(cwd)?;
     let (shell, flag) = crate::platform::shell_command();
     let mut builder = Command::new(shell);
     builder

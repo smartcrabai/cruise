@@ -235,6 +235,55 @@ pub(crate) fn session_sync_html(state: &WebState, id: &str, version: &str) -> Re
     state.templates.render("components/session-sync", &vm)
 }
 
+/// The notice for a directory that may not start anything yet.
+pub(crate) fn trust_card_html(
+    state: &WebState,
+    untrusted: &crate::trust::Untrusted,
+) -> Result<String> {
+    let locale = state.templates.locale();
+    let text = |key| crate::trust::text_in(locale, key);
+    let vm = super::view::TrustBandVm {
+        blocked: text("blocked"),
+        files: text("files").replace("{files}", &untrusted.files.join(", ")),
+        record_error: untrusted
+            .record_error
+            .as_ref()
+            .map(|error| text("record_error").replace("{error}", error)),
+        how: untrusted.command(),
+        warning: text("warning"),
+        button: text("button"),
+        vals: serde_json::json!({ "path": untrusted.path }).to_string(),
+    };
+    state.templates.render("components/trust-band", &vm)
+}
+
+/// The session view's trust notice. It polls while shown, so trusting the
+/// directory from a terminal clears it too.
+pub(crate) fn session_trust_band_html(state: &WebState, id: &str) -> Result<String> {
+    let session = state.application.read_session(id)?;
+    let mut untrusted = None;
+    if !session.trust_workspace && !matches!(session.phase, crate::session::SessionPhase::Completed)
+    {
+        for dir in [Some(&session.base_dir), session.worktree_path.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            untrusted = crate::trust::inspect(Some(dir)).ok().flatten();
+            if untrusted.is_some() {
+                break;
+            }
+        }
+    }
+    let id = escape_html(id);
+    Ok(match untrusted {
+        Some(untrusted) => format!(
+            "<div id=\"trust-band-{id}\" class=\"px-4 md:px-6\" hx-get=\"/webui/sessions/{id}/trust\" hx-trigger=\"every 5s\" hx-swap=\"outerHTML\">{}</div>",
+            trust_card_html(state, &untrusted)?
+        ),
+        None => format!("<div id=\"trust-band-{id}\"></div>"),
+    })
+}
+
 /// Server-owned regions of the session view, re-rendered from disk.
 pub(crate) fn session_sync_partials(state: &WebState, id: &str, version: &str) -> Result<String> {
     let mut out = replace(
@@ -248,6 +297,10 @@ pub(crate) fn session_sync_partials(state: &WebState, id: &str, version: &str) -
         ));
     }
     out.push_str(&quint_review_partial(state, id)?);
+    out.push_str(&replace(
+        &format!("trust-band-{id}"),
+        &session_trust_band_html(state, id)?,
+    ));
     out.push_str(&replace(
         &format!("session-sync-{id}"),
         &session_sync_html(state, id, version)?,

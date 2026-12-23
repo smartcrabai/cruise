@@ -40,6 +40,11 @@ pub struct Cli {
     #[arg(long = "flag", short = 'f', value_name = "NAME[=on|off]", value_delimiter = ',', value_parser = crate::flags::parse_assignment)]
     pub flags: Vec<(String, bool)>,
 
+    /// Trust this session's working directory without recording it (for CI and
+    /// throwaway checkouts). Kept with the session, so resuming it still applies.
+    #[arg(long)]
+    pub trust_workspace: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 
@@ -140,6 +145,8 @@ pub enum Commands {
     Exec(ExecArgs),
     /// Run a cruise command on a remote host through OpenSSH.
     Ssh(SshArgs),
+    /// Allow programs to start in a directory that holds AI-tool settings.
+    Trust(TrustArgs),
     /// Start, stop, restart, and inspect the resident daemon.
     Daemon(DaemonArgs),
     /// Print the `WebUI` login URL; optionally open it in the browser.
@@ -697,6 +704,11 @@ pub struct PlanArgs {
     /// Set workflow flags. Bare names enable; NAME=off disables. Can be repeated.
     #[arg(long = "flag", short = 'f', value_name = "NAME[=on|off]", value_delimiter = ',', value_parser = crate::flags::parse_assignment)]
     pub flags: Vec<(String, bool)>,
+
+    /// Trust this session's working directory without recording it (for CI and
+    /// throwaway checkouts). Kept with the session, so resuming it still applies.
+    #[arg(long)]
+    pub trust_workspace: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -764,6 +776,11 @@ pub struct RunArgs {
     /// Set workflow flags. Bare names enable; NAME=off disables. Can be repeated.
     #[arg(long = "flag", short = 'f', value_name = "NAME[=on|off]", value_delimiter = ',', value_parser = crate::flags::parse_assignment, conflicts_with = "all")]
     pub flags: Vec<(String, bool)>,
+
+    /// Trust this session's working directory without recording it (for CI and
+    /// throwaway checkouts). Kept with the session, so resuming it still applies.
+    #[arg(long)]
+    pub trust_workspace: bool,
 }
 impl RunArgs {
     /// Convert the CLI cleanup flags into an `Option<bool>` override.
@@ -782,6 +799,25 @@ impl RunArgs {
 
 #[derive(Parser, Debug)]
 pub struct CleanArgs {}
+
+#[derive(Parser, Debug)]
+pub struct TrustArgs {
+    /// Directories to trust, with everything below them. Defaults to the git
+    /// repository root, or the current directory outside a repository.
+    pub paths: Vec<std::path::PathBuf>,
+
+    /// Remove trust instead. Running processes are not stopped.
+    #[arg(long, conflicts_with_all = ["show", "list"])]
+    pub untrust: bool,
+
+    /// Show whether the current directory and its parents are trusted.
+    #[arg(long, conflicts_with_all = ["list", "paths"])]
+    pub show: bool,
+
+    /// List every trusted directory.
+    #[arg(long, conflicts_with = "paths")]
+    pub list: bool,
+}
 
 #[derive(Parser, Debug)]
 pub struct ListArgs {
@@ -824,6 +860,7 @@ pub struct ConfigArgs {
 }
 
 #[derive(Parser, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent CLI switches")]
 pub struct ExecArgs {
     /// Task description bound to {input}. Optional if your config doesn't reference {input}.
     pub input: Option<String>,
@@ -880,6 +917,11 @@ pub struct ExecArgs {
     /// Set workflow flags. Bare names enable; NAME=off disables. Can be repeated.
     #[arg(long = "flag", short = 'f', value_name = "NAME[=on|off]", value_delimiter = ',', value_parser = crate::flags::parse_assignment)]
     pub flags: Vec<(String, bool)>,
+
+    /// Trust this session's working directory without recording it (for CI and
+    /// throwaway checkouts). Kept with the session, so resuming it still applies.
+    #[arg(long)]
+    pub trust_workspace: bool,
 }
 
 #[derive(Parser, Debug)]

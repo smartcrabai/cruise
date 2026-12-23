@@ -677,6 +677,7 @@ fn create_session_inner(
     state.repo = repo;
     state.skipped_steps = skipped_steps;
     state.flags = request.flags;
+    state.trust_workspace = request.trust_workspace;
     if let Some(target) = pr_target {
         let plan = if request.pr_target.is_some() {
             task_text
@@ -1839,6 +1840,9 @@ pub struct NewSessionRequest {
     pub flags: crate::flags::FlagValues,
     #[serde(default)]
     pub context: Option<crate::request_context::RequestContext>,
+    /// `--trust-workspace`, kept with the created session.
+    #[serde(default)]
+    pub trust_workspace: bool,
 }
 
 impl Default for NewSessionRequest {
@@ -1859,6 +1863,7 @@ impl Default for NewSessionRequest {
             skipped_steps: Vec::new(),
             flags: crate::flags::FlagValues::default(),
             context: None,
+            trust_workspace: false,
         }
     }
 }
@@ -1884,6 +1889,9 @@ pub struct RunRequest {
     pub cleanup_after_pr: Option<bool>,
     #[serde(default)]
     pub context: Option<crate::request_context::RequestContext>,
+    /// `--trust-workspace`, kept with the session from this run on.
+    #[serde(default)]
+    pub trust_workspace: bool,
 }
 
 impl Default for RunRequest {
@@ -1895,6 +1903,7 @@ impl Default for RunRequest {
             flags: None,
             cleanup_after_pr: None,
             context: None,
+            trust_workspace: false,
         }
     }
 }
@@ -2490,6 +2499,9 @@ async fn prepare_plan(
     .await;
     workspace.finish_result(&workspace_result);
     workspace_result?;
+    if !request.skip_planning {
+        crate::trust::check(Some(&context.state.base_dir))?;
+    }
     let identity = context
         .state
         .config
@@ -4096,6 +4108,18 @@ impl CruiseApplication {
                 "session {id} is not in a phase for this planning action"
             )));
         }
+        if !request.skip_planning
+            && let Err(error) =
+                crate::trust::check_with(Some(&state.base_dir), state.trust_workspace)
+        {
+            // Keep the reason on a session that has no plan to fall back to.
+            if !state.has_usable_plan(&self.manager.sessions_dir()) {
+                let mut state = state;
+                state.plan_error = Some(error.to_string());
+                self.manager.save(&state)?;
+            }
+            return Err(error);
+        }
         Ok(claim)
     }
 
@@ -4109,7 +4133,11 @@ impl CruiseApplication {
         claim: OperationClaim,
     ) -> Result<SessionState> {
         let execution = crate::telemetry::Operation::execution(execution_name, id, None);
-        let result = async {
+        let trust_workspace = self
+            .manager
+            .load(id)
+            .is_ok_and(|state| state.trust_workspace);
+        let operation_future = async {
             let _quiet = crate::console_mode::quiet_guard();
             let preparation = crate::telemetry::Operation::phase("prepare");
             let context_result = async {
@@ -4180,8 +4208,8 @@ impl CruiseApplication {
             finalize.finish_result(&result);
             result
         }
-        .with_context(execution.context())
-        .await;
+        .with_context(execution.context());
+        let result = crate::trust::scoped(trust_workspace, operation_future).await;
         finish_session_operation(execution, &result, false);
         sink.operation_finished(id)?;
         result
@@ -4417,7 +4445,7 @@ impl CruiseApplication {
             self,
             parallelism_provider,
             max_attempts,
-            context,
+            (context, false),
             sink,
             log_sink,
         )
@@ -4453,6 +4481,10 @@ impl CruiseApplication {
         {
             return Ok(());
         }
+        crate::trust::check_with(
+            Some(&state.base_dir),
+            state.trust_workspace || request.trust_workspace,
+        )?;
         let config_env = request
             .context
             .as_ref()
@@ -4572,10 +4604,11 @@ impl CruiseApplication {
             execution,
         } = prepared;
         let terminal_sink = Arc::clone(&sink);
-        let result = self
+        let trust_workspace = setup.state.trust_workspace;
+        let publication = self
             .create_pr_claimed(id, &claim, setup, sink, log_sink)
-            .with_context(execution.context())
-            .await;
+            .with_context(execution.context());
+        let result = crate::trust::scoped(trust_workspace, publication).await;
         finish_session_operation(execution, &result, false);
         terminal_sink.operation_finished(id)?;
         result
@@ -4960,7 +4993,9 @@ impl CruiseApplication {
             if !is_exec
                 && matches!(
                     &error,
-                    CruiseError::AgentAuthExpired(_) | CruiseError::BaseCiFailed(_)
+                    CruiseError::AgentAuthExpired(_)
+                        | CruiseError::BaseCiFailed(_)
+                        | CruiseError::Untrusted(_)
                 )
             {
                 sink.send(ApplicationEvent::RunFailed {
@@ -5013,6 +5048,10 @@ impl CruiseApplication {
                 });
             }) as crate::console_mode::StatusOutputSink
         });
+        let trust_workspace = request.trust_workspace
+            || initial_session
+                .as_ref()
+                .is_some_and(|state| state.trust_workspace);
         let run = self.run_claimed_inner(
             claim,
             request,
@@ -5022,11 +5061,11 @@ impl CruiseApplication {
             (&execution, initial_session.as_ref()),
         );
         let result = if let Some(status_sink) = status_sink {
-            crate::console_mode::scope_status_sink(status_sink, run)
-                .with_context(execution.context())
-                .await
+            let run = crate::console_mode::scope_status_sink(status_sink, run)
+                .with_context(execution.context());
+            crate::trust::scoped(trust_workspace, run).await
         } else {
-            run.with_context(execution.context()).await
+            crate::trust::scoped(trust_workspace, run.with_context(execution.context())).await
         };
         let execution_context = execution.context();
         if claim.pause_requested() && matches!(&result, Err(CruiseError::Interrupted)) {
@@ -5292,6 +5331,7 @@ fn prepare_create_pr(
                 "worktree for {id} is missing; use Reset to Planned and Run to recreate it"
             ))
         })?;
+        crate::trust::check_with(Some(&ctx.path), state.trust_workspace)?;
         let sessions_dir = manager.sessions_dir();
         let mut vars = state.pr_workflow_vars.clone().unwrap_or_else(|| {
             crate::variable::VariableStore::new(state.template_input(&sessions_dir))
@@ -5430,6 +5470,7 @@ struct RunSetupOptions {
     flags_override: Option<crate::flags::FlagValues>,
     cleanup_after_pr_override: Option<bool>,
     config_context: Option<crate::request_context::RequestContext>,
+    trust_workspace: bool,
 }
 
 struct PreparedRunGraph {
@@ -5508,6 +5549,8 @@ fn setup_run_blocking(
     if token.is_cancelled() {
         return Err(CruiseError::Interrupted);
     }
+    state.trust_workspace |= options.trust_workspace;
+    crate::trust::check_with(Some(&state.base_dir), state.trust_workspace)?;
     let config_env = options
         .config_context
         .as_ref()
@@ -5547,6 +5590,8 @@ fn setup_run_blocking(
         after_pr,
         token,
     )?;
+    // A clone or a worktree without a back link is judged where it runs.
+    crate::trust::check_with(Some(workspace.path()), state.trust_workspace)?;
     Ok(RunSetup {
         state,
         compiled: graph.compiled,
@@ -5649,6 +5694,7 @@ async fn prepare_run_setup(
         flags_override: request.flags.clone(),
         cleanup_after_pr_override: request.cleanup_after_pr,
         config_context: request.context.clone(),
+        trust_workspace: request.trust_workspace,
     };
     let setup_context = opentelemetry::Context::current();
     let status_sink = crate::console_mode::capture_status_sink();
@@ -6478,6 +6524,7 @@ struct BatchRunContext<'a, P> {
     parallelism_provider: &'a P,
     max_attempts: u32,
     context: Option<&'a crate::request_context::RequestContext>,
+    trust_workspace: bool,
     sink: &'a Arc<dyn ApplicationEventSink>,
     log_sink: Option<&'a Arc<dyn LogSink>>,
 }
@@ -6524,6 +6571,7 @@ where
         let worker_sink = Arc::clone(context.sink);
         let worker_log_sink = context.log_sink.cloned();
         let request_context = context.context.cloned();
+        let trust_workspace = context.trust_workspace;
         let max_attempts = context.max_attempts;
         let index = run.next_index;
         run.next_index += 1;
@@ -6535,6 +6583,7 @@ where
                         &claim,
                         RunRequest {
                             context: request_context.clone(),
+                            trust_workspace,
                             ..RunRequest::default()
                         },
                         Arc::clone(&worker_sink),

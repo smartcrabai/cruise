@@ -99,6 +99,8 @@ pub mod telemetry;
 mod tell_cmd;
 pub mod timeout;
 pub mod tool_policy;
+pub mod trust;
+mod trust_cmd;
 mod trusted_git;
 mod update_cmd;
 pub mod usage;

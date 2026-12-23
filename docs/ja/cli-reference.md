@@ -333,6 +333,28 @@ workflow config に `force_exec: true` がある場合、従来形式の `cruise
 
 WebUI では Directory ソースに **Exec** ボタンがあり、`force_exec` workflow では **Create & plan** が **Execute** に置き換わります。どちらも指定された既存の絶対パスの作業 directory で直接実行します。CLI の opt-out とは異なり、WebUI の exec は画像添付と `#N` issue 入力を拒否し、暗黙に計画へ切り替えません。これらを使う場合や `force_exec` workflow で計画する場合は **Create draft** を使ってください。Repository ソースでは exec を実行しません。
 
+<a id="cruise-trust"></a>
+## `cruise trust`
+
+```
+cruise trust [PATH]...          # ディレクトリを信頼（省略時は git root、なければ現在のディレクトリ）
+cruise trust --untrust [PATH]   # 信頼を取り消す。実行中のプロセスは止めません
+cruise trust --show             # 現在のディレクトリと親の状態
+cruise trust --list             # 記録の全件
+```
+
+AI ツールは起動したディレクトリから設定を読みます。次のファイルがあるディレクトリでは、信頼するまで Cruise は workflow や backend のプロセス（command step を含む）を 1 つも起動しません: `.mcp.json`, `.jcode/mcp.json`, `.jcode/config.toml`, `.claude.json`, `.claude/mcp.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.codex/config.toml`, `.github/mcp.json`, `.windsurf/mcp_config.json`, `.windsurf/hooks.json`, `.devin/config.json`, `.devin/config.local.json`, `.devin/mcp_config.json`, `.devin/mcp_config.local.json`, `.devin/hooks.json`, `.devin/hooks.v1.json`。見るのはファイルの有無だけです。git root から作業ディレクトリまでの各階層を調べます（リポジトリ外では作業ディレクトリのみ）。ホームディレクトリ直下のファイルは対象外です。
+
+このディレクトリ以下のすべてのリポジトリを信頼します。今後、中身の変更・ブランチ・fork のPRでは確認しません。誰かが書き込めるブランチやforkのPRを checkout すると、その中のAI設定があなたのMacで動きます。
+
+- 記録は解決後のパスとファイルシステム上の識別子で持つため、移動・作り直したディレクトリは再度の信頼が必要で、信頼した tree の外を指す symlink は信頼されません。linked worktree は、main checkout 側に逆リンクがある場合に限り、その信頼を引き継ぎます。
+- 記録は `$XDG_STATE_HOME/cruise/trust.json`（既定は `~/.local/state/cruise/`）にあり、本人だけが読めます。壊れている、symlink である、他人が読める場合は何も信頼されません。削除して信頼し直してください。workflow の `env` で読み先は変わりません。
+- `plan`、`run`、`exec` の `--trust-workspace` は、記録せずにその session のディレクトリを信頼します。CI や使い捨ての checkout 向けです。再開時も session に保持されます。
+- `--repo` の clone は毎回新しいディレクトリなので毎回止まります。ローカル clone を信頼するか `--trust-workspace` を指定してください。
+- 止まった session は残ります。信頼後に `cruise run <id>` で再開します。`run --all` はその session だけが失敗し、Manager の Goal は `cruise manager resume <goal>` まで blocked になります。daemon API は `trust` を含む 409 を返し、WebUI は **信頼する** button 付きの帯を表示します。`cruise ssh` では遠隔側が判定します。
+- 判定は起動の直前です。判定と起動の間に別のプロセスが書いたファイルは検出できません。
+- Cruise 自身の git / forge コマンドは対象外で、workflow YAML と `mise.toml` は AI の設定ではありません。
+
 <a id="cruise---plan"></a>
 ## `cruise --plan`
 

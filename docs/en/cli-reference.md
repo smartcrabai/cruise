@@ -334,6 +334,28 @@ When `force_exec: true` is set in the workflow config, the legacy positional for
 
 In the WebUI, the Directory source offers **Exec**, and a `force_exec` workflow replaces **Create & plan** with **Execute**. Both run directly in the selected existing absolute working directory. Unlike the CLI opt-outs, WebUI exec rejects image attachments and `#N` issue input rather than silently planning; use **Create draft** to plan with them or to plan with a `force_exec` workflow. Repository sources do not exec.
 
+<a id="cruise-trust"></a>
+## `cruise trust`
+
+```
+cruise trust [PATH]...          # trust directories (default: git root, else the current directory)
+cruise trust --untrust [PATH]   # remove trust; running processes are not stopped
+cruise trust --show             # status of the current directory and its parents
+cruise trust --list             # every record
+```
+
+AI tools read settings from the directory they start in. When a directory holds one of these files, Cruise starts no workflow or backend process there (command steps included) until you trust it: `.mcp.json`, `.jcode/mcp.json`, `.jcode/config.toml`, `.claude.json`, `.claude/mcp.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.codex/config.toml`, `.github/mcp.json`, `.windsurf/mcp_config.json`, `.windsurf/hooks.json`, `.devin/config.json`, `.devin/config.local.json`, `.devin/mcp_config.json`, `.devin/mcp_config.local.json`, `.devin/hooks.json`, `.devin/hooks.v1.json`. Only presence matters. Each directory from the git root down to the working directory is checked (only the working directory outside a repository); files directly in your home directory are ignored.
+
+This trusts every repository under this directory. Cruise will not ask again when content changes, on other branches, or on fork PRs. If you check out a branch or fork PR that someone else can write to, the AI settings in it run on your machine.
+
+- A record names the directory by its resolved path and filesystem identity, so a moved or recreated directory needs trust again, and a symlink that leads out of a trusted tree is not trusted. A linked worktree inherits the trust of its main checkout when that checkout links back to it.
+- Records are in `$XDG_STATE_HOME/cruise/trust.json` (default `~/.local/state/cruise/`), private to your user. If the file is damaged, a symbolic link, or readable by others, nothing is trusted; delete it and trust again. A workflow's `env` never changes where it is read from.
+- `--trust-workspace` on `plan`, `run`, and `exec` trusts that session's directory without recording anything. Use it for CI and disposable checkouts. The session keeps the choice when resumed.
+- `--repo` clones are new directories, so they stop every time: trust a local clone or pass `--trust-workspace`.
+- A blocked session is kept; continue it with `cruise run <id>` after trusting. `run --all` fails only that session, and a Manager Goal is blocked until `cruise manager resume <goal>`. The daemon API answers 409 with a `trust` object, and the WebUI shows a notice with a **Trust** button. Over `cruise ssh`, the remote host decides.
+- The check happens before each launch. A file written by another process between the check and the launch is not caught.
+- Cruise's own git and forge commands are not gated, and workflow YAML and `mise.toml` are not AI settings.
+
 <a id="cruise---plan"></a>
 ## `cruise --plan`
 

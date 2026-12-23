@@ -262,6 +262,10 @@ pub struct SessionState {
     /// Whether this session was created by `cruise exec`.
     #[serde(default)]
     pub exec: bool,
+    /// Created or run with `--trust-workspace`: the directory trust gate does
+    /// not apply to this session, including when it is resumed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_workspace: bool,
     /// Explicit graph retry budget supplied when starting an exec session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_max_retries: Option<usize>,
@@ -403,6 +407,7 @@ impl SessionState {
             current_step_is_node_id: false,
             published_issue_url: None,
             exec: false,
+            trust_workspace: false,
             exec_max_retries: None,
             input_as_plan: false,
             auto_requeue_count: 0,

@@ -267,6 +267,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  trust-specs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Cache CI downloads
+        uses: ./.github/actions/cache-ci-downloads
+
+      - name: Install pinned Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26.14.0'
+
+      - name: Directory trust Quint model and entry-point tests
+        run: bash scripts/check_trust_specs.sh
+
+      - name: Upload directory trust evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: trust-spec-reports
+          path: target/formal-reports/trust.*/
+          if-no-files-found: error
+          retention-days: 14
+
   auto-requeue-specs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -500,6 +528,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Free disk space
+        # Cold builds exhaust the ubuntu-latest disk before the cache can
+        # save; the preinstalled dotnet/android/swift trees are unused here.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift
 
       - name: Update Rust toolchain
         run: rustup update stable

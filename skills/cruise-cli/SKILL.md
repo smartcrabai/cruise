@@ -104,6 +104,10 @@ Constraints and gotchas:
 - New conversation turns and proposals need the daemon to reach the SDK provider. The WebUI **Manager** page opens only repositories with an existing record and an accessible main checkout on the daemon host.
 - Manager sends only the ID, objective, and status of completed Goals to the provider when discussing or drafting; CLI status and the WebUI still show full records.
 
+## Directory trust
+
+A directory holding AI-tool settings (`.mcp.json`, `.claude/settings.json`, `.devin/*`, `.jcode/*`, `.cursor/*`, `.codex/config.toml`, and the rest listed in the CLI reference) starts no workflow or backend process until trusted. The error names the files and the command: `cruise trust <path>`. Trust covers everything below the path and is not asked again when content changes, including other branches and fork PRs, so ask the user before trusting; do not run it on their behalf. Blocked sessions are kept: `cruise run <id>` (or `cruise manager resume <goal>`) after trust. `--trust-workspace` on plan/run/exec is a one-session, unrecorded choice for CI and disposable checkouts. `cruise trust --show|--list|--untrust` inspects and removes records.
+
 ## Which command do I want?
 
 | Goal | Command |

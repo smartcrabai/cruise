@@ -231,6 +231,7 @@ fn spawn_prompt_command<S: std::hash::BuildHasher>(
         cmd_args.push("--model".to_string());
         cmd_args.push(m.to_string());
     }
+    crate::trust::check(cwd)?;
     let mut cmd = Command::new(&command[0]);
     cmd.args(&cmd_args)
         .envs(env)

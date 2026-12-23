@@ -141,6 +141,7 @@ mod tests {
     #[test]
     fn generated_inline_workflow_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut args = ExecArgs {
+            trust_workspace: false,
             input: Some("task".into()),
             instant: true,
             sdk: None,
