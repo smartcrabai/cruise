@@ -889,7 +889,23 @@ pub(crate) async fn run_session(
     axum::extract::Form(pairs): Form,
 ) -> Response {
     let fields = Fields::from(pairs);
-    run(&state, "Run", || {
+    start_run(&state, "Run", &id, &fields)
+}
+
+/// Fix the Quint model instead of the code. A running session switches by itself; a
+/// stopped one is resumed, because the choice asks for the change now.
+pub(crate) async fn fix_model(UiState(state): UiState, Path(id): Path<String>) -> Response {
+    match state.application.fix_model(&id) {
+        Ok(false) => start_run(&state, "Fix the model", &id, &Fields::from(Vec::new())),
+        result => run(&state, "Fix the model", || {
+            result?;
+            Ok(html(partials::header_and_row(&state, &id, None)?))
+        }),
+    }
+}
+
+fn start_run(state: &WebState, label: &str, id: &str, fields: &Fields) -> Response {
+    run(state, label, || {
         let application = state.application.clone();
         let (sink, log_sink) = state.hub.sinks();
         let request = RunRequest {
@@ -897,16 +913,16 @@ pub(crate) async fn run_session(
             max_retries: None,
             ..RunRequest::default()
         };
-        let spawn_id = id.clone();
+        let spawn_id = id.to_owned();
         super::ops::spawn(async move {
             application
                 .run_with_log_sink(&spawn_id, request, sink, Some(log_sink))
                 .await
         });
-        let mut body = partials::header_and_row(&state, &id, Some(OperationKind::Run))?;
+        let mut body = partials::header_and_row(state, id, Some(OperationKind::Run))?;
         body.push_str(&partials::by_id(
             &format!("tab-panel-{id}"),
-            &partials::log_tab_html(&state, &id, Some(OperationKind::Run))?,
+            &partials::log_tab_html(state, id, Some(OperationKind::Run))?,
         ));
         Ok(push_url(html(body), &format!("/sessions/{id}?tab=log")))
     })

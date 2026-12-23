@@ -55,6 +55,7 @@ jobs:
           bun install --cwd tests/formal --frozen-lockfile --ignore-scripts
           bash scripts/check_quint_formal_first.sh
           node tests/webui/quint-review.mjs
+          node tests/webui/quint-recovery.mjs
       - name: Production locale browser test
         run: |
           node tests/webui/language.mjs

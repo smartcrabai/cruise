@@ -314,6 +314,7 @@ browser_tests=(
   diff-browser.mjs
   option-dialog.mjs
   quint-review.mjs
+  quint-recovery.mjs
   language.mjs
   sse-language.mjs
   verify-boundary.mjs

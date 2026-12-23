@@ -94,7 +94,7 @@ On Windows, when the `XDG_*` variables are unset, the defaults are `%APPDATA%\cr
 
    Eligible local worktree sessions without a PR can instead stage a squash merge while retaining the session, or explicitly merge and clean up the worktree, branch, and session.
 
-With `formal_methods`, Cruise waits for a PNG decision before ordinary steps. A non-interactive CLI leaves the decision to the WebUI or a terminal reattach. Rejecting stops without a PR. Revision or resume issues a new request. Cruise rechecks the approved revision before publication and retains shareable evidence for the PR/MR body and publication retry.
+With `formal_methods`, Cruise waits for a PNG decision before ordinary steps. A non-interactive CLI leaves the decision to the WebUI or a terminal reattach. Rejecting the first model stops without a PR. Revision or resume issues a new request. If the final check finds mismatches, the AI fixes the code or the session [pauses for your choice](configuration.md#quint-final-check-recovery); nothing is published until the check passes. Cruise rechecks the approved revision before publication and retains shareable evidence for the PR/MR body and publication retry.
 
 <a id="model-and-fallback-notices"></a>
 ## Model and Fallback Notices
@@ -158,6 +158,7 @@ Manager-owned child sessions are an exception: their terminal list controls offe
 - **Approve** -- Approve the plan and transition the session to the Planned phase.
 - **Publish as Issue** -- Publish `plan.md`, unchanged, as a GitHub issue (or GitLab issue) in the resolved repository, then delete the local session.
 - **Run / Resume** -- Execute (or continue) the session.
+- **Fix the Quint model** -- Shown after the final Quint check has found mismatches. Keep the code and draft a changed model for review, also while the AI is fixing the code. See [When the final check finds mismatches](configuration.md#quint-final-check-recovery).
 - **Tell** -- Submit an instruction to the running session's next agent prompt. The WebUI also offers Tell during a run.
 - **Create PR** -- Retry publication for a **PR Failed** session without rerunning the workflow. First check the displayed error and forge authentication (for GitHub HTTPS credentials, `gh auth setup-git` can configure Git). The session remains **PR Failed** after publication fails or is canceled. A fatal after-PR error moves it to **Failed**. On success, the session completes and configured after-PR steps run only if a PR was created or reused.
 - **View Diff** -- Review the session branch's changes and return to the menu. See [`cruise diff`](cli-reference.md#cruise-diff) for comparison and cleanup limitations.

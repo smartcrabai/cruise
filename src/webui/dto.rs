@@ -56,6 +56,7 @@ pub struct SessionDto {
     pub fix_in_progress: bool,
     pub runner_alive: bool,
     pub pending_instructions: usize,
+    pub can_fix_model: bool,
     pub skipped_steps: Vec<String>,
 }
 
@@ -93,6 +94,7 @@ pub(crate) fn session_dto(
     } else {
         state.current_step.clone()
     };
+    let can_fix_model = application.can_fix_model(&state);
     let fix_in_progress = matches!(
         application.runtime().active_operation(&state.id),
         Some(OperationKind::Fix)
@@ -130,6 +132,7 @@ pub(crate) fn session_dto(
         fix_in_progress,
         runner_alive,
         pending_instructions,
+        can_fix_model,
         skipped_steps: state.skipped_steps,
     }
 }
@@ -716,6 +719,7 @@ mod tests {
             fix_in_progress: false,
             runner_alive: false,
             pending_instructions: 0,
+            can_fix_model: false,
             skipped_steps: vec![],
         };
         let Ok(value) = serde_json::to_value(dto) else {

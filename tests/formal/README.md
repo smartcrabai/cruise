@@ -7,6 +7,10 @@ Run `bun install --cwd tests/formal --frozen-lockfile --ignore-scripts` then
 `bash scripts/check_quint_formal_first.sh`. The CI run checks the model and renders
 the successful witnesses using the production renderer. It is a bounded
 simulation and witness graph, not an exhaustive or implementation proof.
+It also includes recovery when the final check finds mismatches: the AI
+fixes the code by default, a changed model needs a new approval, and after three rounds
+the run pauses with its code until a person decides. See `QUINT_FORMAL_FIRST.md` for the
+design, its diagram, its limits and the unbounded inductive check.
 
 For the daemon lifecycle, see `DAEMON.md` and run `bash scripts/check_daemon_specs.sh`.
 The `daemon.qnt` model checks locked autostart, single ownership, identity-checked

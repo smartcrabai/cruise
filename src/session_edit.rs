@@ -144,6 +144,12 @@ fn validate_quint_settings(
     {
         return Err(flag_changed());
     }
+    if matches!(update, CurrentStepUpdate::Set(_)) && run.in_recovery() {
+        return Err(CruiseError::Other(
+            "Main workflow steps do not run again while Cruise works on final-check mismatches; resume the session, or reset it to start over"
+                .into(),
+        ));
+    }
     if matches!(update, CurrentStepUpdate::Set(_))
         && run.stage().is_some_and(|stage| {
             !matches!(
@@ -356,6 +362,31 @@ mod tests {
         serde_json::to_value(session)
             .unwrap_or_else(|error| panic!("serialize fixture session: {error}"))["execution_stage"]
             .clone()
+    }
+
+    #[test]
+    fn main_steps_cannot_be_selected_while_final_check_mismatches_are_open()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut session = SessionState::new(
+            "s".into(),
+            "/repo".into(),
+            SessionConfigRef::InlineSnapshot,
+            "task".into(),
+        );
+        let flags = crate::flags::FlagValues::from_iter([("formal_methods".to_owned(), true)]);
+        let select = CurrentStepUpdate::Set("implement".into());
+        let mut run: crate::quint_workflow::Run = serde_json::from_value(serde_json::json!({
+            "mode": "on",
+            "stage": {"status": "running", "finalizing": true, "preview":
+                {"model_sha256": "m", "image": {"name": "p.png", "sha256": "p"}}}
+        }))?;
+        session.quint_run = Some(run.clone());
+        validate_quint_settings(&session, &flags, &select)?;
+        run.mismatch_found("list".into())?;
+        session.quint_run = Some(run);
+        assert!(validate_quint_settings(&session, &flags, &select).is_err());
+        validate_quint_settings(&session, &flags, &CurrentStepUpdate::Clear)?;
+        Ok(())
     }
 
     #[test]

@@ -13,6 +13,7 @@ Commands:
   draft        Save a task description as a draft without generating a plan
   run          Execute a planned session
   tell         Send an instruction to a running session
+  fix-model    Fix the Quint model instead of the code after the final check found mismatches
   list         List and manage sessions interactively
   manager      Discuss and manage repository goals
   clean        Remove sessions with closed/merged PRs
@@ -360,6 +361,15 @@ cruise ssh devbox --cwd /srv/project -- tell <session-id> "Check the logs"
 生存中で Running フェーズの session にのみ送信できます。指示を省略すると非対話 stdin から読み込みます。`--log` は指示履歴を読み、送信しません。受理されたことは配送の保証ではありません。実行中の agent step は新しい指示を参照できません。次の agent prompt（並列 block 内の prompt child をすべて含む）には追加されますが、command または option step には追加されません。permission、commit policy、出力形式、workflow 遷移は変更できません。
 
 指示は trim され、1 件につき 8,192 bytes 以下です。pending 指示は最大 20 件、合計 65,536 bytes です。run が完了すると未配送指示は期限切れになります。失敗または suspend した run は次回実行用に保持しますが、planned への reset では期限切れになります。指示に secret を含めないでください。
+
+<a id="cruise-fix-model"></a>
+## `cruise fix-model`
+
+```sh
+cruise fix-model <session-id>
+```
+
+`formal_methods` の最終検証で不一致が見つかった session で使います。AI の修正や検証を止め、書いたコードは残したまま、モデルの変更案を作って確認を求めます。停止中の session では選択だけを保存し、`cruise run <session-id>` で変更案を作ります。最初の不一致の前と、変更案の作成・確認中は使えません。[最終検証で不一致が見つかったとき](configuration.md#quint-final-check-recovery)を参照してください。
 
 <a id="cruise-list"></a>
 ## `cruise list`

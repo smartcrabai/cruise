@@ -22,6 +22,7 @@ pub(super) fn routes() -> Router<WebState> {
         )
         .route("/sessions/{id}/cancel", post(cancel_session))
         .route("/sessions/{id}/pause", post(pause_session))
+        .route("/sessions/{id}/fix-model", post(fix_model))
         .route("/run-all/cancel", post(cancel_run_all))
 }
 
@@ -252,6 +253,16 @@ async fn pause_session(Path(id): Path<String>, State(state): State<WebState>) ->
         "paused": state.application.pause_session(&id)
     }))
     .into_response()
+}
+
+async fn fix_model(Path(id): Path<String>, State(state): State<WebState>) -> Response {
+    if let Err(error) = crate::session::validate_session_id(&id) {
+        return super::error_response(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    match state.application.fix_model(&id) {
+        Ok(running) => axum::Json(serde_json::json!({ "running": running })).into_response(),
+        Err(error) => super::map_error(&error),
+    }
 }
 
 async fn cancel_run_all(State(state): State<WebState>) -> Response {

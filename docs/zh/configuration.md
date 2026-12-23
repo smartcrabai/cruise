@@ -82,6 +82,9 @@ npm install --prefix "${XDG_DATA_HOME:-$HOME/.local/share}/cruise/quint-tools" -
 
 Windows 未设置 `XDG_DATA_HOME` 时使用 `%LOCALAPPDATA%/cruise/data/quint-tools`。`flags.formal_methods.quint_review: true` 保留在导出的 YAML 和新快照中。审批不可跳过，开始后切换标志须重置。图像来自通过的测试，不代表穷举。计划的 **Verify** 和 `builtin:add-formal-specs` 不变。
 
+<a id="quint-final-check-recovery"></a>
+**最终检查发现不一致时。** Cruise 将完整列表保存为 session 产物 `final-agent.json`，不发布任何内容，并始终保留已写的代码。默认由 AI 按已批准的模型修复代码，然后重新运行最终检查。只有 AI 判断模型有误时，才会提出修改后的模型，并附上理由、不一致列表、与先前批准版本的差异和新 PNG，等待你的审批。首次发现不一致后，即使 AI 正在工作，也可随时通过 WebUI 的 **Fix the model**、`cruise fix-model <session-id>` 或 `cruise list` 选择修改模型。批准修改后的模型后直接进行最终检查，不会重新运行 main workflow。AI 最多可发起 3 次修复（代码修复与模型提案合计）；次数用完（**Paused: fix rounds used up**）或修改被拒绝（**Paused: changed model rejected**）时会暂停等待你的选择，重启后仍可继续。如果检查本身未能完成，恢复 session 会重试同一检查，不消耗次数。旧版本中在此处失败的 session 也可从已保存的列表继续。
+
 **让仓库模型保持同步。** `.cruise/formal-coverage.toml` 列出仓库中的 Quint 模型、各模型描述的代码（`covers` glob）以及最后确认一致的提交（`sync`）：
 
 ```toml

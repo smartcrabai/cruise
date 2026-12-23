@@ -197,6 +197,14 @@ pub async fn run(args: ListArgs) -> Result<()> {
                         Err(error) => eprintln!("{error}"),
                     }
                 }
+                SessionAction::FixModel => {
+                    if let Err(error) = crate::fix_model_cmd::fix_model(&client, &id).await {
+                        eprintln!("{error}");
+                    }
+                    if let Ok(updated) = client.session_details(&id).await {
+                        details = updated;
+                    }
+                }
                 SessionAction::Replan => {
                     let prompt =
                         list_text("cli.list.prompt.replan", "Describe the changes needed:");
@@ -483,6 +491,7 @@ async fn new_session() -> Result<()> {
 enum SessionAction {
     ViewDiff,
     Tell,
+    FixModel,
     CreatePr,
     StageLocalMerge,
     MergeLocal,
@@ -506,6 +515,7 @@ impl SessionAction {
         match self {
             Self::ViewDiff => "cli.list.action.view_diff",
             Self::Tell => "cli.list.action.tell",
+            Self::FixModel => "cli.list.action.fix_model",
             Self::CreatePr => "cli.list.action.create_pr",
             Self::StageLocalMerge => "cli.list.action.stage_local_merge",
             Self::MergeLocal => "cli.list.action.merge_local",
@@ -529,6 +539,7 @@ impl SessionAction {
         match self {
             Self::ViewDiff => "View Diff",
             Self::Tell => "Tell",
+            Self::FixModel => "Fix the Quint model",
             Self::CreatePr => "Create PR",
             Self::StageLocalMerge => "Stage local merge",
             Self::MergeLocal => "Merge locally & cleanup",
@@ -570,6 +581,7 @@ fn available_session_actions(capabilities: &[Capability]) -> Vec<SessionAction> 
         let action = match capability {
             Capability::ViewDiff => SessionAction::ViewDiff,
             Capability::Tell => SessionAction::Tell,
+            Capability::FixModel => SessionAction::FixModel,
             Capability::CreatePr => SessionAction::CreatePr,
             Capability::StageLocalMerge => SessionAction::StageLocalMerge,
             Capability::MergeLocally => SessionAction::MergeLocal,

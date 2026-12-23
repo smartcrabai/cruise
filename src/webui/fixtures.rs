@@ -54,6 +54,7 @@ fn actions() -> SessionActionsVm {
         show_ask: true,
         show_verify: true,
         show_tell: false,
+        show_fix_model: false,
         show_create_worktree: true,
         show_run: true,
         show_create_pr: true,

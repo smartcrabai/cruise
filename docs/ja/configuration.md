@@ -84,6 +84,9 @@ npm install --prefix "${XDG_DATA_HOME:-$HOME/.local/share}/cruise/quint-tools" -
 
 Windows で `XDG_DATA_HOME` が未設定なら `%LOCALAPPDATA%/cruise/data/quint-tools` を使用します。`flags.formal_methods.quint_review: true` は eject 後の YAML と新規 snapshot にも残ります。承認はスキップ不可。開始後の flag 変更にはリセットが必要です。図は成功したテストに由来し、全状態探索ではありません。plan の **Verify** と `builtin:add-formal-specs` は従来どおりです。
 
+<a id="quint-final-check-recovery"></a>
+**最終検証で不一致が見つかったとき。** 一覧をセッションの成果物 `final-agent.json` に保存し、何も公開しません。書いたコードは必ず残ります。既定では、AI が承認済みモデルに合わせてコードを直し、最終検証をやり直します。AI がモデルの誤りと判断したときだけ、理由・不一致の一覧・前の承認版との差分・新しい PNG を示して変更案を出し、承認を待ちます。最初の不一致の後は、AI の作業中でも WebUI の **Fix the model**、`cruise fix-model <session-id>`、`cruise list` でモデルの修正を選べます。変更後のモデルを承認すると、main workflow をやり直さずに最終検証へ進みます。AI が始められる修正は合わせて 3 回までで、使い切ったとき（**Paused: fix rounds used up**）と変更案を却下したとき（**Paused: changed model rejected**）は、人の選択を待って止まります。どちらも再起動後に再開できます。検証自体が終わらなかった場合は、再開すると同じ検証をやり直し、回数は減りません。旧版で失敗したセッションも、保存済みの一覧から同じように続けられます。
+
 **リポジトリのモデルを追従させる。** `.cruise/formal-coverage.toml` には、リポジトリの Quint モデル、それが表すコード（`covers` の glob）、最後に一致を確かめた commit（`sync`）を書きます:
 
 ```toml
