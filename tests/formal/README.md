@@ -7,7 +7,7 @@ Run `npm ci --prefix tests/formal --ignore-scripts` then
 `bash scripts/check_quint_formal_first.sh`. The CI run checks the model and renders
 the successful witnesses using the production renderer. It is a bounded
 simulation and witness graph, not an exhaustive or implementation proof.
-It also includes the proposed recovery when the final check finds mismatches: the AI
+It also includes recovery when the final check finds mismatches: the AI
 fixes the code by default, a changed model needs a new approval, and after three rounds
 the run pauses with its code until a person decides. See `QUINT_FORMAL_FIRST.md` for the
 design, its diagram, its limits and the unbounded inductive check.
