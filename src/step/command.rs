@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
+use jcode_fallback::is_rate_limited;
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -691,18 +692,6 @@ pub(crate) async fn run_process_output_cancelled_with_env(
     })
 }
 
-/// Return true if `stderr` indicates a rate-limit error.
-#[must_use]
-pub fn is_rate_limited(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    lower.contains("rate limit")
-        || lower
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|word| word == "429")
-        || lower.contains("too many requests")
-        || lower.contains("ratelimit")
-}
-
 /// Exponential backoff: 2s base, 60s cap.
 #[must_use]
 pub fn calculate_backoff(attempt: usize) -> Duration {
@@ -721,36 +710,6 @@ mod tests {
         fn drop(&mut self) {
             crate::console_mode::set_quiet(false);
         }
-    }
-
-    #[test]
-    fn test_is_rate_limited_rate_limit() {
-        assert!(is_rate_limited("Error: rate limit exceeded"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_429() {
-        assert!(is_rate_limited("HTTP 429 Too Many Requests"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_too_many_requests() {
-        assert!(is_rate_limited("too many requests"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_ratelimit() {
-        assert!(is_rate_limited("RateLimit exceeded"));
-    }
-
-    #[test]
-    fn test_is_not_rate_limited() {
-        assert!(!is_rate_limited("Normal error message"));
-        assert!(!is_rate_limited(""));
-        assert!(!is_rate_limited("compilation error"));
-        assert!(!is_rate_limited(
-            "GitHub CI failed for expected HEAD 0123456789abcdef429abcdef0123456789abcd"
-        ));
     }
 
     #[tokio::test]

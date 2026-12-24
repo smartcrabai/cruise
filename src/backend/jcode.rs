@@ -1102,7 +1102,7 @@ fn run_client_turn(
                     } else {
                         stop_message
                     };
-                    if crate::retry::is_limit_message(&detail) {
+                    if jcode_fallback::is_limit_message(&detail) {
                         return Ok(StreamChunk::Limit(LimitError {
                             provider: config.provider.as_deref().unwrap_or("jcode").to_string(),
                             detail,
@@ -1125,7 +1125,7 @@ fn run_client_turn(
 }
 
 fn stop_chunk(reason: TurnStopReason, message: String, provider: Option<&str>) -> StreamChunk {
-    if crate::retry::is_limit_message(&message) {
+    if jcode_fallback::is_limit_message(&message) {
         StreamChunk::Limit(LimitError {
             provider: provider.unwrap_or("jcode").to_string(),
             detail: message,
@@ -1141,7 +1141,7 @@ fn stop_chunk(reason: TurnStopReason, message: String, provider: Option<&str>) -
 }
 
 fn error_chunk(message: String, provider: Option<&str>) -> StreamChunk {
-    if crate::retry::is_limit_message(&message) {
+    if jcode_fallback::is_limit_message(&message) {
         StreamChunk::Limit(LimitError {
             provider: provider.unwrap_or("jcode").to_string(),
             detail: message,

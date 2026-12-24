@@ -808,8 +808,8 @@ fn provider_error_text_is_classified_for_fallback() {
         panic!("expected the provider error");
     };
     assert_eq!(
-        crate::retry::classify_retryable(&message),
-        Some(crate::retry::RetryClass::ModelMissing)
+        jcode_fallback::classify_retryable(&message),
+        Some(jcode_fallback::RetryClass::ModelMissing)
     );
 }
 

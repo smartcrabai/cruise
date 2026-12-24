@@ -669,6 +669,7 @@ dependencies = [
  "include_dir",
  "indexmap 2.15.0",
  "inquire",
+ "jcode-fallback",
  "jcode-sdk",
  "jsonschema 0.65.0",
  "jsxrs",
@@ -1920,6 +1921,11 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "jcode-fallback"
+version = "0.1.0"
+source = "git+https://github.com/smartcrabai/jcode-fallback?tag=v0.1.0#df6a1fd2c4bee5901d6b2c9d3472cdabfd806c33"
 
 [[package]]
 name = "jcode-harness-api"
