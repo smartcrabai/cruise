@@ -3,9 +3,10 @@
 //! conversation instead of sending the original prompt again.
 //!
 //! The record is written beside the session state before the prompt is sent.
-//! It stays until the step succeeds or a person resets or deletes the session.
+//! It stays until the step succeeds or a person resets or deletes the session,
+//! so a restarted or requeued run continues the same conversation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io::{self, Write as _};
@@ -19,8 +20,10 @@ const RECORD_FILE: &str = "jcode-conversations.json";
 /// The text a continued conversation receives, and nothing else.
 pub(super) const CONTINUATION: &str = "[auto] The previous model request failed and is being continued. Continue the task from where you left off. Do not repeat tool calls or edits that already completed. A tool call that was interrupted may have run partly or completely, even if its result says otherwise. Check the current state before changing anything.";
 
-/// Records written by another Cruise process are not continued.
+/// Tells records of an earlier Cruise process from this one's.
 static PROCESS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
+/// How far apart two readings of the same boot time may be.
+const BOOT_TIME_TOLERANCE: u64 = 60;
 /// Parallel children share one record file.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -69,6 +72,10 @@ pub(super) struct Record {
     pub(super) ran_commands: bool,
     /// Why the conversation cannot be continued.
     pub(super) blocked: Option<String>,
+    /// Calls that may have started commands and have not reported a result.
+    pub(super) open_calls: BTreeSet<String>,
+    /// When the computer started, as of the latest attempt.
+    boot: u64,
     owner: String,
 }
 
@@ -104,10 +111,7 @@ impl StepConversation {
         });
         match saved {
             Some(record) if record.owner == *PROCESS => *lock(&conversation.record) = Some(record),
-            Some(record) => {
-                remove_home(&record);
-                conversation.save(None);
-            }
+            Some(record) => conversation.update(|current| *current = Some(adopt(record))),
             None => {}
         }
         conversation
@@ -136,14 +140,26 @@ impl StepConversation {
                 session_id: session_id.to_string(),
                 source_home: source_home.to_path_buf(),
                 prompt: prompt.to_string(),
+                boot: boot_time(),
                 owner: PROCESS.clone(),
                 ..Record::default()
             });
         });
     }
 
-    /// Note a tool the model is using.
-    pub(crate) fn note_tool(&self, name: &str, custom: bool) {
+    /// A continuation is about to be sent.
+    pub(super) fn resume(&self) {
+        self.update(|record| {
+            if let Some(record) = record {
+                record.boot = boot_time();
+                record.open_calls.clear();
+            }
+        });
+    }
+
+    /// Note a tool the model is using. A `call` that may start commands stays
+    /// open until [`Self::call_finished`].
+    pub(crate) fn note_tool(&self, call: &str, name: &str, custom: bool) {
         let name = name.strip_prefix("functions.").unwrap_or(name);
         if !custom && READ_ONLY_TOOLS.contains(&name) {
             return;
@@ -153,8 +169,39 @@ impl StepConversation {
             if let Some(record) = record {
                 record.used_effects = true;
                 record.ran_commands |= commands;
+                if commands {
+                    record.open_calls.insert(call.to_string());
+                }
             }
         });
+    }
+
+    pub(super) fn call_finished(&self, call: &str) {
+        let open = lock(&self.record)
+            .as_ref()
+            .is_some_and(|record| record.open_calls.contains(call));
+        if open {
+            self.update(|record| {
+                if let Some(record) = record {
+                    record.open_calls.remove(call);
+                }
+            });
+        }
+    }
+
+    /// The attempt ended with its runtime alive and its commands stopped, so no
+    /// call is left running.
+    pub(super) fn settle(&self) {
+        let open = lock(&self.record)
+            .as_ref()
+            .is_some_and(|record| !record.open_calls.is_empty());
+        if open {
+            self.update(|record| {
+                if let Some(record) = record {
+                    record.open_calls.clear();
+                }
+            });
+        }
     }
 
     /// Give up on continuing. Only a record with effects can be blocked: without
@@ -178,8 +225,15 @@ impl StepConversation {
 
     /// The error that stops the step, once the conversation cannot be continued.
     pub(crate) fn stop_error(&self) -> Option<crate::error::CruiseError> {
-        let reason = self.pending()?.blocked?;
-        Some(self.stopped(&reason))
+        let record = self.pending()?;
+        if let Some(reason) = &record.blocked {
+            return Some(self.stopped(reason));
+        }
+        (!record.open_calls.is_empty() && same_boot(record.boot)).then(|| {
+            self.stopped(
+                "a tool was still running when jcode or Cruise exited, so its commands may still be running",
+            )
+        })
     }
 
     /// The error for a conversation that cannot be continued for `reason`.
@@ -274,6 +328,32 @@ pub(crate) fn clear_session(session_dir: &Path) {
     {
         eprintln!("cruise: warning: could not remove the jcode conversation record: {error}");
     }
+}
+
+/// Take over the record of an earlier Cruise process. Whatever its last attempt
+/// did is unknown, so the request is not sent again. What it left running in
+/// this boot is stopped now; after a reboot nothing is left.
+fn adopt(mut record: Record) -> Record {
+    record.used_effects = true;
+    record.owner.clone_from(&PROCESS);
+    if same_boot(record.boot)
+        && let Err(error) = super::stop_leftover_commands(&record.source_home, &record.session_id)
+    {
+        eprintln!("cruise: warning: an earlier jcode attempt: {error}");
+        record.blocked =
+            Some("the previous attempt's commands could not be confirmed stopped".to_string());
+    }
+    record
+}
+
+fn boot_time() -> u64 {
+    sysinfo::System::boot_time().unwrap_or_default()
+}
+
+/// An unknown boot time counts as the current boot.
+fn same_boot(boot: u64) -> bool {
+    let now = boot_time();
+    boot == 0 || now == 0 || boot.abs_diff(now) <= BOOT_TIME_TOLERANCE
 }
 
 fn remove_home(record: &Record) {

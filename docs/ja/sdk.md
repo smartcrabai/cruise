@@ -120,7 +120,9 @@ workflow-level `computer_use` の既定値は `false` です。`true` にする�
 - 指示があっても、モデルが同じ操作を繰り返す可能性があります。
 - `&` や `nohup` で切り離した command は停止を免れることがあります。以前の試行が command を実行できる tool を使った場合は警告します。
 - parallel block を再試行すると、成功した child も再実行されます。
-- この記憶は daemon が動いている間だけ保たれます。daemon の再起動後は、step を最初からやり直します。
+- crash の後は、Cruise が停止する前に runtime から離れた command が動き続けることがあります。
+
+会話は daemon の再起動や crash、`cruise run`、`run --all` の再投入後も引き継がれます。再起動後は、tool の記録がなくても続きから進め、その前に以前の process が残したものを停止します。command を実行できる tool が結果を返す前に Cruise または jcode が終了し、その後コンピュータを再起動していない場合は、step を止めます。
 
 ### `sdk: devin` — ACP 経由の Devin CLI
 

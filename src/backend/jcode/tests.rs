@@ -2532,7 +2532,7 @@ fn continuing_harness(
 fn run_continuation(history: Option<Vec<&'static str>>) -> (Arc<StepConversation>, Vec<String>) {
     let conversation = StepConversation::open(Some("s1"), None, "implement");
     conversation.begin("saved-session", Path::new("unused"), "do the task");
-    conversation.note_tool("bash", false);
+    conversation.note_tool("earlier", "bash", false);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let client = continuing_harness(history, Arc::clone(&requests));
     let config = JcodeRunnerConfig {

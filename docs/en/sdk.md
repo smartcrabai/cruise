@@ -123,7 +123,9 @@ The conversation is kept until the step succeeds or the session is reset, comple
 - The model may still repeat an operation despite the instruction.
 - A command detached with `&` or `nohup` can survive the stop; Cruise warns when an earlier attempt used a tool that can run commands.
 - Retrying a parallel block runs its successful children again.
-- This memory lasts while the daemon runs. After a daemon restart, the step starts over.
+- After a crash, a command that left the runtime before Cruise could stop it may keep running.
+
+The conversation also survives a daemon restart or crash, `cruise run` and `run --all` requeue. After a restart Cruise continues even if no tool was noted, first stopping anything the earlier process left running. It stops the step instead if a command-capable tool had not returned when Cruise or jcode exited and the computer has not restarted since.
 
 ### `sdk: devin` — Devin CLI over ACP
 

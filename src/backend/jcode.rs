@@ -331,6 +331,10 @@ fn run_attempt(
                     "session_operation_failed",
                 );
             }
+            // A runtime that died on its own may have left commands that can
+            // no longer be traced to it.
+            let runtime_alive = !runtime.client.is_closed()
+                && reap::all_running(&home.storage_home, &turn.runtime_processes);
             let attempt = Attempt {
                 processes: (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
                 prompt_sent: turn.prompt_sent,
@@ -339,11 +343,21 @@ fn run_attempt(
             };
             let (cleanup_result, unconfirmed) =
                 stop_attempt(&home.storage_home, &attempt, || runtime.stop(&home));
-            if let Err(error) = unconfirmed {
-                eprintln!("cruise: warning: a failed jcode attempt: {error}");
-                if let Some(conversation) = conversation {
-                    conversation
-                        .block("the previous attempt's commands could not be confirmed stopped");
+            match unconfirmed {
+                Ok(()) => {
+                    if (runtime_alive || sandbox_attempt)
+                        && let Some(conversation) = conversation
+                    {
+                        conversation.settle();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("cruise: warning: a failed jcode attempt: {error}");
+                    if let Some(conversation) = conversation {
+                        conversation.block(
+                            "the previous attempt's commands could not be confirmed stopped",
+                        );
+                    }
                 }
             }
             if cleanup_result.is_err() {
@@ -1102,6 +1116,9 @@ fn run_client_turn(
     // Set before sending: a failed send may still have reached the model.
     *prompt_sent = true;
     let sent = if continuation.is_some() {
+        if let Some(conversation) = conversation {
+            conversation.resume();
+        }
         client.send_message_with_reminder(
             &session.session_id,
             "",
@@ -1197,8 +1214,14 @@ fn run_client_turn(
                 ..
             } => text.replace(message_id, replacement),
             ApiEvent::TextDone { message_id, .. } => text.finish_message(message_id.as_ref()),
-            ApiEvent::ToolStart { name, .. } | ApiEvent::ToolExec { name, .. } => {
-                note_tool(config, &name);
+            ApiEvent::ToolStart { call_id, name, .. }
+            | ApiEvent::ToolExec { call_id, name, .. } => {
+                note_tool(config, &call_id, &name);
+            }
+            ApiEvent::ToolDone { call_id, .. } => {
+                if let Some(conversation) = config.conversation.as_deref() {
+                    conversation.call_finished(&call_id);
+                }
             }
             ApiEvent::ToolCall {
                 session_id: tool_session,
@@ -1206,7 +1229,7 @@ fn run_client_turn(
                 name,
                 input,
             } => {
-                note_tool(config, &name);
+                note_tool(config, &call_id, &name);
                 let tool = config.tools.iter().find(|tool| tool.name == name);
                 let (output, error) = match tool {
                     Some(tool) => match (tool.handler)(input) {
@@ -1277,9 +1300,13 @@ fn run_client_turn(
     }
 }
 
-fn note_tool(config: &JcodeRunnerConfig, name: &str) {
+fn note_tool(config: &JcodeRunnerConfig, call: &str, name: &str) {
     if let Some(conversation) = config.conversation.as_deref() {
-        conversation.note_tool(name, config.tools.iter().any(|tool| tool.name == name));
+        conversation.note_tool(
+            call,
+            name,
+            config.tools.iter().any(|tool| tool.name == name),
+        );
     }
 }
 
@@ -1704,6 +1731,27 @@ fn scrub_retained_home(home: &Path) -> std::io::Result<()> {
     if sandbox.is_dir() {
         retain_entries(&sandbox, &["jcode"])?;
         retain_entries(&sandbox.join("jcode"), &["sessions", "todos"])?;
+    }
+    Ok(())
+}
+
+/// Stop what an earlier Cruise process left running for a conversation, its
+/// runtime included, and drop the logins and settings that attempt left behind.
+fn stop_leftover_commands(source_home: &Path, session_id: &str) -> std::result::Result<(), String> {
+    let root = source_home.join(SESSION_HOME_DIR);
+    let expected = root.join(session_storage_key(session_id));
+    let Some(home) = find_session_home(&root, &expected, session_id) else {
+        return Ok(());
+    };
+    // A sandbox ends with the process that started it.
+    if !session_is_bubblewrapped(&home).map_err(|error| error.to_string())? {
+        reap::stop_commands(&home, &[], &[])?;
+        if let Err(error) = credential_sync::reclaim_rotated_credentials(source_home, &home) {
+            eprintln!("cruise: warning: could not persist a rotated jcode login: {error}");
+        }
+    }
+    if let Err(error) = scrub_retained_home(&home) {
+        eprintln!("cruise: warning: could not trim a kept jcode session home: {error}");
     }
     Ok(())
 }
