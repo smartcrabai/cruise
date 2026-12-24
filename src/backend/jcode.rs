@@ -331,6 +331,10 @@ fn run_attempt(
                     "session_operation_failed",
                 );
             }
+            // Before the cleanup ends them. A sandbox takes its commands with it.
+            let runtime_lost = !sandbox_attempt
+                && (runtime.client.is_closed()
+                    || !reap::all_running(&home.storage_home, &turn.runtime_processes));
             let attempt = Attempt {
                 processes: (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
                 prompt_sent: turn.prompt_sent,
@@ -339,12 +343,15 @@ fn run_attempt(
             };
             let (cleanup_result, unconfirmed) =
                 stop_attempt(&home.storage_home, &attempt, || runtime.stop(&home));
-            if let Err(error) = unconfirmed {
-                eprintln!("cruise: warning: a failed jcode attempt: {error}");
-                if let Some(conversation) = conversation {
+            if let Some(conversation) = conversation {
+                if unconfirmed.is_err() {
                     conversation
                         .block("the previous attempt's commands could not be confirmed stopped");
                 }
+                conversation.attempt_ended(runtime_lost);
+            }
+            if let Err(error) = unconfirmed {
+                eprintln!("cruise: warning: a failed jcode attempt: {error}");
             }
             if cleanup_result.is_err() {
                 record_failure(
@@ -1197,8 +1204,16 @@ fn run_client_turn(
                 ..
             } => text.replace(message_id, replacement),
             ApiEvent::TextDone { message_id, .. } => text.finish_message(message_id.as_ref()),
-            ApiEvent::ToolStart { name, .. } | ApiEvent::ToolExec { name, .. } => {
-                note_tool(config, &name);
+            ApiEvent::ToolStart { call_id, name, .. }
+            | ApiEvent::ToolExec { call_id, name, .. } => {
+                note_tool(config, &call_id, &name);
+            }
+            ApiEvent::ToolDone {
+                call_id, output, ..
+            } => {
+                if let Some(conversation) = config.conversation.as_deref() {
+                    conversation.call_finished(&call_id, &output);
+                }
             }
             ApiEvent::ToolCall {
                 session_id: tool_session,
@@ -1206,7 +1221,7 @@ fn run_client_turn(
                 name,
                 input,
             } => {
-                note_tool(config, &name);
+                note_tool(config, &call_id, &name);
                 let tool = config.tools.iter().find(|tool| tool.name == name);
                 let (output, error) = match tool {
                     Some(tool) => match (tool.handler)(input) {
@@ -1277,9 +1292,13 @@ fn run_client_turn(
     }
 }
 
-fn note_tool(config: &JcodeRunnerConfig, name: &str) {
+fn note_tool(config: &JcodeRunnerConfig, call: &str, name: &str) {
     if let Some(conversation) = config.conversation.as_deref() {
-        conversation.note_tool(name, config.tools.iter().any(|tool| tool.name == name));
+        conversation.note_tool(
+            call,
+            name,
+            config.tools.iter().any(|tool| tool.name == name),
+        );
     }
 }
 

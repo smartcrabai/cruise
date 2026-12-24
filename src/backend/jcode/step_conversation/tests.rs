@@ -18,7 +18,7 @@ fn reading_tools_leave_the_attempt_as_it_was() {
     let conversation = begun(dir.path());
 
     for name in ["read", "functions.read_file", "Grep", "agentgrep"] {
-        conversation.note_tool(name, false);
+        conversation.note_tool("call", name, false);
     }
     conversation.block("unused");
 
@@ -41,7 +41,7 @@ fn any_other_tool_keeps_the_conversation() {
         let dir = temp();
         let conversation = begun(dir.path());
 
-        conversation.note_tool(name, custom);
+        conversation.note_tool("call", name, custom);
 
         assert!(conversation.is_pending(), "{name}");
         assert_eq!(conversation.ran_commands(), commands, "{name}");
@@ -51,7 +51,7 @@ fn any_other_tool_keeps_the_conversation() {
 #[test]
 fn the_record_outlives_the_attempt_until_the_step_succeeds() {
     let dir = temp();
-    begun(dir.path()).note_tool("bash", false);
+    begun(dir.path()).note_tool("call", "bash", false);
 
     let again = StepConversation::open(Some("s1"), Some(dir.path()), "implement");
     assert!(again.is_pending());
@@ -67,7 +67,7 @@ fn resetting_a_session_forgets_every_step() {
     for step in ["implement", "parent/child"] {
         let conversation = StepConversation::open(Some("s1"), Some(dir.path()), step);
         conversation.begin("session_1", &dir.path().join("jcode"), PROMPT);
-        conversation.note_tool("edit", false);
+        conversation.note_tool("call", "edit", false);
     }
 
     clear_session(dir.path());
@@ -81,7 +81,7 @@ fn resetting_a_session_forgets_every_step() {
 fn a_blocked_conversation_stops_the_step_every_time() {
     let dir = temp();
     let conversation = begun(dir.path());
-    conversation.note_tool("bash", false);
+    conversation.note_tool("call", "bash", false);
     conversation.block("the saved conversation could not be reopened");
 
     for conversation in [

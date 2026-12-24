@@ -105,7 +105,7 @@ jcode 子智能体模型必须解析为有效的非空模型。
 
 适用于模型全部为 jcode 的工作流步骤。如果模型使用过读取以外的工具（`read`、`agentgrep` 及其别名以外）之后尝试失败，Cruise 不会再次发送原始提示。下一次尝试会重新打开同一个 jcode 会话，只发送一条固定指令：继续任务、不要重复已完成的操作、先检查当前状态。模型切换、同一模型重试、`if.fail.retry`、步骤超时和并行子步骤（每个子步骤有自己的会话）都适用。如果模型只做了读取或没有使用工具，则像以前一样从头开始。重试次数、回退顺序和冷却时间不变。
 
-无法安全继续时，Cruise 不发送任何内容并停止该步骤：保存的会话无法打开或其中没有原始提示、无法确认前一次尝试的命令已停止（在 Windows 上总是如此），或该步骤的模型不再全部为 jcode。此时会显示 `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.`。请检查工作树后运行 `cruise run <session-id>`；在重置会话让该步骤从头开始之前，会因相同原因再次停止。
+无法安全继续时，Cruise 不发送任何内容并停止该步骤：保存的会话无法打开或其中没有原始提示、无法确认前一次尝试的命令已停止（在 Windows 上总是如此）、可运行命令的工具尚未结束时 jcode 就已退出（包括 jcode 移到后台的命令），或该步骤的模型不再全部为 jcode。此时会显示 `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.`。请检查工作树后运行 `cruise run <session-id>`；在重置会话让该步骤从头开始之前，会因相同原因再次停止。
 
 会话会保留到该步骤成功，或会话被重置、完成或删除。在此期间，其专用 jcode home 只保存会话内容，不含登录信息、设置或日志。剩余风险：
 

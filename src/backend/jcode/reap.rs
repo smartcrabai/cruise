@@ -42,6 +42,16 @@ pub(super) fn runtime_processes(home: &Path) -> Vec<Identity> {
         .collect()
 }
 
+/// Whether there are `processes` and every one of them is still running.
+pub(super) fn all_running(home: &Path, processes: &[Identity]) -> bool {
+    !processes.is_empty()
+        && platform::list(&marker(home)).is_ok_and(|live| {
+            processes
+                .iter()
+                .all(|identity| live.iter().any(|process| process.identity == *identity))
+        })
+}
+
 /// The commands running now, to be found again once their parents are gone.
 pub(super) fn commands(home: &Path, runtime: &[Identity]) -> Vec<Identity> {
     platform::list(&marker(home))

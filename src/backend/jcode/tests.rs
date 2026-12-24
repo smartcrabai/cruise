@@ -2532,7 +2532,8 @@ fn continuing_harness(
 fn run_continuation(history: Option<Vec<&'static str>>) -> (Arc<StepConversation>, Vec<String>) {
     let conversation = StepConversation::open(Some("s1"), None, "implement");
     conversation.begin("saved-session", Path::new("unused"), "do the task");
-    conversation.note_tool("bash", false);
+    conversation.note_tool("earlier", "bash", false);
+    conversation.call_finished("earlier", "done");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let client = continuing_harness(history, Arc::clone(&requests));
     let config = JcodeRunnerConfig {
@@ -2679,4 +2680,70 @@ fn a_kept_home_holds_only_the_conversation() {
         assert!(home.join(kept).exists(), "{kept} is gone");
     }
     assert!(outside.exists(), "the link target was removed");
+}
+
+/// The harness goes away after a `bash` call, with `output` when it answered.
+#[test]
+fn a_runtime_lost_with_an_unfinished_command_stops_the_step() {
+    let moved = "Tool 'bash' was moved to background automatically after 3 seconds";
+    for (output, stopped) in [
+        (None, true),
+        (Some(moved), true),
+        (Some("Command started in background."), true),
+        (Some("late"), false),
+    ] {
+        let client = fake_harness(move |frame, writer| match &frame.request {
+            ApiRequest::CreateSession { .. } => send_reply(
+                frame,
+                jcode_sdk::ApiEvent::Attached {
+                    session: session("new-session"),
+                },
+                writer,
+            ),
+            ApiRequest::SendMessage { session_id, .. } => {
+                send_message_accepted(writer, session_id);
+                send_event(
+                    jcode_sdk::ApiEvent::ToolStart {
+                        session_id: session_id.clone(),
+                        call_id: "call".to_string(),
+                        name: "bash".to_string(),
+                    },
+                    writer,
+                );
+                if let Some(output) = output {
+                    send_event(
+                        jcode_sdk::ApiEvent::ToolDone {
+                            session_id: session_id.clone(),
+                            call_id: "call".to_string(),
+                            name: "bash".to_string(),
+                            output: output.to_string(),
+                            error: None,
+                        },
+                        writer,
+                    );
+                }
+                writer
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap_or_else(|error| panic!("{error}"));
+            }
+            request => panic!("unexpected request: {request:?}"),
+        });
+        let conversation = StepConversation::open(Some("s1"), None, "implement");
+        let config = JcodeRunnerConfig {
+            conversation: Some(Arc::clone(&conversation)),
+            ..Default::default()
+        };
+        let (chunks, worker) = spawn_turn(client, config);
+        while chunks.recv().is_ok() {}
+        let result = worker
+            .join()
+            .unwrap_or_else(|_| panic!("turn worker panicked"))
+            .0;
+        assert!(result.is_err(), "{output:?}");
+
+        conversation.attempt_ended(true);
+
+        assert_eq!(conversation.stop_error().is_some(), stopped, "{output:?}");
+        assert!(conversation.is_pending());
+    }
 }

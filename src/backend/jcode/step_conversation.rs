@@ -5,7 +5,7 @@
 //! The record is written beside the session state before the prompt is sent.
 //! It stays until the step succeeds or a person resets or deletes the session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io::{self, Write as _};
@@ -69,6 +69,8 @@ pub(super) struct Record {
     pub(super) ran_commands: bool,
     /// Why the conversation cannot be continued.
     pub(super) blocked: Option<String>,
+    /// Calls that may have started commands and have not finished.
+    pub(super) open_calls: BTreeSet<String>,
     owner: String,
 }
 
@@ -142,8 +144,9 @@ impl StepConversation {
         });
     }
 
-    /// Note a tool the model is using.
-    pub(crate) fn note_tool(&self, name: &str, custom: bool) {
+    /// Note a tool the model is using. A `call` that may start commands stays
+    /// open until [`Self::call_finished`].
+    pub(crate) fn note_tool(&self, call: &str, name: &str, custom: bool) {
         let name = name.strip_prefix("functions.").unwrap_or(name);
         if !custom && READ_ONLY_TOOLS.contains(&name) {
             return;
@@ -153,8 +156,51 @@ impl StepConversation {
             if let Some(record) = record {
                 record.used_effects = true;
                 record.ran_commands |= commands;
+                if commands {
+                    record.open_calls.insert(call.to_string());
+                }
             }
         });
+    }
+
+    /// A call returned `output`. jcode also answers for a command it has only
+    /// moved to the background, which leaves the call open.
+    pub(super) fn call_finished(&self, call: &str, output: &str) {
+        if output.contains("to background") || output.contains("in background") {
+            return;
+        }
+        let open = lock(&self.record)
+            .as_ref()
+            .is_some_and(|record| record.open_calls.contains(call));
+        if open {
+            self.update(|record| {
+                if let Some(record) = record {
+                    record.open_calls.remove(call);
+                }
+            });
+        }
+    }
+
+    /// An attempt is over. Commands of an open call cannot be traced once the
+    /// runtime is gone; otherwise they were stopped along with it.
+    pub(super) fn attempt_ended(&self, runtime_lost: bool) {
+        let open = lock(&self.record)
+            .as_ref()
+            .is_some_and(|record| !record.open_calls.is_empty());
+        if !open {
+            return;
+        }
+        if runtime_lost {
+            self.block(
+                "a tool had not finished when jcode exited, so its commands may still be running",
+            );
+        } else {
+            self.update(|record| {
+                if let Some(record) = record {
+                    record.open_calls.clear();
+                }
+            });
+        }
     }
 
     /// Give up on continuing. Only a record with effects can be blocked: without

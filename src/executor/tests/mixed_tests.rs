@@ -1493,7 +1493,7 @@ async fn an_unconfirmed_stop_ends_the_step_without_another_attempt() {
             |_, _| {
                 attempts += 1;
                 conversation.begin("session_1", temp.path(), "do it");
-                conversation.note_tool("bash", false);
+                conversation.note_tool("call", "bash", false);
                 conversation
                     .block("the previous attempt's commands could not be confirmed stopped");
                 Ok(canned(vec![limit_chunk()]))

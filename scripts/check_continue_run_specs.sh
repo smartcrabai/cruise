@@ -59,6 +59,7 @@ simulate today noOverlapWithCommand violation
 simulate forgetsMark firstNeverResent violation
 simulate looseAllowlist firstNeverResent violation
 simulate noReap noOverlapWithCommand violation
+simulate ignoresRuntimeExit noOverlapWithCommand violation
 simulate fallsBackToResend stopsWhenUnusable violation
 simulate fallsBackToResend firstNeverResent violation
 simulate losesReadOnly readOnlyNeverWrites violation
