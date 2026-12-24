@@ -190,7 +190,7 @@ build_local_docker_image() {
   local context tag target=x86_64-unknown-linux-gnu
   context=$(mktemp -d "$RUN/docker-context.XXXXXX") || return
   mkdir -p "$context/bin/amd64" || return
-  cargo +stable build --locked --release --target "$target" --bin cruise --bin cruise-runtime || return
+  cargo build --locked --release --target "$target" --bin cruise --bin cruise-runtime || return
   cp Dockerfile "$context/Dockerfile" || return
   cp "target/$target/release/cruise" "$context/bin/amd64/cruise" || return
   cp "target/$target/release/cruise-runtime" "$context/bin/amd64/cruise-runtime" || return
@@ -259,13 +259,13 @@ run_token_exchange_checks() (
   bun run test
 )
 
-run_check rustup-stable-update rustup update stable
+run_check rustup-repository-toolchain rustup toolchain install
 run_check rustup-pinned-toolchain rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
 
 run_check cargo-manifest-lint taplo lint Cargo.toml
 run_check cargo-manifest-format taplo fmt --check --option reorder_keys=true Cargo.toml
-run_check cargo-format cargo +stable fmt -- --check
-run_check cargo-clippy cargo +stable clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
+run_check cargo-format cargo fmt -- --check
+run_check cargo-clippy cargo clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
 run_check rust-ci-tests python3 scripts/ci_cargo_test.py
 run_check kani-proofs bash scripts/check_kani.sh
 
