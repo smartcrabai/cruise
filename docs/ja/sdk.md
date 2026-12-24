@@ -119,6 +119,7 @@ workflow-level `computer_use` の既定値は `false` です。`true` にする�
 
 - 指示があっても、モデルが同じ操作を繰り返す可能性があります。
 - `&` や `nohup` で切り離した command は停止を免れることがあります。以前の試行が command を実行できる tool を使った場合は警告します。
+- macOS では Apple 製の program(`/bin/sh`、`/bin/sleep` など OS 付属のもの)の環境変数を読めないため、切り離された後のそれらは見つけることも停止することもできません。
 - parallel block を再試行すると、成功した child も再実行されます。
 - crash の後は、Cruise が停止する前に runtime から離れた command が動き続けることがあります。
 

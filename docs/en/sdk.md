@@ -122,6 +122,7 @@ The conversation is kept until the step succeeds or the session is reset, comple
 
 - The model may still repeat an operation despite the instruction.
 - A command detached with `&` or `nohup` can survive the stop; Cruise warns when an earlier attempt used a tool that can run commands.
+- On macOS the environment of Apple's own programs (such as `/bin/sh`, `/bin/sleep` or anything else shipped with the system) cannot be read, so Cruise cannot find or stop one of them once it has detached.
 - Retrying a parallel block runs its successful children again.
 - After a crash, a command that left the runtime before Cruise could stop it may keep running.
 
