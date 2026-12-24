@@ -1109,6 +1109,9 @@ fn run_client_turn(
     // Set before sending: a failed send may still have reached the model.
     *prompt_sent = true;
     let sent = if continuation.is_some() {
+        if let Some(conversation) = conversation {
+            conversation.resume();
+        }
         client.send_message_with_reminder(
             &session.session_id,
             "",
@@ -1723,6 +1726,27 @@ fn scrub_retained_home(home: &Path) -> std::io::Result<()> {
     if sandbox.is_dir() {
         retain_entries(&sandbox, &["jcode"])?;
         retain_entries(&sandbox.join("jcode"), &["sessions", "todos"])?;
+    }
+    Ok(())
+}
+
+/// Stop what an earlier Cruise process left running for a conversation, its
+/// runtime included, and drop the logins and settings that attempt left behind.
+fn stop_leftover_commands(source_home: &Path, session_id: &str) -> std::result::Result<(), String> {
+    let root = source_home.join(SESSION_HOME_DIR);
+    let expected = root.join(session_storage_key(session_id));
+    let Some(home) = find_session_home(&root, &expected, session_id) else {
+        return Ok(());
+    };
+    // A sandbox ends with the process that started it.
+    if !session_is_bubblewrapped(&home).map_err(|error| error.to_string())? {
+        reap::stop_commands(&home, &[], &[])?;
+        if let Err(error) = credential_sync::reclaim_rotated_credentials(source_home, &home) {
+            eprintln!("cruise: warning: could not persist a rotated jcode login: {error}");
+        }
+    }
+    if let Err(error) = scrub_retained_home(&home) {
+        eprintln!("cruise: warning: could not trim a kept jcode session home: {error}");
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ GitHub (`gh`) and GitLab (`glab`) are supported. The forge is detected from the 
 
 Prompt steps accept `permission: read-only | edit | full` (default `full`; see the **cruise-config** skill). A `read-only` step that changes the workspace fails with "read-only step changed the workspace"; this is snapshot-diff detection, not a sandbox. Command-only backends/chains reject restricted modes at validation; mixed chains skip command candidates for `read-only`/`edit` prompts and use the remaining jcode candidates in order. The built-in `research` workflow and the inventory/audit/triage phases of `security` require these SDK read-only permissions; security's repair and verification phases use full permission. If neither `command:` nor `sdk:` remains set after workflow and applicable defaults are resolved, Cruise falls back to `sdk: jcode`.
 
-After a failed jcode attempt that may have changed something, `cruise run <id>` continues the same conversation without resending the step prompt (while the daemon keeps running). `cannot continue step ...` means check the working tree; only a session reset starts that step over.
+After a failed jcode attempt that may have changed something, `cruise run <id>` continues the same conversation without resending the step prompt, also after a daemon restart. `cannot continue step ...` means check the working tree; only a session reset starts that step over.
 
 Prompt `disallowed_tools` uses SDK-neutral `web`, `subagent`, `mcp`,
 `mcp:<name>`, and `shell:<prefix>` denies. Step lists add to workflow defaults,
