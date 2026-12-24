@@ -1207,10 +1207,8 @@ fn workflow_identity(
     match config {
         crate::session_config::SessionConfigRef::File { path } => (
             "file",
-            path.file_name().map_or_else(
-                || Cow::Borrowed("unknown"),
-                std::ffi::OsStr::to_string_lossy,
-            ),
+            path.file_name()
+                .map_or(Cow::Borrowed("unknown"), std::ffi::OsStr::to_string_lossy),
         ),
         crate::session_config::SessionConfigRef::BuiltinSnapshot { name } => {
             let name = match name.as_deref() {
@@ -1222,10 +1220,9 @@ fn workflow_identity(
         }
         crate::session_config::SessionConfigRef::RepoSnapshot { relative_path } => (
             "repo_snapshot",
-            relative_path.file_name().map_or_else(
-                || Cow::Borrowed("unknown"),
-                std::ffi::OsStr::to_string_lossy,
-            ),
+            relative_path
+                .file_name()
+                .map_or(Cow::Borrowed("unknown"), std::ffi::OsStr::to_string_lossy),
         ),
         crate::session_config::SessionConfigRef::InlineSnapshot => {
             ("inline", Cow::Borrowed("inline"))

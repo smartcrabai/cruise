@@ -1,2 +1,4 @@
 [toolchain]
-channel = "stable"
+# Pinned so a new stable Clippy cannot fail unrelated pull requests; Renovate updates it.
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]

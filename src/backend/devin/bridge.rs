@@ -65,10 +65,11 @@ struct Shared {
     /// `tools/call` requests received, so a turn knows Devin used a tool.
     tool_calls: AtomicUsize,
     /// Clones of every live connection stream so [`ToolBridge::stop`] can
-    /// unblock their reads.
+    /// close them and, where the platform allows it, unblock their reads.
     connections: Mutex<Vec<TcpStream>>,
-    /// Join handles of the per-connection threads.
-    handlers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Read-held while a request is answered, so [`ToolBridge::stop`] can
+    /// wait for running handlers without joining their threads.
+    in_flight: RwLock<()>,
 }
 
 /// Loopback TCP server executing Cruise's tools for one Devin session.
@@ -76,7 +77,8 @@ struct Shared {
 /// [`ToolBridge::start`] binds an ephemeral loopback port and spawns an accept
 /// loop; [`ToolBridge::mcp_server`] renders the ACP `McpServerStdio` JSON that
 /// makes Devin spawn the stdio bridge child. Dropping (or [`ToolBridge::stop`])
-/// closes the listener and every live connection and joins the threads.
+/// closes the listener and every live connection and waits for running
+/// requests.
 pub(crate) struct ToolBridge {
     addr: SocketAddr,
     token: String,
@@ -106,7 +108,7 @@ impl ToolBridge {
             ready: AtomicBool::new(false),
             tool_calls: AtomicUsize::new(0),
             connections: Mutex::new(Vec::new()),
-            handlers: Mutex::new(Vec::new()),
+            in_flight: RwLock::new(()),
         });
         let accept_shared = Arc::clone(&shared);
         let accept_thread = std::thread::Builder::new()
@@ -165,8 +167,8 @@ impl ToolBridge {
         self.shared.tool_calls.load(Ordering::SeqCst)
     }
 
-    /// Close the listener and all live connections, join the threads, and
-    /// return the final count of tool calls received.
+    /// Close the listener and all live connections, wait for running
+    /// requests, and return the final count of tool calls received.
     pub(crate) fn stop(mut self) -> usize {
         self.shutdown();
         self.tool_calls()
@@ -184,17 +186,20 @@ impl ToolBridge {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        // Unblock every connection thread parked in a read, then join them.
         if let Ok(connections) = self.shared.connections.lock() {
             for stream in connections.iter() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
-        if let Ok(mut handlers) = self.shared.handlers.lock() {
-            for handle in handlers.drain(..) {
-                let _ = handle.join();
-            }
-        }
+        // Wait for running handlers only. Connection threads are not joined:
+        // on Windows `shutdown` does not wake a `recv` that is already
+        // blocked, so such a thread lives until its peer closes.
+        drop(
+            self.shared
+                .in_flight
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 }
 
@@ -225,16 +230,10 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
                 .push(clone);
         }
         let conn_shared = Arc::clone(shared);
-        let spawned = std::thread::Builder::new()
+        // A failed spawn drops the stream; `shutdown` closes the clone.
+        let _ = std::thread::Builder::new()
             .name("devin-tool-bridge-conn".to_string())
             .spawn(move || handle_connection(&stream, &conn_shared));
-        if let Ok(handle) = spawned {
-            shared
-                .handlers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(handle);
-        }
     }
 }
 
@@ -292,6 +291,13 @@ fn run_connection(
         let frame = line.trim_end();
         if frame.is_empty() {
             continue;
+        }
+        let _running = shared
+            .in_flight
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return;
         }
         let Some(response) = answer_request(frame, shared) else {
             continue;
@@ -1047,6 +1053,8 @@ mod tests {
         conn.write_all(format!(r#"{{"token":"{}"}}"#, bridge.token).as_bytes())
             .and_then(|()| conn.write_all(b"\n"))
             .unwrap_or_else(|e| panic!("write: {e}"));
+        // Let the connection thread block in its next read before stopping.
+        std::thread::sleep(Duration::from_millis(200));
 
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
