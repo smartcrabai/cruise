@@ -101,6 +101,19 @@ jcode 子智能体模型必须解析为有效的非空模型。
 `sdk: jcode` 使用官方 jcode Rust SDK，要求 jcode v0.88.0 或更高版本。启动时，Cruise 会验证 SDK 握手和所需能力（`sessions`，以及在注册了自定义工具时所需的 `session_tools`）；不会探测 CLI 版本。如果缺少所需能力，请升级 jcode。`model`、`plan_model` 和步骤级 `model` 字段接受 `provider/model[:effort]` 或裸模型。每次实际执行的 jcode 提示都必须解析出模型：普通提示先使用步骤 `model`，然后回退到工作流/默认 `model`；规划调用先使用 `plan_model`，然后回退到 `model`。已配置的 jcode 默认值、`JCODE_MODEL` 或恢复的会话都不能替代缺失的 Cruise 模型。缺少模型时，会创建或保留用户的 `default.yaml` 模板，并停止该请求。推理强度后缀通过 SDK 应用。
 
 <a id="sdk-devin"></a>
+#### 从失败的尝试处继续
+
+适用于模型全部为 jcode 的工作流步骤。如果模型使用过读取以外的工具（`read`、`agentgrep` 及其别名以外）之后尝试失败，Cruise 不会再次发送原始提示。下一次尝试会重新打开同一个 jcode 会话，只发送一条固定指令：继续任务、不要重复已完成的操作、先检查当前状态。模型切换、同一模型重试、`if.fail.retry`、步骤超时和并行子步骤（每个子步骤有自己的会话）都适用。如果模型只做了读取或没有使用工具，则像以前一样从头开始。重试次数、回退顺序和冷却时间不变。
+
+无法安全继续时，Cruise 不发送任何内容并停止该步骤：保存的会话无法打开或其中没有原始提示、无法确认前一次尝试的命令已停止（在 Windows 上总是如此），或该步骤的模型不再全部为 jcode。此时会显示 `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.`。请检查工作树后运行 `cruise run <session-id>`；在重置会话让该步骤从头开始之前，会因相同原因再次停止。
+
+会话会保留到该步骤成功，或会话被重置、完成或删除。在此期间，其专用 jcode home 只保存会话内容，不含登录信息、设置或日志。剩余风险：
+
+- 即使有指令，模型仍可能重复某个操作。
+- 用 `&` 或 `nohup` 脱离的命令可能未被停止；如果先前的尝试使用过可运行命令的工具，Cruise 会给出警告。
+- 重试并行块会再次运行已成功的子步骤。
+- 该记录仅在守护进程运行期间有效。守护进程重启后，步骤从头开始。
+
 ### `sdk: devin` — 通过 ACP 使用 Devin CLI
 
 `sdk: devin` 通过 Agent Client Protocol（ACP）调用 [Devin CLI](https://docs.devin.ai/cli) 执行提示。可在顶层设置 `sdk: devin`，在 `model` / `plan_model` 数组的候选对象中设置 `{model: <name>, sdk: devin}`，或使用 `CRUISE_SDK=devin`、`cruise exec --instant --sdk devin`。

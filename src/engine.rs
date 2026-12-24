@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use console::style;
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 
+use crate::backend::jcode::step_conversation;
 use crate::cancellation::CancellationToken;
 use crate::condition::{should_skip, should_skip_due_to_when};
 use crate::config::{FailAction, NoFileChangesAction, SkipCondition, WorkflowConfig};
@@ -2005,6 +2006,11 @@ pub(crate) async fn run_prompt_step(
             }
         }
     };
+    let conversation = step_conversation::StepConversation::open(
+        usage_session_id,
+        usage_session_id.and(vars.artifacts_root().and_then(std::path::Path::parent)),
+        timeout_step_name,
+    );
     let prompt_result = {
         let on_notice = |msg: &str| {
             if let Some(spinner) = &spinner {
@@ -2014,7 +2020,7 @@ pub(crate) async fn run_prompt_step(
                 cb("info", msg);
             }
         };
-        let run_future = executor.run_with_candidate_origin(
+        let run = executor.run_with_candidate_origin(
             crate::executor::PromptRun {
                 usage: Some(crate::usage::UsageScope {
                     session_id: usage_session_id,
@@ -2045,6 +2051,7 @@ pub(crate) async fn run_prompt_step(
             sandbox_access,
             candidate_object_command,
         );
+        let run_future = step_conversation::scope(Arc::clone(&conversation), run);
 
         if let Some(duration) = timeout {
             tokio::pin!(run_future);
@@ -2079,6 +2086,14 @@ pub(crate) async fn run_prompt_step(
         }
     };
     let prompt_result = match prompt_result {
+        // A timeout must not move on while the conversation cannot be continued,
+        // e.g. because its commands may still be running.
+        Err(_)
+            if !cancel_token.is_some_and(CancellationToken::is_cancelled)
+                && let Some(error) = conversation.stop_error() =>
+        {
+            Err(error)
+        }
         // A parallel parent can retry its whole block after timing out.
         Err(error @ CruiseError::Interrupted) if candidate_object_command && !console_output => {
             Err(CruiseError::PromptReplayBlocked(Box::new(error)))
@@ -2119,6 +2134,7 @@ pub(crate) async fn run_prompt_step(
 
     let skip_step_reason =
         skip_reason_store.and_then(|store| store.lock().ok().and_then(|mut guard| guard.take()));
+    conversation.finish();
     Ok((skip_step_reason, advice))
 }
 

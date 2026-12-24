@@ -109,6 +109,19 @@ jcode の subagent model は有効な空でない model に解決される必要
 workflow-level `computer_use` の既定値は `false` です。`true` にすると macOS 上の prompt turn で jcode の `macos_computer_use` desktop-control tool を許可します。prompt step では `computer_use: true` または `false` を指定して workflow default を上書きできます。この tool は macOS 専用で、Linux では設定の効果はなく、jcode backend が必要です。ユーザーには macOS の Accessibility と Screen Recording permission が必要です。
 
 <a id="sdk-devin"></a>
+#### 失敗した試行の続きから進める
+
+対象は、モデルがすべて jcode の workflow step です。モデルが読み取り以外の tool（`read`、`agentgrep` とその別名以外）を使った後に試行が失敗すると、Cruise は最初の prompt を二度と送りません。次の試行は同じ jcode の会話を開き直し、「続きを進め、完了した操作を繰り返さず、先に現在の状態を確認する」という固定の指示だけを送ります。model の切り替え、同じ model の再試行、`if.fail.retry`、step の timeout、parallel の child（child ごとに会話を持つ）が対象です。読み取りだけ、または tool を使わなかった場合は、従来どおり最初からやり直します。再試行回数、fallback の順序、cooldown は変わりません。
+
+安全に続けられないときは、何も送らずに step を止めます。保存した会話を開けない、または最初の prompt が会話にない場合、前の試行の command の停止を確認できない場合（Windows では常に該当）、step の model がすべて jcode ではなくなった場合です。`Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.` を表示します。working tree を確認してから `cruise run <session-id>` を実行してください。session を reset して step を最初からやり直すまで、同じ理由で止まります。
+
+会話は、step が成功するか、session が reset・完了・削除されるまで残します。その間、専用の jcode home には会話だけがあり、login、設定、log は残りません。残るリスク:
+
+- 指示があっても、モデルが同じ操作を繰り返す可能性があります。
+- `&` や `nohup` で切り離した command は停止を免れることがあります。以前の試行が command を実行できる tool を使った場合は警告します。
+- parallel block を再試行すると、成功した child も再実行されます。
+- この記憶は daemon が動いている間だけ保たれます。daemon の再起動後は、step を最初からやり直します。
+
 ### `sdk: devin` — ACP 経由の Devin CLI
 
 `sdk: devin` は Agent Client Protocol（ACP）を使い、[Devin CLI](https://docs.devin.ai/cli) で prompt を実行します。top-level（`sdk: devin`）、candidate object（`model` / `plan_model` 配列内の `{model: <name>, sdk: devin}`）、`CRUISE_SDK=devin`、または `cruise exec --instant --sdk devin` で選択できます。

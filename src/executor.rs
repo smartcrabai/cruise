@@ -17,7 +17,9 @@ use opentelemetry::trace::FutureExt as OtelFutureExt;
 
 use crate::backend::devin::{self, DevinRunnerConfig, stream_agent as stream_devin_agent};
 use crate::backend::effort::split_thinking_suffix;
-use crate::backend::jcode::{self, JcodeRunnerConfig, stream_agent as stream_jcode_agent};
+use crate::backend::jcode::{
+    self, JcodeRunnerConfig, step_conversation, stream_agent as stream_jcode_agent,
+};
 use crate::backend::stream::{
     ChunkOutcome, ChunkReducer, DevinRefusal, Folded, LineBuffer, StreamChunk,
 };
@@ -646,6 +648,23 @@ impl Executor {
                     .iter()
                     .any(|candidate| candidate.backend.supports_bubblewrap())
             });
+        if let Some(conversation) = step_conversation::current() {
+            if let Some(error) = conversation.stop_error() {
+                return Err(error);
+            }
+            let jcode_only =
+                candidates
+                    .as_ref()
+                    .map_or(matches!(self, Self::Jcode), |candidates| {
+                        candidates
+                            .runnable
+                            .iter()
+                            .all(|candidate| candidate.backend == Sdk::Jcode.into())
+                    });
+            if !jcode_only && conversation.is_pending() {
+                return Err(conversation.stopped("the step's models are no longer all jcode"));
+            }
+        }
         let isolated_jcode = if strict_isolation {
             require_isolation(bubblewrap_probe)?
         } else {
@@ -1305,6 +1324,7 @@ async fn run_with_candidates_inner(
         .iter()
         .any(|candidate| candidate.backend != Sdk::Jcode.into());
     let primary = &candidates[0];
+    let conversation = step_conversation::current().filter(|_| !typed_replay);
     if explicit_backends && let Some(policy) = &policy {
         policy.validate_candidates(&candidates)?;
     }
@@ -1416,6 +1436,11 @@ async fn run_with_candidates_inner(
             };
             if req.cancel_token.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CruiseError::Interrupted);
+            }
+            if let Some(cb) = req.on_notice
+                && conversation.as_ref().is_some_and(|c| c.ran_commands())
+            {
+                cb("Warning: commands detached by an earlier attempt (`&`, `nohup`) may still be running; check for leftover processes.");
             }
             let rx_std = match start(sdk, model.as_deref(), cooldown_model) {
                 Ok(rx_std) => rx_std,
@@ -1624,6 +1649,11 @@ async fn run_with_candidates_inner(
             }
         };
 
+        if let Some(error) = conversation.as_ref().and_then(|c| c.stop_error()) {
+            attempt.set_error_type(failed.error_type());
+            attempt.finish("error");
+            return Err(error);
+        }
         let (failure, streamed) = failed.failure();
         let (action, retry_class) = {
             let _guard = attempt.context().attach();
@@ -1683,6 +1713,11 @@ async fn run_with_candidates_inner(
                     );
                 }
                 notify_candidate_exhaustion(req.on_notice, &engine, failed.message());
+                if let Some(cb) = req.on_notice
+                    && let Some(notice) = conversation.as_ref().and_then(|c| c.kept_notice())
+                {
+                    cb(&notice);
+                }
                 let error = if strict_isolation
                     && matches!(
                         retry_class,
@@ -1810,6 +1845,16 @@ async fn run_sdk(
     let subagent = req
         .subagent_model
         .map(|entry| resolve_entry(entry, Sdk::Jcode));
+    // Only a chain made of jcode alone continues a conversation.
+    let jcode_only = candidates
+        .as_ref()
+        .map_or(base == Sdk::Jcode.into(), |candidates| {
+            candidates
+                .runnable
+                .iter()
+                .all(|candidate| candidate.backend == Sdk::Jcode.into())
+        });
+    let conversation = step_conversation::current().filter(|_| jcode_only);
     // Boxed: the retry state machine is large and `run_sdk` is nested in many futures.
     Box::pin(run_with_candidates_inner(
         &req,
@@ -1844,17 +1889,16 @@ async fn run_sdk(
             let subagent_model = subagent
                 .as_ref()
                 .and_then(|candidate| candidate.model.as_deref());
-            stream_jcode_agent(
-                build_jcode_config_with_access(
-                    &req,
-                    model_ref,
-                    subagent_model,
-                    &sandbox_access,
-                    resolve_for_request,
-                )
-                .map_err(PromptAttemptError::Stop)?,
-                req.prompt.to_string(),
+            let mut config = build_jcode_config_with_access(
+                &req,
+                model_ref,
+                subagent_model,
+                &sandbox_access,
+                resolve_for_request,
             )
+            .map_err(PromptAttemptError::Stop)?;
+            config.conversation.clone_from(&conversation);
+            stream_jcode_agent(config, req.prompt.to_string())
         },
     ))
     .await
@@ -2014,6 +2058,8 @@ fn build_jcode_config_with_access(
         tool_policy: req.tool_policy.clone(),
         cancel: req.cancel_token.cloned(),
         keep_session_home: keeps_conversation(req),
+        // Set by `run_sdk`, which knows whether the whole chain is jcode.
+        conversation: None,
     })
 }
 

@@ -37,6 +37,8 @@ use crate::provider_install::release::JCODE_MIN_VERSION;
 mod credential_sync;
 pub(crate) use credential_sync::OAuthStore;
 mod reap;
+pub(crate) mod step_conversation;
+use step_conversation::StepConversation;
 
 #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
 mod linux;
@@ -150,6 +152,8 @@ pub(crate) struct JcodeRunnerConfig {
     pub(crate) env: HashMap<String, String>,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) keep_session_home: bool,
+    /// The workflow step's conversation, when a later attempt may continue it.
+    pub(crate) conversation: Option<Arc<StepConversation>>,
     pub(crate) computer_use: bool,
     pub(crate) sandbox_access: SandboxAccess,
 }
@@ -262,8 +266,17 @@ fn run_attempt(
     tx: &SyncSender<StreamChunk>,
 ) -> std::result::Result<StreamChunk, String> {
     let sandbox_attempt = config.sandbox_access.isolate;
-    let source_home = resolve_source_home(config.cwd.as_deref());
-    let session_key = config.resume_session_id.as_deref().map_or_else(
+    let conversation = config.conversation.as_deref();
+    let continuation = conversation.and_then(StepConversation::pending);
+    let resume_session_id = continuation
+        .as_ref()
+        .map(|record| record.session_id.as_str())
+        .or(config.resume_session_id.as_deref());
+    let source_home = continuation.as_ref().map_or_else(
+        || resolve_source_home(config.cwd.as_deref()),
+        |record| record.source_home.clone(),
+    );
+    let session_key = resume_session_id.map_or_else(
         || uuid::Uuid::new_v4().simple().to_string(),
         session_storage_key,
     );
@@ -276,7 +289,7 @@ fn run_attempt(
     let mut home = prepare_session_home(
         source_home,
         &session_key,
-        config.resume_session_id.as_deref(),
+        resume_session_id,
         &config.mcp_servers,
         sandbox_attempt,
     )
@@ -318,14 +331,21 @@ fn run_attempt(
                     "session_operation_failed",
                 );
             }
-            let cleanup_result = stop_runtime(
-                runtime,
-                &home,
-                // A sandbox has its own pid namespace, which stopping it destroys.
-                (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
-                !matches!(result, Ok(StreamChunk::Done(_))),
-                config.cancel.as_ref(),
-            );
+            let attempt = Attempt {
+                processes: (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
+                prompt_sent: turn.prompt_sent,
+                failed: !matches!(result, Ok(StreamChunk::Done(_))),
+                cancel: config.cancel.as_ref(),
+            };
+            let (cleanup_result, unconfirmed) =
+                stop_attempt(&home.storage_home, &attempt, || runtime.stop(&home));
+            if let Err(error) = unconfirmed {
+                eprintln!("cruise: warning: a failed jcode attempt: {error}");
+                if let Some(conversation) = conversation {
+                    conversation
+                        .block("the previous attempt's commands could not be confirmed stopped");
+                }
+            }
             if cleanup_result.is_err() {
                 record_failure(
                     &mut turn.failure_recorded,
@@ -349,11 +369,21 @@ fn run_attempt(
         }
         Err(error) => Err(error),
     };
+    let pending = conversation.is_some_and(StepConversation::is_pending);
     let finalize_result = finish_session_home(
         &mut home,
         turn.session_id.as_deref(),
-        config.keep_session_home,
+        config.keep_session_home || pending,
     );
+    if !pending && let Some(conversation) = conversation {
+        conversation.forget_unused();
+    }
+    if pending
+        && !config.keep_session_home
+        && let Err(error) = scrub_retained_home(&home.storage_home)
+    {
+        eprintln!("cruise: warning: could not trim a kept jcode session home: {error}");
+    }
     if finalize_result.is_err() {
         record_failure(
             &mut turn.failure_recorded,
@@ -377,39 +407,52 @@ struct TurnState {
     failure_recorded: bool,
     /// The runtime's own processes, known once a prompt is about to be sent.
     runtime_processes: Vec<reap::Identity>,
+    prompt_sent: bool,
 }
 
-/// Stop the runtime and, after a failed, timed-out or interrupted attempt, the
-/// commands it left running.
-fn stop_runtime(
-    runtime: Runtime,
-    home: &SessionHome,
-    processes: Option<&[reap::Identity]>,
+/// What has to be known about an attempt to stop what it left running.
+struct Attempt<'a> {
+    /// `None` for a sandbox, whose pid namespace ends with it.
+    processes: Option<&'a [reap::Identity]>,
+    prompt_sent: bool,
     failed: bool,
-    cancel: Option<&CancellationToken>,
-) -> std::result::Result<(), String> {
+    cancel: Option<&'a CancellationToken>,
+}
+
+/// Run `shutdown` and, after a failed, timed-out or interrupted attempt, stop
+/// the commands it left running. Returns what `shutdown` did and whether the
+/// commands are confirmed gone.
+fn stop_attempt<T>(
+    home: &Path,
+    attempt: &Attempt<'_>,
+    shutdown: impl FnOnce() -> T,
+) -> (T, std::result::Result<(), String>) {
     // A cancelled turn can still end with an ordinary completion.
-    let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-    let processes = processes.filter(|processes| !processes.is_empty());
-    let commands = processes.map(|processes| reap::commands(&home.storage_home, processes));
-    let failed = failed || cancelled();
+    let cancelled = || attempt.cancel.is_some_and(CancellationToken::is_cancelled);
+    let processes = attempt.processes.filter(|processes| !processes.is_empty());
+    let commands = processes.map(|processes| reap::commands(home, processes));
+    let failed = attempt.failed || cancelled();
     let mut unconfirmed = Ok(());
     if failed && let Some(processes) = processes {
         // While the daemon still parents them.
-        unconfirmed = reap::stop_commands(&home.storage_home, processes, &[]);
+        unconfirmed = reap::stop_commands(home, processes, &[]);
     }
-    let stopped = runtime.stop(home);
+    let stopped = shutdown();
     // A deadline or an interrupt can also arrive while the runtime shuts down,
     // and what it started meanwhile is caught here too.
-    if let Some(commands) = commands
-        && (failed || cancelled())
-    {
-        unconfirmed = unconfirmed.and(reap::stop_commands(&home.storage_home, &[], &commands));
+    if failed || cancelled() {
+        if let Some(commands) = commands {
+            unconfirmed = unconfirmed.and(reap::stop_commands(home, &[], &commands));
+        } else if attempt.prompt_sent && attempt.processes.is_some() {
+            // Not even the runtime could be seen, so nothing it started can be
+            // ruled out.
+            unconfirmed = reap::stop_commands(home, &[], &[]).and(Err(
+                "could not confirm that its commands stopped: its runtime processes were not found"
+                    .to_string(),
+            ));
+        }
     }
-    if let Err(error) = unconfirmed {
-        eprintln!("cruise: warning: a failed jcode attempt: {error}");
-    }
-    stopped
+    (stopped, unconfirmed)
 }
 
 struct Runtime {
@@ -866,6 +909,7 @@ fn run_client_turn(
         session_id,
         failure_recorded,
         runtime_processes,
+        prompt_sent,
     } = turn;
     if !client.supports("sessions") {
         record_failure(failure_recorded, "session", "sdk_sessions_unsupported");
@@ -883,11 +927,18 @@ fn run_client_turn(
         .cwd
         .as_deref()
         .map(|path| path.to_string_lossy().into_owned());
-    let session = match config.resume_session_id.as_deref() {
+    let conversation = config.conversation.as_deref();
+    let continuation = conversation.and_then(StepConversation::pending);
+    let resume_session_id = continuation
+        .as_ref()
+        .map(|record| record.session_id.as_str())
+        .or(config.resume_session_id.as_deref());
+    let session = match resume_session_id {
         Some(id) => match client.attach_session(id) {
             Ok(session) => session,
             Err(error)
-                if !home.resume_session_found
+                if continuation.is_none()
+                    && !home.resume_session_found
                     && matches!(
                         &error.kind,
                         jcode_sdk::ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnknownSession)
@@ -900,6 +951,14 @@ fn run_client_turn(
             }
             Err(error) => {
                 record_sdk_failure(failure_recorded, "session", &error);
+                if let Some(conversation) = conversation
+                    && matches!(
+                        &error.kind,
+                        jcode_sdk::ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnknownSession)
+                    )
+                {
+                    conversation.block("the saved conversation could not be reopened");
+                }
                 return Err(error.to_string());
             }
         },
@@ -930,6 +989,23 @@ fn run_client_turn(
             record_failure(failure_recorded, "stream", "output_stream_closed");
             "jcode output stream was closed".to_string()
         })?;
+
+    if let Some(record) = &continuation {
+        let history = client.get_history(&session.session_id).map_err(|error| {
+            record_sdk_failure(failure_recorded, "session", &error);
+            error.to_string()
+        })?;
+        if !history
+            .iter()
+            .any(|message| message.role == "user" && message.content.contains(&record.prompt))
+        {
+            let reason = "the saved conversation does not hold the first request";
+            if let Some(conversation) = conversation {
+                conversation.block(reason);
+            }
+            return Err(reason.to_string());
+        }
+    }
 
     if !config.tools.is_empty() {
         let custom = config
@@ -1023,12 +1099,26 @@ fn run_client_turn(
         return Err("jcode prompt cancelled before submission".into());
     }
     *runtime_processes = reap::runtime_processes(&home.storage_home);
-    client
-        .send_message(&session.session_id, prompt, Vec::new(), None)
-        .map_err(|error| {
-            record_sdk_failure(failure_recorded, "send", &error);
-            error.to_string()
-        })?;
+    // Set before sending: a failed send may still have reached the model.
+    *prompt_sent = true;
+    let sent = if continuation.is_some() {
+        client.send_message_with_reminder(
+            &session.session_id,
+            "",
+            Vec::new(),
+            Some(step_conversation::CONTINUATION),
+            None,
+        )
+    } else {
+        if let Some(conversation) = conversation {
+            conversation.begin(&session.session_id, &home.source_home, prompt);
+        }
+        client.send_message(&session.session_id, prompt, Vec::new(), None)
+    };
+    sent.map_err(|error| {
+        record_sdk_failure(failure_recorded, "send", &error);
+        error.to_string()
+    })?;
 
     let mut text = TurnText::default();
     let mut stopped = None;
@@ -1107,12 +1197,16 @@ fn run_client_turn(
                 ..
             } => text.replace(message_id, replacement),
             ApiEvent::TextDone { message_id, .. } => text.finish_message(message_id.as_ref()),
+            ApiEvent::ToolStart { name, .. } | ApiEvent::ToolExec { name, .. } => {
+                note_tool(config, &name);
+            }
             ApiEvent::ToolCall {
                 session_id: tool_session,
                 call_id,
                 name,
                 input,
             } => {
+                note_tool(config, &name);
                 let tool = config.tools.iter().find(|tool| tool.name == name);
                 let (output, error) = match tool {
                     Some(tool) => match (tool.handler)(input) {
@@ -1180,6 +1274,12 @@ fn run_client_turn(
             }
             _ => {}
         }
+    }
+}
+
+fn note_tool(config: &JcodeRunnerConfig, name: &str) {
+    if let Some(conversation) = config.conversation.as_deref() {
+        conversation.note_tool(name, config.tools.iter().any(|tool| tool.name == name));
     }
 }
 
@@ -1581,6 +1681,50 @@ fn finish_session_home(
     } else if home.fresh {
         remove_home_aliases_for_target(&home.storage_home)?;
         fs::remove_dir_all(&home.storage_home)?;
+    }
+    Ok(())
+}
+
+/// A home kept to continue its conversation holds only that conversation:
+/// no credential, setting or log outlives the attempt. The next attempt's setup
+/// writes them again.
+fn scrub_retained_home(home: &Path) -> std::io::Result<()> {
+    retain_entries(
+        home,
+        &[
+            "sessions",
+            "todos",
+            SESSION_ID_FILE,
+            HOME_LOCK_FILE,
+            SANDBOX_SESSION_MARKER,
+            "bubblewrap",
+        ],
+    )?;
+    let sandbox = home.join("bubblewrap");
+    if sandbox.is_dir() {
+        retain_entries(&sandbox, &["jcode"])?;
+        retain_entries(&sandbox.join("jcode"), &["sessions", "todos"])?;
+    }
+    Ok(())
+}
+
+/// Remove every entry of `dir` not named in `keep`, without following links.
+fn retain_entries(dir: &Path, keep: &[&str]) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if keep.iter().any(|name| entry.file_name() == *name) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     Ok(())
 }

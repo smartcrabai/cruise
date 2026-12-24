@@ -1465,3 +1465,48 @@ async fn plain_limit_chunks_keep_the_existing_barrier_with_the_opt_in() {
     );
     assert!(error.prompt_replay_blocked(), "{error}");
 }
+
+/// The jcode worker blocks a conversation it cannot confirm is quiet; nothing
+/// may be sent after that, not even by a model that would otherwise take over.
+#[tokio::test]
+async fn an_unconfirmed_stop_ends_the_step_without_another_attempt() {
+    use crate::backend::jcode::step_conversation::{StepConversation, scope};
+
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let env = HashMap::new();
+    let spec = disabled_window_spec(json!(["test-unconfirmed/first", "test-unconfirmed/second"]));
+    let req = PromptRun {
+        model: Some(&spec),
+        max_retries: 2,
+        ..base_req(&env)
+    };
+    let conversation = StepConversation::open(Some("s1"), Some(temp.path()), "implement");
+    let mut attempts = 0;
+
+    let result = scope(Arc::clone(&conversation), async {
+        run_with_candidates(
+            &req,
+            Sdk::Jcode.into(),
+            Some(fast_policy(&[])),
+            None,
+            None,
+            |_, _| {
+                attempts += 1;
+                conversation.begin("session_1", temp.path(), "do it");
+                conversation.note_tool("bash", false);
+                conversation
+                    .block("the previous attempt's commands could not be confirmed stopped");
+                Ok(canned(vec![limit_chunk()]))
+            },
+        )
+        .await
+    })
+    .await;
+
+    let Err(error) = result else {
+        panic!("the step must stop");
+    };
+    assert!(error.prompt_replay_blocked(), "{error:?}");
+    assert!(error.to_string().contains("could not be confirmed stopped"));
+    assert_eq!(attempts, 1);
+}
