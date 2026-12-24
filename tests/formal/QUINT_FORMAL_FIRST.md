@@ -87,7 +87,10 @@ bash scripts/check_quint_formal_first.sh
 ```
 
 The existing CI step runs this script: typecheck, 45 witnesses, 1,000 seeded
-executions of up to 16 transitions, and a PNG drawn from the witnesses.
+executions of up to 16 transitions, a replay against the Rust code, and a PNG drawn
+from the witnesses. The replay applies 300 seeded traces of `replayStep` (up to 40
+transitions) to `quint_workflow::Run`: every action calls its method and the saved state
+must match, and actions the model does not allow must be refused without a change.
 `manager_quint_file.qnt` imports this model, so also run
 `bash scripts/check_manager_specs.sh` after changing it.
 
@@ -134,7 +137,9 @@ instance().then(viz => {
 
 ## Limits and notes for the implementation
 
-- The model covers the design, not the Rust code. It says a person approved the changed
+- The replay covers the methods of `Run`. What `application/quint.rs` does around them
+  (agent, checks, prompts, repository maintenance, publication) is covered by the model only.
+- The model says a person approved the changed
   model, not that the model is strong enough. The review should therefore show the reason,
   the mismatch list and the difference from the previous approved model.
 - Whether the AI judges code or model correctly is outside the model. Safety holds either way.

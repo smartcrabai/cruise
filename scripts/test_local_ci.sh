@@ -267,6 +267,7 @@ run_check cargo-manifest-format taplo fmt --check --option reorder_keys=true Car
 run_check cargo-format cargo +stable fmt -- --check
 run_check cargo-clippy cargo +stable clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
 run_check rust-ci-tests python3 scripts/ci_cargo_test.py
+run_check kani-proofs bash scripts/check_kani.sh
 
 # Each script is the same self-contained executable specification invoked by its CI job.
 spec_scripts=(

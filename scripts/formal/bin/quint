@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# `quint-connect` runs `quint run` without choosing a backend, and Quint's default one
+# downloads an evaluator without checking it. Use the bundled evaluator instead, as every
+# other script here does.
+set -euo pipefail
+quint=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/tests/formal/node_modules/.bin/quint
+[[ ${1:-} == run ]] && set -- "$@" --backend typescript
+exec "$quint" "$@"

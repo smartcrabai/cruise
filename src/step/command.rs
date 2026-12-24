@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
+use jcode_fallback::is_rate_limited;
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -691,26 +692,12 @@ pub(crate) async fn run_process_output_cancelled_with_env(
     })
 }
 
-/// Return true if `stderr` indicates a rate-limit error.
-#[must_use]
-pub fn is_rate_limited(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    lower.contains("rate limit")
-        || lower
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|word| word == "429")
-        || lower.contains("too many requests")
-        || lower.contains("ratelimit")
-}
-
 /// Exponential backoff: 2s base, 60s cap.
 #[must_use]
 pub fn calculate_backoff(attempt: usize) -> Duration {
-    let base_secs = 2u64;
-    let max_secs = 60u64;
-    let exp = u32::try_from(attempt).unwrap_or(u32::MAX).saturating_sub(1);
-    let secs = (base_secs * 2u64.pow(exp)).min(max_secs);
-    Duration::from_secs(secs)
+    // Five doublings already exceed the cap; many more would overflow.
+    let doublings = attempt.saturating_sub(1).min(5);
+    Duration::from_secs((2u64 << doublings).min(60))
 }
 
 #[cfg(test)]
@@ -723,36 +710,6 @@ mod tests {
         fn drop(&mut self) {
             crate::console_mode::set_quiet(false);
         }
-    }
-
-    #[test]
-    fn test_is_rate_limited_rate_limit() {
-        assert!(is_rate_limited("Error: rate limit exceeded"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_429() {
-        assert!(is_rate_limited("HTTP 429 Too Many Requests"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_too_many_requests() {
-        assert!(is_rate_limited("too many requests"));
-    }
-
-    #[test]
-    fn test_is_rate_limited_ratelimit() {
-        assert!(is_rate_limited("RateLimit exceeded"));
-    }
-
-    #[test]
-    fn test_is_not_rate_limited() {
-        assert!(!is_rate_limited("Normal error message"));
-        assert!(!is_rate_limited(""));
-        assert!(!is_rate_limited("compilation error"));
-        assert!(!is_rate_limited(
-            "GitHub CI failed for expected HEAD 0123456789abcdef429abcdef0123456789abcd"
-        ));
     }
 
     #[tokio::test]
@@ -790,6 +747,9 @@ mod tests {
         assert_eq!(calculate_backoff(5), Duration::from_secs(32));
         // capped at 1 minute
         assert_eq!(calculate_backoff(10), Duration::from_mins(1));
+        for attempt in [6, 63, 64, 65, 100, usize::MAX] {
+            assert_eq!(calculate_backoff(attempt), Duration::from_mins(1));
+        }
     }
 
     #[tokio::test]
@@ -1110,5 +1070,21 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert!(result.success);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::calculate_backoff;
+
+    #[kani::proof]
+    fn backoff_never_overflows_or_shrinks() {
+        let attempt: usize = kani::any();
+        kani::assume(attempt >= 1);
+        let delay = calculate_backoff(attempt).as_secs();
+        assert!((2..=60).contains(&delay));
+        if let Some(next) = attempt.checked_add(1) {
+            assert!(calculate_backoff(next).as_secs() >= delay);
+        }
     }
 }

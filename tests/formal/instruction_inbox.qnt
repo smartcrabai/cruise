@@ -118,4 +118,39 @@ module instruction_inbox {
     .expect(s.nextId == 1 and s.delivered == Set(0) and safety)
   run expireTest = init.then(openRun).then(accept(-1)).then(closeRun(false))
     .then(expire).then(openRun).expect(s.expired == Set(0) and s.pending == Set() and safety)
+
+  // Replay against `RunInbox` (src/instruction_inbox/replay.rs). A process can also die
+  // while it appends to the ledger. The cut-off event never happened, and the ledger must
+  // stay usable; the runner dies with its own writes, but not with a client's `accept`.
+  action tornOpen = all { not(s.runOpen), s.leased == Set(), record(s, "tornOpen", -1) }
+  action tornAccept(k: int): bool = all {
+    s.runOpen, s.nextId < 3, keyId(s, k) == -1, record(s, "tornAccept", k),
+  }
+  action tornLease = all {
+    s.runOpen, s.leased == Set(), s.pending != Set(), record({ ...s, runOpen: false }, "tornLease", -1),
+  }
+  action tornAck = all {
+    s.runOpen, s.leased != Set(), record({ ...s, runOpen: false }, "tornAck", -1),
+  }
+  // The event was written completely, only its line end is missing.
+  action lostNewline = record(s, "lostNewline", -1)
+  action noLease = all {
+    s.runOpen, s.leased != Set() or s.pending == Set(), record(s, "noLease", -1),
+  }
+  action replayStep = {
+    nondet dice = 1.to(6).oneOf()
+    nondet cut = 1.to(3).oneOf()
+    nondet outcome = Set("completed", "failed", "suspended", "dropped").oneOf()
+    nondet fresh = Set(-1, 0, 1).filter(k => keyId(s, k) == -1).oneOf()
+    any {
+      openRun, lease, ack, release,
+      all { dice >= 4, {
+        nondet key = Set(-1, 0, 1).filter(k => not(s.runOpen) or s.nextId < 3 or keyId(s, k) >= 0).oneOf()
+        accept(key)
+      } },
+      all { dice == 1, any { closeRun(outcome == "completed"), expire, crash } },
+      all { dice == 2, any { tornOpen, tornAccept(fresh), lostNewline, noLease } },
+      all { dice == 3, any { tornLease, tornAck } },
+    }
+  }
 }
