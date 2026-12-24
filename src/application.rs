@@ -19,6 +19,7 @@ use std::io::{Read, Seek, SeekFrom};
 use uuid::Uuid;
 
 use crate::ask_handler::AskHandler;
+use crate::backend::jcode::step_conversation;
 use crate::cancellation::CancellationToken;
 use crate::error::{CruiseError, Result};
 use crate::new_session_draft::NewSessionDraft;
@@ -3776,6 +3777,7 @@ impl CruiseApplication {
         )?;
         state.reset_to_planned();
         self.manager.save(&state)?;
+        step_conversation::clear_session(&self.manager.sessions_dir().join(id));
         Ok(state)
     }
 
@@ -4773,6 +4775,7 @@ impl CruiseApplication {
             })?;
             return Err(error);
         }
+        step_conversation::clear_session(&self.manager.sessions_dir().join(id));
         state.phase = SessionPhase::Completed;
         state.completed_at = Some(crate::session::current_iso8601());
         state.clear_runner();
@@ -6342,6 +6345,7 @@ fn complete_run(
     sink: &dyn ApplicationEventSink,
     setup: &mut RunSetup,
 ) -> Result<SessionState> {
+    step_conversation::clear_session(&manager.sessions_dir().join(id));
     setup.state.phase = SessionPhase::Completed;
     setup.state.completed_at = Some(crate::session::current_iso8601());
     setup.state.clear_runner();

@@ -296,6 +296,7 @@ spec_scripts=(
   check_responsive_webui_specs.sh
   check_ui_locale_specs.sh
   check_trust_specs.sh
+  check_continue_run_specs.sh
 )
 for script in "${spec_scripts[@]}"; do
   run_check "spec-$script" bash "scripts/$script"

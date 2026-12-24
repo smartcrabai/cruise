@@ -2436,3 +2436,314 @@ fn assert_captured_launch_environment(case: &str, root: &tempfile::TempDir, no_s
         }
     }
 }
+
+#[test]
+fn a_sent_prompt_with_no_visible_runtime_is_an_unconfirmed_stop() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let check = |processes: Option<&[reap::Identity]>, prompt_sent, failed| {
+        let attempt = Attempt {
+            processes,
+            prompt_sent,
+            failed,
+            cancel: None,
+        };
+        stop_attempt(temp.path(), &attempt, || ()).1
+    };
+
+    assert!(check(Some(&[]), true, true).is_err());
+    // Nothing was sent, the turn succeeded, or a sandbox ends everything.
+    assert_eq!(check(Some(&[]), false, true), Ok(()));
+    assert_eq!(check(Some(&[]), true, false), Ok(()));
+    assert_eq!(check(None, true, true), Ok(()));
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = Attempt {
+        processes: Some(&[]),
+        prompt_sent: true,
+        failed: false,
+        cancel: Some(&cancel),
+    };
+    assert!(stop_attempt(temp.path(), &cancelled, || ()).1.is_err());
+}
+
+/// A harness for a continued conversation. It records every request and answers
+/// `history` to `GetHistory`, or reports the session unknown.
+fn continuing_harness(
+    history: Option<Vec<&'static str>>,
+    requests: Arc<Mutex<Vec<String>>>,
+) -> JcodeClient {
+    fake_harness(move |frame, writer| {
+        let mut log = requests.lock().unwrap_or_else(|error| panic!("{error}"));
+        match &frame.request {
+            ApiRequest::AttachSession { session_id } => {
+                log.push("attach".to_string());
+                let reply = if history.is_some() {
+                    jcode_sdk::ApiEvent::Attached {
+                        session: session(session_id),
+                    }
+                } else {
+                    jcode_sdk::ApiEvent::Error {
+                        code: ErrorCode::UnknownSession,
+                        message: "Unknown session".to_string(),
+                    }
+                };
+                send_reply(frame, reply, writer);
+            }
+            ApiRequest::GetHistory { session_id } => {
+                log.push("history".to_string());
+                let messages = history
+                    .iter()
+                    .flatten()
+                    .map(|content| jcode_sdk::api::HistoryMessage {
+                        response_stats: None,
+                        role: "user".to_string(),
+                        content: (*content).to_string(),
+                    })
+                    .collect();
+                send_reply(
+                    frame,
+                    jcode_sdk::ApiEvent::History {
+                        session_id: session_id.clone(),
+                        messages,
+                        images: Vec::new(),
+                    },
+                    writer,
+                );
+            }
+            ApiRequest::SendMessage {
+                session_id,
+                content,
+                system_reminder,
+                ..
+            } => {
+                log.push(format!(
+                    "send {content:?} {}",
+                    system_reminder.as_deref().unwrap_or("-")
+                ));
+                send_message_accepted(writer, session_id);
+                send_text_after_accept(writer, session_id);
+            }
+            request => panic!("unexpected request: {request:?}"),
+        }
+    })
+}
+
+fn run_continuation(history: Option<Vec<&'static str>>) -> (Arc<StepConversation>, Vec<String>) {
+    let conversation = StepConversation::open(Some("s1"), None, "implement");
+    conversation.begin("saved-session", Path::new("unused"), "do the task");
+    conversation.note_tool("earlier", "bash", false);
+    conversation.call_finished("earlier", "done");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let client = continuing_harness(history, Arc::clone(&requests));
+    let config = JcodeRunnerConfig {
+        conversation: Some(Arc::clone(&conversation)),
+        ..Default::default()
+    };
+    let (chunks, worker) = spawn_turn(client, config);
+    while chunks.recv().is_ok() {}
+    worker
+        .join()
+        .unwrap_or_else(|_| panic!("turn worker panicked"))
+        .0
+        .ok();
+    let requests = requests
+        .lock()
+        .unwrap_or_else(|error| panic!("{error}"))
+        .clone();
+    (conversation, requests)
+}
+
+#[test]
+fn a_kept_conversation_receives_only_the_continuation() {
+    let (conversation, requests) = run_continuation(Some(vec!["[time] do the task"]));
+
+    assert_eq!(
+        requests,
+        [
+            "attach".to_string(),
+            "history".to_string(),
+            format!("send \"\" {}", step_conversation::CONTINUATION),
+        ]
+    );
+    assert!(conversation.stop_error().is_none());
+}
+
+#[test]
+fn an_unusable_saved_conversation_sends_nothing() {
+    for (history, expected) in [
+        (None, vec!["attach"]),
+        (Some(vec!["something else"]), vec!["attach", "history"]),
+        (Some(Vec::new()), vec!["attach", "history"]),
+    ] {
+        let (conversation, requests) = run_continuation(history);
+
+        assert_eq!(requests, expected);
+        assert!(
+            conversation
+                .stop_error()
+                .is_some_and(|error| error.prompt_replay_blocked())
+        );
+    }
+}
+
+#[test]
+fn a_first_attempt_records_what_the_model_used() {
+    for (tool, kept) in [("read", false), ("bash", true)] {
+        let client = fake_harness(move |frame, writer| match &frame.request {
+            ApiRequest::CreateSession { .. } => send_reply(
+                frame,
+                jcode_sdk::ApiEvent::Attached {
+                    session: session("new-session"),
+                },
+                writer,
+            ),
+            ApiRequest::SendMessage { session_id, .. } => {
+                send_message_accepted(writer, session_id);
+                send_event(
+                    jcode_sdk::ApiEvent::ToolStart {
+                        session_id: session_id.clone(),
+                        call_id: "call".to_string(),
+                        name: tool.to_string(),
+                    },
+                    writer,
+                );
+                send_text_after_accept(writer, session_id);
+            }
+            request => panic!("unexpected request: {request:?}"),
+        });
+        let conversation = StepConversation::open(Some("s1"), None, "implement");
+        let config = JcodeRunnerConfig {
+            conversation: Some(Arc::clone(&conversation)),
+            ..Default::default()
+        };
+        let (chunks, worker) = spawn_turn(client, config);
+        while chunks.recv().is_ok() {}
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("turn worker panicked"))
+            .0
+            .ok();
+
+        assert_eq!(conversation.is_pending(), kept, "{tool}");
+    }
+}
+
+#[test]
+fn a_kept_home_holds_only_the_conversation() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let home = temp.path().join("home");
+    let outside = temp.path().join("auth.json");
+    fs::write(&outside, "login").unwrap_or_else(|error| panic!("{error}"));
+    for dir in [
+        "sessions",
+        "todos",
+        "logs",
+        "config/jcode",
+        "bubblewrap/jcode/sessions",
+    ] {
+        fs::create_dir_all(home.join(dir)).unwrap_or_else(|error| panic!("{error}"));
+    }
+    for file in [
+        SESSION_ID_FILE,
+        "config.toml",
+        "mcp.json",
+        "config/jcode/provider.env",
+        "sessions/saved.json",
+        "bubblewrap/jcode/auth.json",
+        "bubblewrap/jcode/sessions/saved.json",
+    ] {
+        fs::write(home.join(file), "x").unwrap_or_else(|error| panic!("{error}"));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, home.join("auth.json"))
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    scrub_retained_home(&home).unwrap_or_else(|error| panic!("{error}"));
+
+    for gone in [
+        "auth.json",
+        "config.toml",
+        "mcp.json",
+        "config",
+        "logs",
+        "bubblewrap/jcode/auth.json",
+    ] {
+        assert!(!home.join(gone).exists(), "{gone} remains");
+    }
+    for kept in [
+        SESSION_ID_FILE,
+        "sessions/saved.json",
+        "todos",
+        "bubblewrap/jcode/sessions/saved.json",
+    ] {
+        assert!(home.join(kept).exists(), "{kept} is gone");
+    }
+    assert!(outside.exists(), "the link target was removed");
+}
+
+/// The harness goes away after a `bash` call, with `output` when it answered.
+#[test]
+fn a_runtime_lost_with_an_unfinished_command_stops_the_step() {
+    let moved = "Tool 'bash' was moved to background automatically after 3 seconds";
+    for (output, stopped) in [
+        (None, true),
+        (Some(moved), true),
+        (Some("Command started in background."), true),
+        (Some("late"), false),
+    ] {
+        let client = fake_harness(move |frame, writer| match &frame.request {
+            ApiRequest::CreateSession { .. } => send_reply(
+                frame,
+                jcode_sdk::ApiEvent::Attached {
+                    session: session("new-session"),
+                },
+                writer,
+            ),
+            ApiRequest::SendMessage { session_id, .. } => {
+                send_message_accepted(writer, session_id);
+                send_event(
+                    jcode_sdk::ApiEvent::ToolStart {
+                        session_id: session_id.clone(),
+                        call_id: "call".to_string(),
+                        name: "bash".to_string(),
+                    },
+                    writer,
+                );
+                if let Some(output) = output {
+                    send_event(
+                        jcode_sdk::ApiEvent::ToolDone {
+                            session_id: session_id.clone(),
+                            call_id: "call".to_string(),
+                            name: "bash".to_string(),
+                            output: output.to_string(),
+                            error: None,
+                        },
+                        writer,
+                    );
+                }
+                writer
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap_or_else(|error| panic!("{error}"));
+            }
+            request => panic!("unexpected request: {request:?}"),
+        });
+        let conversation = StepConversation::open(Some("s1"), None, "implement");
+        let config = JcodeRunnerConfig {
+            conversation: Some(Arc::clone(&conversation)),
+            ..Default::default()
+        };
+        let (chunks, worker) = spawn_turn(client, config);
+        while chunks.recv().is_ok() {}
+        let result = worker
+            .join()
+            .unwrap_or_else(|_| panic!("turn worker panicked"))
+            .0;
+        assert!(result.is_err(), "{output:?}");
+
+        conversation.attempt_ended(true);
+
+        assert_eq!(conversation.stop_error().is_some(), stopped, "{output:?}");
+        assert!(conversation.is_pending());
+    }
+}

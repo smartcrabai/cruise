@@ -420,6 +420,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  continue-run-specs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Cache CI downloads
+        uses: ./.github/actions/cache-ci-downloads
+
+      - name: Install pinned Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26.14.0'
+
+      - name: Continuation model and worker tests
+        run: bash scripts/check_continue_run_specs.sh
+
+      - name: Upload continuation specification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: continue-run-spec-reports
+          path: target/formal-reports/continue-run.*/
+          if-no-files-found: error
+          retention-days: 14
+
   sdk-model-specs:
     runs-on: ubuntu-latest
     timeout-minutes: 30

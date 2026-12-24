@@ -1408,6 +1408,7 @@ impl SessionManager {
                     state.worktree_path.as_deref().or(Some(&state.base_dir)),
                 )?;
             }
+            crate::backend::jcode::step_conversation::clear_session(&session_dir);
             std::fs::remove_dir_all(&session_dir)?;
         }
         Ok(())

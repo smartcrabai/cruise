@@ -112,6 +112,19 @@ Ordinary failures (such as missing diff, backend error, or timeout) may follow `
 Workflow-level `computer_use` defaults to `false`. Set it to `true` to allow prompt turns to use jcode's `macos_computer_use` desktop-control tool on macOS; a prompt step may override the workflow value. Built-in plan, fix-plan, and ask-plan turns follow the workflow value, while title and PR-description generation always run with computer use off. The tool is macOS-only, has no effect on Linux, and requires the jcode backend. Users must grant macOS Accessibility and Screen Recording permissions.
 
 <a id="sdk-devin"></a>
+#### Continuing after a failed attempt
+
+This applies to workflow steps whose models are all jcode. When an attempt fails after the model used any tool other than a reading one (`read`, `agentgrep` and their aliases), Cruise never sends the original prompt again. The next attempt reopens the same jcode conversation and sends only a fixed instruction to continue, not to repeat completed work, and to check the current state first. This covers a model switch, a same-model retry, `if.fail.retry`, a step timeout, and parallel children (each has its own conversation). If the model only read, or used no tool, the next attempt starts over as before. Retry counts, fallback order and cooldowns do not change.
+
+Cruise stops the step instead, without sending anything, when it cannot continue safely: the saved conversation cannot be reopened or does not hold the original prompt, the previous attempt's commands cannot be confirmed stopped (always the case on Windows), jcode exited while a command-capable tool had not finished (including a command jcode had moved to the background), or the step's models are no longer all jcode. It prints `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.` Check the working tree, then `cruise run <session-id>`; the same reason stops it again until you reset the session, which starts the step over.
+
+The conversation is kept until the step succeeds or the session is reset, completed or deleted. Meanwhile its private jcode home holds only the conversation, with no login, setting or log. Remaining risks:
+
+- The model may still repeat an operation despite the instruction.
+- A command detached with `&` or `nohup` can survive the stop; Cruise warns when an earlier attempt used a tool that can run commands.
+- Retrying a parallel block runs its successful children again.
+- This memory lasts while the daemon runs. After a daemon restart, the step starts over.
+
 ### `sdk: devin` — Devin CLI over ACP
 
 `sdk: devin` runs prompts through the [Devin CLI](https://docs.devin.ai/cli) using the Agent Client Protocol (ACP). Select it at the top level (`sdk: devin`), per candidate object (`{model: <name>, sdk: devin}` inside `model` / `plan_model` arrays), with `CRUISE_SDK=devin`, or with `cruise exec --instant --sdk devin`.
