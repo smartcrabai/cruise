@@ -263,3 +263,73 @@ fn a_runtime_that_has_exited_is_not_running() {
     }
     assert!(!all_running(dir.path(), &[]));
 }
+
+#[test]
+fn a_failed_stop_leaves_nothing_frozen() {
+    const RUNTIME: [Identity; 2] = [
+        Identity {
+            pid: 900_001,
+            start: 1,
+        },
+        Identity {
+            pid: 900_002,
+            start: 1,
+        },
+    ];
+    const FIRST: Identity = Identity {
+        pid: 900_003,
+        start: 1,
+    };
+    const SECOND: Identity = Identity {
+        pid: 900_004,
+        start: 1,
+    };
+    let marked = |identity| Process {
+        identity,
+        parent: 1,
+        marked: true,
+    };
+    // What fails: the second listing, a command's SIGSTOP or a runtime's SIGSTOP.
+    for failing in ["list", "freeze", "runtime"] {
+        let lists = std::cell::Cell::new(0);
+        let sent = std::cell::RefCell::new(Vec::new());
+
+        let result = unix::stop(
+            &RUNTIME,
+            &[],
+            || {
+                lists.set(lists.get() + 1);
+                if failing == "list" && lists.get() > 1 {
+                    return Err(std::io::Error::other("list failed"));
+                }
+                Ok(vec![marked(FIRST), marked(SECOND)])
+            },
+            |identity, signal| {
+                sent.borrow_mut().push((identity, signal));
+                let refused = match failing {
+                    "freeze" => identity == SECOND,
+                    "runtime" => identity == RUNTIME[1],
+                    _ => false,
+                };
+                if refused && signal == libc::SIGSTOP {
+                    return Err(std::io::Error::other("signal failed"));
+                }
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err(), "{failing}");
+        let sent = sent.into_inner();
+        for (identity, signal) in &sent {
+            if *signal != libc::SIGSTOP {
+                continue;
+            }
+            let release = if RUNTIME.contains(identity) {
+                libc::SIGCONT
+            } else {
+                libc::SIGKILL
+            };
+            assert!(sent.contains(&(*identity, release)), "{failing}: {sent:?}");
+        }
+    }
+}
