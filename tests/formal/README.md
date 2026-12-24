@@ -12,6 +12,19 @@ fixes the code by default, a changed model needs a new approval, and after three
 the run pauses with its code until a person decides. See `QUINT_FORMAL_FIRST.md` for the
 design, its diagram, its limits and the unbounded inductive check.
 
+Two models are also replayed against production code. The check scripts run
+[`quint-connect`](https://crates.io/crates/quint-connect) tests that generate seeded traces
+with `--mbt`, apply every step to the Rust code, and compare the resulting states:
+
+| Model | Production code | Replay test | Script |
+| --- | --- | --- | --- |
+| `quint_formal_first.qnt` | the recovery methods of `quint_workflow::Run` | `src/quint_workflow/recovery/replay.rs` | `scripts/check_quint_formal_first.sh` |
+| `instruction_inbox.qnt` | `RunInbox`, `Lease`, `accept` and `expire_pending` on a real ledger file | `src/instruction_inbox/replay.rs` | `scripts/check_instruction_inbox_specs.sh` |
+
+The traces use each model's `replayStep`, which spends more steps on rare actions and adds
+actions that only the implementation has. The tests are `#[ignore]`d because they need Quint.
+A replay covers the sampled traces, not every run. The other models have no replay.
+
 For the directory trust gate, see `TRUST.md` and run
 `bash scripts/check_trust_specs.sh`.
 

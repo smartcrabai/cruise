@@ -6,8 +6,8 @@ use crate::error::{CruiseError, Result};
 ///
 /// # Errors
 ///
-/// Returns [`CruiseError::InvalidStepConfig`] if the string is empty, zero, or
-/// contains non-numeric/garbage characters.
+/// Returns [`CruiseError::InvalidStepConfig`] if the string is empty, zero, too
+/// large, or contains non-numeric/garbage characters.
 pub fn parse_timeout(s: &str) -> Result<Duration> {
     if s.is_empty() {
         return Err(CruiseError::InvalidStepConfig(
@@ -22,9 +22,8 @@ pub fn parse_timeout(s: &str) -> Result<Duration> {
         _ => (s, 1u64),
     };
 
-    let value: u64 = num_part
-        .parse()
-        .map_err(|_| CruiseError::InvalidStepConfig(format!("invalid timeout: '{s}'")))?;
+    let invalid = || CruiseError::InvalidStepConfig(format!("invalid timeout: '{s}'"));
+    let value: u64 = num_part.parse().map_err(|_| invalid())?;
 
     if value == 0 {
         return Err(CruiseError::InvalidStepConfig(
@@ -32,7 +31,8 @@ pub fn parse_timeout(s: &str) -> Result<Duration> {
         ));
     }
 
-    Ok(Duration::from_secs(value * multiplier))
+    let seconds = value.checked_mul(multiplier).ok_or_else(invalid)?;
+    Ok(Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
@@ -118,5 +118,17 @@ mod tests {
     fn parse_timeout_single_minute() {
         let result = parse_timeout("1m").unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(result, Duration::from_mins(1));
+    }
+
+    #[test]
+    fn parse_timeout_rejects_values_beyond_u64_seconds() {
+        for value in ["5124095576030432h", "307445734561825861m"] {
+            assert_eq!(
+                err_string(parse_timeout(value)),
+                format!("invalid step config: invalid timeout: '{value}'")
+            );
+        }
+        assert!(parse_timeout("5124095576030431h").is_ok());
+        assert!(parse_timeout("18446744073709551615s").is_ok());
     }
 }

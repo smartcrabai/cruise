@@ -3316,3 +3316,26 @@ mod tests {
             .unwrap_or_else(|error| panic!("shared SDK/command key must be accepted: {error}"));
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::{BACKOFF_CEILING_MS, backoff_delay};
+
+    #[kani::proof]
+    fn retry_delay_never_overflows_or_exceeds_the_ceiling() {
+        let (base, attempt, jitter): (u64, usize, u32) = (kani::any(), kani::any(), kani::any());
+        kani::assume((750..=1000).contains(&jitter));
+        let delay = backoff_delay(base, attempt, jitter).as_millis();
+        assert!(delay <= u128::from(BACKOFF_CEILING_MS));
+        if base >= BACKOFF_CEILING_MS {
+            assert!(delay >= u128::from(BACKOFF_CEILING_MS) * 3 / 4);
+        }
+    }
+
+    #[kani::proof]
+    fn retry_delay_grows_with_the_attempt() {
+        let (base, attempt): (u64, usize) = (kani::any(), kani::any());
+        kani::assume(attempt < usize::MAX);
+        assert!(backoff_delay(base, attempt, 1000) <= backoff_delay(base, attempt + 1, 1000));
+    }
+}

@@ -136,3 +136,57 @@ mod tests {
         assert!(parse_time_window("23:00-24:00").is_ok());
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::{TimeWindow, parse_clock};
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn clock_is_a_minute_of_the_day() {
+        let bytes: [u8; 5] = kani::any();
+        kani::assume(bytes.iter().all(u8::is_ascii));
+        // SAFETY: ASCII is UTF-8.
+        let raw = unsafe { std::str::from_utf8_unchecked(&bytes) };
+        let allow_end = kani::any();
+        let digits = |tens: u8, ones: u8| u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
+        match parse_clock(raw, allow_end) {
+            Some(minute) => {
+                assert!(minute < 1440 || (allow_end && minute == 1440));
+                assert_eq!(minute / 60, digits(bytes[0], bytes[1]));
+                assert_eq!(minute % 60, digits(bytes[3], bytes[4]));
+            }
+            None => assert!(bytes != *b"00:00" && bytes != *b"23:59"),
+        }
+    }
+
+    /// Builds the instant from a local day, minute and second, so that the expected answer
+    /// needs no calendar arithmetic. Days are counted from Thursday, 1 January 1970.
+    #[kani::proof]
+    fn window_covers_exactly_its_minutes_on_the_selected_days() {
+        let window = TimeWindow {
+            days: kani::any(),
+            start: kani::any(),
+            end: kani::any(),
+            offset_secs: kani::any(),
+        };
+        kani::assume(window.days < 0x80 && window.start < 1440);
+        kani::assume((1..=1440).contains(&window.end) && window.start != window.end);
+        kani::assume((-14 * 3600..=14 * 3600).contains(&window.offset_secs));
+
+        let (day, minute, second): (u8, u16, u8) = (kani::any(), kani::any(), kani::any());
+        kani::assume(day < 14 && minute < 1440 && second < 60);
+        let local = i64::from(day) * 86_400 + i64::from(minute) * 60 + i64::from(second);
+
+        let selected = |day: u8| window.days >> ((day + 4) % 7) & 1 == 1;
+        let expected = if window.start < window.end {
+            selected(day) && window.start <= minute && minute < window.end
+        } else {
+            selected(day) && window.start <= minute || selected(day + 6) && minute < window.end
+        };
+        assert_eq!(
+            window.contains(local - i64::from(window.offset_secs)),
+            expected
+        );
+    }
+}

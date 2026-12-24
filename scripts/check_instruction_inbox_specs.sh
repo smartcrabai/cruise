@@ -31,6 +31,8 @@ MODEL="$ROOT/tests/formal/instruction_inbox.qnt"
 run_check typecheck "$QUINT" typecheck "$MODEL"
 run_check test "$QUINT" test "$MODEL" --main instruction_inbox --backend typescript --seed 20261023 --out-itf "$RUN/test_{test}_{seq}.itf.json"
 run_check simulation "$QUINT" run "$MODEL" --main instruction_inbox --init init --step step --invariant safety --backend typescript --seed 20261023 --max-samples 100 --max-steps 12 --out-itf "$RUN/simulation_{seq}.itf.json"
+run_check replay-simulation "$QUINT" run "$MODEL" --main instruction_inbox --init init --step replayStep --invariant safety --backend typescript --seed 57 --max-samples 200 --max-steps 30
+run_check replay bash scripts/formal/replay_quint.sh instruction_inbox::replay::inbox_follows_the_instruction_inbox_specification
 run_check verify node scripts/formal/verify_quint.cjs "$QUINT" "$MODEL" instruction_inbox 4 "$RUN/counterexample.itf.json"
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 echo "Reports: $RUN"

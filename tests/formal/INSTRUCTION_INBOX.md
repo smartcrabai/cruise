@@ -1,6 +1,6 @@
 # Instruction inbox protocol model
 
-`instruction_inbox.qnt` and `instruction_inbox.als` model the instruction inbox protocol. They abstract the exclusive ledger lock as atomic actions. The finite model permits IDs 0 through 2, deduplication keys 0 and 1, and unkeyed requests represented by -1. They do not establish that the Rust implementation refines the model.
+`instruction_inbox.qnt` and `instruction_inbox.als` model the instruction inbox protocol. They abstract the exclusive ledger lock as atomic actions. The finite model permits IDs 0 through 2, deduplication keys 0 and 1, and unkeyed requests represented by -1. The bounded checks do not establish that the Rust implementation refines the model; the replay below compares both on sampled traces.
 
 Neither model tracks request origin: `accept` is source-agnostic. Production records `Cli`, `WebUi`, `List`, and `Github` origins (`cli`, `webui`, `list`, and `github`); the removed TUI has no origin. The executable CLI BDD checks that a real `tell` request records `cli`.
 
@@ -30,6 +30,10 @@ The aggregate `safety` combines:
 
 The five executable scenarios cover completed close, carry-forward and acknowledgement, crash recovery, keyed deduplication, and explicit expiration. They are examples, not exhaustive verification.
 
+## Replay against the implementation
+
+`src/instruction_inbox/replay.rs` applies 200 seeded traces of `replayStep` to the production inbox and compares the ledger summary, the reported outcome and the receipts after every step. `replayStep` adds four crashes during a ledger write (`tornOpen`, `tornAccept`, `tornLease`, `tornAck`), a missing line end (`lostNewline`) and a refused lease (`noLease`). A crash while opening or closing a run that also records released or expired instructions writes two events and is not replayed. The content, count and byte limits are outside the model.
+
 ## Scope and execution
 
-The model does not represent filesystem failures, persistence details, transport, exact concurrent interleavings inside an atomic action, fairness, or liveness. Finite simulation is not proof, and bounded solver checking, if completed successfully, would not be an unbounded proof. Run `bash scripts/check_instruction_inbox_specs.sh` to produce a fresh report under `target/formal-reports/`. See `INSTRUCTION_INBOX_VERIFICATION.md` for the observed results and the pending solver status.
+Apart from the cut-off writes above, the model does not represent filesystem failures, persistence details, transport, exact concurrent interleavings inside an atomic action, fairness, or liveness. Finite simulation is not proof, and bounded solver checking, if completed successfully, would not be an unbounded proof. Run `bash scripts/check_instruction_inbox_specs.sh` to produce a fresh report under `target/formal-reports/`. See `INSTRUCTION_INBOX_VERIFICATION.md` for the observed results and the pending solver status.

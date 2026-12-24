@@ -87,19 +87,28 @@ module quint_formal_first {
     Set("Await model decision", "Model approved", "Preview blocked").contains(diagram.state),
     go("Draft Quint model", "candidate changed", { ...s, shown: 0, approved: 0 })
   }
+  action reviseModel(choice: str): bool = all {
+    choice == "revise",
+    go("Draft Quint model", "request revision", { ...s, shown: 0, unattended: 0 })
+  }
+  action rejectFirst(choice: str): bool = all {
+    choice == "reject", s.list == 0, go("Rejected: stop", "reject", { ...s, shown: 0 })
+  }
+  // Rejecting a changed model keeps the code and returns to the model approved before.
+  action rejectChange(choice: str): bool = all {
+    choice == "reject", s.list > 0,
+    go("Paused: changed model rejected", "reject change; keep code",
+      { ...s, shown: 0, approved: s.lastApproved, reason: "", unattended: 0 })
+  }
+  // Approval is a human action, so it also renews the fix rounds.
+  action approveModel(choice: str, revision: int): bool = all {
+    choice == "approve",
+    go("Model approved", "approve", { ...s, approved: revision, lastApproved: s.shown, rounds: 0, unattended: 0 })
+  }
   action decide(choice: str, epoch: int, revision: int): bool = all {
     diagram.state == "Await model decision",
     epoch == s.epoch, revision == s.shown, revision == s.revision,
-    any {
-      all { choice == "revise", go("Draft Quint model", "request revision", { ...s, shown: 0, unattended: 0 }) },
-      all { choice == "reject", s.list == 0, go("Rejected: stop", "reject", { ...s, shown: 0 }) },
-      // Rejecting a changed model keeps the code and returns to the model approved before.
-      all { choice == "reject", s.list > 0, go("Paused: changed model rejected", "reject change; keep code",
-        { ...s, shown: 0, approved: s.lastApproved, reason: "", unattended: 0 }) },
-      // Approval is a human action, so it also renews the fix rounds.
-      all { choice == "approve", go("Model approved", "approve",
-        { ...s, approved: revision, lastApproved: s.shown, rounds: 0, unattended: 0 }) }
-    }
+    any { reviseModel(choice), rejectFirst(choice), rejectChange(choice), approveModel(choice, revision) }
   }
   action answer(choice: str): bool = decide(choice, s.epoch, s.revision)
   action staleAnswer(epoch: int, revision: int): bool = all {
@@ -498,4 +507,52 @@ module quint_formal_first {
     .expect(s.rounds == 1 and s.list == 1 and s.code == 2 and not(s.published) and invSafety)
     .then(humanFixesModel).then(toReview).then(approveChange)
     .expect(diagram.state == "Verify Quint against final behavior" and s.approved == 2 and invSafety)
+
+  // Replay against `quint_workflow::Run` (src/quint_workflow/recovery/replay.rs): the
+  // formal path up to a verified run, weighted so that random traces spend their steps on
+  // recovery. The two extra actions exist only in the implementation, where a person can
+  // select a main workflow step again; the fix rounds must survive that.
+  action mainStepFailed = all {
+    diagram.state == "Existing main workflow", s.formal,
+    go("Main workflow step failed", "step failed", s)
+  }
+  action rerunMain = all {
+    Set("Main workflow step failed", "Main workflow complete").contains(diagram.state), s.formal,
+    go("Existing main workflow", "person selects a main workflow step", { ...s, verified: 0, evidence: Set() })
+  }
+
+  // Whether the implementation may take an action now. A saved `Run` does not tell the
+  // repository maintenance steps from the final check, or an interrupted fix from a running one.
+  pure val guarded = Set("mismatchFound", "aiFixesCode", "aiProposesModel", "humanFixesModel",
+    "humanContinues", "humanRequestsCodeFix", "implementationFixed", "useApproved")
+  def permitted(name: str): bool =
+    if (name == "mismatchFound") maintaining.union(Set("Verify Quint against final behavior",
+      "Final verification blocked")).contains(diagram.state)
+    else if (name == "humanFixesModel") s.list > 0 and recovering.contains(diagram.state)
+    else if (name == "humanContinues") diagram.state == "Paused: fix rounds used up"
+    else if (name == "humanRequestsCodeFix") diagram.state == "Paused: changed model rejected"
+    else if (name == "implementationFixed") Set("Fix implementation", "Fix interrupted").contains(diagram.state)
+    else if (name == "useApproved") Set("Model approved", "Main workflow step failed",
+      "Main workflow complete").contains(diagram.state)
+    else diagram.state == "Mismatches listed"
+  action refused(name: str): bool = all { not(permitted(name)), diagram' = diagram, s' = s }
+
+  action replayInit = start(true, true)
+  action replayStep = {
+    nondet dice = 1.to(8).oneOf()
+    nondet choice = Set("approve", "revise", "reject").filter(c => c != "reject" or s.list > 0 or dice <= 2).oneOf()
+    nondet attempt = guarded.filter(name => not(permitted(name))).oneOf()
+    any {
+      beginFormal, draft, checkedAndRendered, retryPreview, resume,
+      answer(choice),
+      beginImplementation, verifyReapproved, completeFormal, noCoverageRecord,
+      retryMaintenance, retryFinalCheck, mismatchFound, aiFixesCode,
+      implementationFixed, resumeFix, humanContinues, humanRequestsCodeFix, rerunMain,
+      all { dice == 5, aiProposesModel },
+      all { dice <= 2, any { previewFailed, suspend, requestChanged, mainStepFailed,
+        maintenanceFailed, finalCheckFailed, fixInterrupted, humanFixesModel } },
+      all { dice == 3, checkAndRecord(Set()) },
+      all { dice == 4, refused(attempt) },
+    }
+  }
 }
