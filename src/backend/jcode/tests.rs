@@ -157,18 +157,9 @@ fn spawn_turn(
     let (tx, rx) = sync_channel(0);
     let (temp, mut home) = session_home();
     let worker = std::thread::spawn(move || {
-        let mut session_id = None;
-        let mut failure_recorded = false;
-        let result = run_client_turn(
-            &client,
-            &config,
-            "do the task",
-            &tx,
-            &mut home,
-            &mut session_id,
-            &mut failure_recorded,
-        );
-        (result, session_id, temp)
+        let mut turn = TurnState::default();
+        let result = run_client_turn(&client, &config, "do the task", &tx, &mut home, &mut turn);
+        (result, turn.session_id, temp)
     });
     (rx, worker)
 }

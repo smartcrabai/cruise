@@ -36,6 +36,7 @@ use crate::provider_install::release::JCODE_MIN_VERSION;
 
 mod credential_sync;
 pub(crate) use credential_sync::OAuthStore;
+mod reap;
 
 #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
 mod linux;
@@ -251,6 +252,10 @@ mod thread_spawn_tests {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one attempt's setup and cleanup stay in their order"
+)]
 fn run_attempt(
     config: &JcodeRunnerConfig,
     prompt: &str,
@@ -267,7 +272,7 @@ fn run_attempt(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut failure_recorded = false;
+    let mut turn = TurnState::default();
     let mut home = prepare_session_home(
         source_home,
         &session_key,
@@ -277,7 +282,7 @@ fn run_attempt(
     )
     .inspect_err(|_error| {
         record_failure(
-            &mut failure_recorded,
+            &mut turn.failure_recorded,
             "session",
             "session_home_prepare_failed",
         );
@@ -285,20 +290,18 @@ fn run_attempt(
             let _ = tx.send(StreamChunk::RetryBarrier);
         }
     })?;
-    let mut session_id = None;
     // After prepare_session_home: reclaiming a resumed home may restore the only valid login.
     let launched = match credential_sync::refresh_ahead(config, &home.source_home) {
-        Ok(()) => {
-            launch_client(config, &home, &mut failure_recorded, sandbox_attempt).inspect_err(|_| {
-                record_failure(&mut failure_recorded, "launch", "sdk_launch_failed");
+        Ok(()) => launch_client(config, &home, &mut turn.failure_recorded, sandbox_attempt)
+            .inspect_err(|_| {
+                record_failure(&mut turn.failure_recorded, "launch", "sdk_launch_failed");
                 if sandbox_attempt {
                     let _ = tx.send(StreamChunk::RetryBarrier);
                 }
-            })
-        }
+            }),
         Err(error) => {
             record_failure(
-                &mut failure_recorded,
+                &mut turn.failure_recorded,
                 "session",
                 "credential_refresh_failed",
             );
@@ -307,21 +310,28 @@ fn run_attempt(
     };
     let run_result = match launched {
         Ok(runtime) => {
-            let result = run_client_turn(
-                &runtime.client,
-                config,
-                prompt,
-                tx,
-                &mut home,
-                &mut session_id,
-                &mut failure_recorded,
-            );
+            let result = run_client_turn(&runtime.client, config, prompt, tx, &mut home, &mut turn);
             if result.is_err() {
-                record_failure(&mut failure_recorded, "session", "session_operation_failed");
+                record_failure(
+                    &mut turn.failure_recorded,
+                    "session",
+                    "session_operation_failed",
+                );
             }
-            let cleanup_result = runtime.stop(&home);
+            let cleanup_result = stop_runtime(
+                runtime,
+                &home,
+                // A sandbox has its own pid namespace, which stopping it destroys.
+                (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
+                !matches!(result, Ok(StreamChunk::Done(_))),
+                config.cancel.as_ref(),
+            );
             if cleanup_result.is_err() {
-                record_failure(&mut failure_recorded, "cleanup", "runtime_cleanup_failed");
+                record_failure(
+                    &mut turn.failure_recorded,
+                    "cleanup",
+                    "runtime_cleanup_failed",
+                );
                 if sandbox_attempt {
                     let _ = tx.send(StreamChunk::RetryBarrier);
                 }
@@ -339,11 +349,14 @@ fn run_attempt(
         }
         Err(error) => Err(error),
     };
-    let finalize_result =
-        finish_session_home(&mut home, session_id.as_deref(), config.keep_session_home);
+    let finalize_result = finish_session_home(
+        &mut home,
+        turn.session_id.as_deref(),
+        config.keep_session_home,
+    );
     if finalize_result.is_err() {
         record_failure(
-            &mut failure_recorded,
+            &mut turn.failure_recorded,
             "cleanup",
             "session_home_finalize_failed",
         );
@@ -356,6 +369,47 @@ fn run_attempt(
             "{message}; could not persist jcode session home: {error}"
         )),
     }
+}
+
+#[derive(Default)]
+struct TurnState {
+    session_id: Option<String>,
+    failure_recorded: bool,
+    /// The runtime's own processes, known once a prompt is about to be sent.
+    runtime_processes: Vec<reap::Identity>,
+}
+
+/// Stop the runtime and, after a failed, timed-out or interrupted attempt, the
+/// commands it left running.
+fn stop_runtime(
+    runtime: Runtime,
+    home: &SessionHome,
+    processes: Option<&[reap::Identity]>,
+    failed: bool,
+    cancel: Option<&CancellationToken>,
+) -> std::result::Result<(), String> {
+    // A cancelled turn can still end with an ordinary completion.
+    let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    let processes = processes.filter(|processes| !processes.is_empty());
+    let commands = processes.map(|processes| reap::commands(&home.storage_home, processes));
+    let failed = failed || cancelled();
+    let mut unconfirmed = Ok(());
+    if failed && let Some(processes) = processes {
+        // While the daemon still parents them.
+        unconfirmed = reap::stop_commands(&home.storage_home, processes, &[]);
+    }
+    let stopped = runtime.stop(home);
+    // A deadline or an interrupt can also arrive while the runtime shuts down,
+    // and what it started meanwhile is caught here too.
+    if let Some(commands) = commands
+        && (failed || cancelled())
+    {
+        unconfirmed = unconfirmed.and(reap::stop_commands(&home.storage_home, &[], &commands));
+    }
+    if let Err(error) = unconfirmed {
+        eprintln!("cruise: warning: a failed jcode attempt: {error}");
+    }
+    stopped
 }
 
 struct Runtime {
@@ -806,9 +860,13 @@ fn run_client_turn(
     prompt: &str,
     tx: &SyncSender<StreamChunk>,
     home: &mut SessionHome,
-    session_id: &mut Option<String>,
-    failure_recorded: &mut bool,
+    turn: &mut TurnState,
 ) -> std::result::Result<StreamChunk, String> {
+    let TurnState {
+        session_id,
+        failure_recorded,
+        runtime_processes,
+    } = turn;
     if !client.supports("sessions") {
         record_failure(failure_recorded, "session", "sdk_sessions_unsupported");
         return Err(format!(
@@ -964,6 +1022,7 @@ fn run_client_turn(
     {
         return Err("jcode prompt cancelled before submission".into());
     }
+    *runtime_processes = reap::runtime_processes(&home.storage_home);
     client
         .send_message(&session.session_id, prompt, Vec::new(), None)
         .map_err(|error| {

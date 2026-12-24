@@ -79,6 +79,7 @@
 
 ### Fixed
 
+- Stop the commands a `sdk: jcode` attempt started when it fails, times out, or is interrupted. A foreground or background command used to keep running, so it could still change the working tree while the retry ran. A command that detached itself and cannot be traced may still run; on Windows Cruise warns that it cannot confirm everything stopped.
 - Redact credentials that follow a tab or a carriage return in captured output, such as `user<TAB>ghp_…`, and keep a tab as a space instead of joining the words around it.
 - Open the instruction inbox when the first ledger write of a session was cut short; `cruise tell` no longer reports the ledger as corrupt for the rest of the session.
 - Repair a cut-short instruction ledger on Windows too; the repair failed with "Access is denied".

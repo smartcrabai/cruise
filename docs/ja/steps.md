@@ -121,6 +121,8 @@ timeout が発生した場合:
 - **Command step:** child process を終了し、`{prev.success}` を `false` にします。`accepted_exit_codes` を指定した command は workflow を止め、それ以外は通常の失敗経路（`if.fail`）に進みます。
 - **Prompt step:** LLM 呼び出しを中断し、step を失敗として扱います。
 
+`sdk: jcode` では、prompt の試行が失敗・timeout・中断したとき、その試行が起動した command（background を含む）も停止してから先へ進みます。停止するのは、その試行専用の jcode runtime の子孫か、専用の `JCODE_HOME` を持つ process だけです。成功した試行が残した command は停止しません。自分を切り離して追跡できなくなった command は動き続けることがあります（macOS では、環境変数が参照できない system binary の切り離しを含みます）。Windows では見つかった process を停止し、残りがないと確認できないことを警告します。
+
 不正な timeout 文字列は設定検証時に拒否されます。group と `after-pr` 内で定義された step にも timeout は適用されます。
 
 <a id="option-step-interactive-selection"></a>

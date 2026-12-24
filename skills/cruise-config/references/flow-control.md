@@ -208,6 +208,8 @@ Only prompt and `prompt_file` steps may use gates, including prompt steps within
 
 Plain digits mean seconds; `m` / `h` suffixes mean minutes / hours. Applies to prompt, command, and parallel steps. For command arrays, each command gets its own timeout. A parallel parent limits the entire block and cancels unfinished children; a child timeout affects only that child. Option steps ignore `timeout`.
 
+With `sdk: jcode`, a prompt attempt that fails, times out, or is interrupted also has the commands it started stopped before Cruise goes on. A detached command that cannot be traced may remain, and on Windows Cruise warns that it cannot confirm the stop.
+
 ```yaml
 steps:
   long_task:
