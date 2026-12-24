@@ -260,7 +260,11 @@ fn append(dir: &Path, v: &Value) -> Result<(), CruiseError> {
         if serde_json::from_slice::<Value>(&data[end..]).is_ok() {
             writeln!(f)?;
         } else {
-            f.set_len(end as u64)?;
+            // Windows does not let a handle opened for appending cut the file.
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(end as u64)?;
         }
     }
     writeln!(f, "{v}")?;

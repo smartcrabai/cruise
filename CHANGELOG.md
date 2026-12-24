@@ -81,6 +81,7 @@
 
 - Redact credentials that follow a tab or a carriage return in captured output, such as `user<TAB>ghp_…`, and keep a tab as a space instead of joining the words around it.
 - Open the instruction inbox when the first ledger write of a session was cut short; `cruise tell` no longer reports the ledger as corrupt for the rest of the session.
+- Repair a cut-short instruction ledger on Windows too; the repair failed with "Access is denied".
 - Keep the rate-limit backoff at 60 seconds from the 64th retry on; it overflowed to no delay.
 - Reject a timeout that overflows, such as `5124095576030432h`, instead of using a short one.
 - Refuse the whole IPv6 documentation range `3fff::/20` in the isolated jcode proxy.
