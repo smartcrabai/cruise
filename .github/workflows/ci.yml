@@ -576,8 +576,8 @@ jobs:
         # save; the preinstalled dotnet/android/swift trees are unused here.
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift
 
-      - name: Update Rust toolchain
-        run: rustup update stable
+      - name: Install Rust toolchain
+        run: rustup toolchain install
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
@@ -613,8 +613,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Update Rust toolchain
-        run: rustup update stable
+      - name: Install Rust toolchain
+        run: rustup toolchain install
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -640,8 +640,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Update Rust toolchain
-        run: rustup update stable
+      - name: Install Rust toolchain
+        run: rustup toolchain install
 
       - name: Install cargo-nextest
         if: matrix.check == 'test-windows'

@@ -5381,13 +5381,11 @@ fn prepare_run_workspace(
     workspace_mode: WorkspaceMode,
     token: &CancellationToken,
 ) -> Result<(crate::workspace::ExecutionWorkspace, bool)> {
-    let repo_clone_created = if state.repo.is_some() && !state.exec {
-        runtime_handle.block_on(crate::repo_clone::ensure_repo_session_workspace_cancelled(
+    let repo_clone_created = state.repo.is_some()
+        && !state.exec
+        && runtime_handle.block_on(crate::repo_clone::ensure_repo_session_workspace_cancelled(
             manager, state, token,
-        ))?
-    } else {
-        false
-    };
+        ))?;
     let workspace =
         match crate::workspace::prepare_execution_workspace(manager, state, workspace_mode) {
             Ok(workspace) => workspace,

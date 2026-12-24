@@ -68,5 +68,5 @@ jobs:
         if: '!cancelled()'
         # Match the main CI lint toolchain. The scenario and format checks stay pinned.
         run: |
-          rustup update stable
-          cargo +stable clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
+          rustup toolchain install
+          cargo clippy --all-targets --all-features -- -D warnings -A clippy::large_futures
