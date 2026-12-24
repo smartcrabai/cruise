@@ -142,15 +142,15 @@ fn a_call_left_open_stops_the_step_until_the_computer_restarts() {
 }
 
 #[test]
-fn a_finished_or_settled_call_is_not_left_open() {
+fn a_finished_or_stopped_call_is_not_left_open() {
     let dir = temp();
     let conversation = begun(dir.path());
     conversation.note_tool("first", "bash", false);
     conversation.note_tool("second", "bash", false);
     assert!(conversation.stop_error().is_some());
 
-    conversation.call_finished("first");
-    conversation.settle();
+    conversation.call_finished("first", "done");
+    conversation.attempt_ended(false);
 
     assert!(conversation.stop_error().is_none());
     assert!(conversation.is_pending());

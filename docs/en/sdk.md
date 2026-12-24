@@ -116,7 +116,7 @@ Workflow-level `computer_use` defaults to `false`. Set it to `true` to allow pro
 
 This applies to workflow steps whose models are all jcode. When an attempt fails after the model used any tool other than a reading one (`read`, `agentgrep` and their aliases), Cruise never sends the original prompt again. The next attempt reopens the same jcode conversation and sends only a fixed instruction to continue, not to repeat completed work, and to check the current state first. This covers a model switch, a same-model retry, `if.fail.retry`, a step timeout, and parallel children (each has its own conversation). If the model only read, or used no tool, the next attempt starts over as before. Retry counts, fallback order and cooldowns do not change.
 
-Cruise stops the step instead, without sending anything, when it cannot continue safely: the saved conversation cannot be reopened or does not hold the original prompt, the previous attempt's commands cannot be confirmed stopped (always the case on Windows), or the step's models are no longer all jcode. It prints `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.` Check the working tree, then `cruise run <session-id>`; the same reason stops it again until you reset the session, which starts the step over.
+Cruise stops the step instead, without sending anything, when it cannot continue safely: the saved conversation cannot be reopened or does not hold the original prompt, the previous attempt's commands cannot be confirmed stopped (always the case on Windows), jcode exited while a command-capable tool had not finished (including a command jcode had moved to the background), or the step's models are no longer all jcode. It prints `Warning: cannot continue step '<step>' in the same jcode conversation: <reason>.` Check the working tree, then `cruise run <session-id>`; the same reason stops it again until you reset the session, which starts the step over.
 
 The conversation is kept until the step succeeds or the session is reset, completed or deleted. Meanwhile its private jcode home holds only the conversation, with no login, setting or log. Remaining risks:
 
@@ -125,7 +125,7 @@ The conversation is kept until the step succeeds or the session is reset, comple
 - Retrying a parallel block runs its successful children again.
 - After a crash, a command that left the runtime before Cruise could stop it may keep running.
 
-The conversation also survives a daemon restart or crash, `cruise run` and `run --all` requeue. After a restart Cruise continues even if no tool was noted, first stopping anything the earlier process left running. It stops the step instead if a command-capable tool had not returned when Cruise or jcode exited and the computer has not restarted since.
+The conversation also survives a daemon restart or crash, `cruise run` and `run --all` requeue. After a restart Cruise continues even if no tool was noted, first stopping anything the earlier process left running. It stops the step instead if a command-capable tool had not finished (a command moved to the background included) when Cruise or jcode exited and the computer has not restarted since.
 
 ### `sdk: devin` — Devin CLI over ACP
 

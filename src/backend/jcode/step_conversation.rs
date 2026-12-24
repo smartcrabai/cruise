@@ -72,7 +72,7 @@ pub(super) struct Record {
     pub(super) ran_commands: bool,
     /// Why the conversation cannot be continued.
     pub(super) blocked: Option<String>,
-    /// Calls that may have started commands and have not reported a result.
+    /// Calls that may have started commands and have not finished.
     pub(super) open_calls: BTreeSet<String>,
     /// When the computer started, as of the latest attempt.
     boot: u64,
@@ -176,7 +176,12 @@ impl StepConversation {
         });
     }
 
-    pub(super) fn call_finished(&self, call: &str) {
+    /// A call returned `output`. jcode also answers for a command it has only
+    /// moved to the background, which leaves the call open.
+    pub(super) fn call_finished(&self, call: &str, output: &str) {
+        if output.contains("to background") || output.contains("in background") {
+            return;
+        }
         let open = lock(&self.record)
             .as_ref()
             .is_some_and(|record| record.open_calls.contains(call));
@@ -189,13 +194,20 @@ impl StepConversation {
         }
     }
 
-    /// The attempt ended with its runtime alive and its commands stopped, so no
-    /// call is left running.
-    pub(super) fn settle(&self) {
+    /// An attempt is over. Commands of an open call cannot be traced once the
+    /// runtime is gone; otherwise they were stopped along with it.
+    pub(super) fn attempt_ended(&self, runtime_lost: bool) {
         let open = lock(&self.record)
             .as_ref()
             .is_some_and(|record| !record.open_calls.is_empty());
-        if open {
+        if !open {
+            return;
+        }
+        if runtime_lost {
+            self.block(
+                "a tool had not finished when jcode exited, so its commands may still be running",
+            );
+        } else {
             self.update(|record| {
                 if let Some(record) = record {
                     record.open_calls.clear();

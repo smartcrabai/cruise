@@ -241,3 +241,25 @@ fn a_listed_command_is_stopped_after_its_parent_is_gone() {
 
     assert!(!is_alive(stripped));
 }
+
+#[test]
+fn a_runtime_that_has_exited_is_not_running() {
+    let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let mut started = Started::default();
+    let pid = runtime(&mut started, dir.path(), dir.path(), "read line");
+    let processes = runtime_processes(dir.path());
+    assert!(processes.iter().any(|process| process.pid == pid));
+    assert!(all_running(dir.path(), &processes));
+
+    started.children[0]
+        .kill()
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // Not reaped yet, so it is still listed as a zombie.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while all_running(dir.path(), &processes) {
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!all_running(dir.path(), &[]));
+}

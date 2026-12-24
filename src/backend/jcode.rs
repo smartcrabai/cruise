@@ -331,10 +331,10 @@ fn run_attempt(
                     "session_operation_failed",
                 );
             }
-            // A runtime that died on its own may have left commands that can
-            // no longer be traced to it.
-            let runtime_alive = !runtime.client.is_closed()
-                && reap::all_running(&home.storage_home, &turn.runtime_processes);
+            // Before the cleanup ends them. A sandbox takes its commands with it.
+            let runtime_lost = !sandbox_attempt
+                && (runtime.client.is_closed()
+                    || !reap::all_running(&home.storage_home, &turn.runtime_processes));
             let attempt = Attempt {
                 processes: (!sandbox_attempt).then_some(turn.runtime_processes.as_slice()),
                 prompt_sent: turn.prompt_sent,
@@ -343,22 +343,15 @@ fn run_attempt(
             };
             let (cleanup_result, unconfirmed) =
                 stop_attempt(&home.storage_home, &attempt, || runtime.stop(&home));
-            match unconfirmed {
-                Ok(()) => {
-                    if (runtime_alive || sandbox_attempt)
-                        && let Some(conversation) = conversation
-                    {
-                        conversation.settle();
-                    }
+            if let Some(conversation) = conversation {
+                if unconfirmed.is_err() {
+                    conversation
+                        .block("the previous attempt's commands could not be confirmed stopped");
                 }
-                Err(error) => {
-                    eprintln!("cruise: warning: a failed jcode attempt: {error}");
-                    if let Some(conversation) = conversation {
-                        conversation.block(
-                            "the previous attempt's commands could not be confirmed stopped",
-                        );
-                    }
-                }
+                conversation.attempt_ended(runtime_lost);
+            }
+            if let Err(error) = unconfirmed {
+                eprintln!("cruise: warning: a failed jcode attempt: {error}");
             }
             if cleanup_result.is_err() {
                 record_failure(
@@ -1218,9 +1211,11 @@ fn run_client_turn(
             | ApiEvent::ToolExec { call_id, name, .. } => {
                 note_tool(config, &call_id, &name);
             }
-            ApiEvent::ToolDone { call_id, .. } => {
+            ApiEvent::ToolDone {
+                call_id, output, ..
+            } => {
                 if let Some(conversation) = config.conversation.as_deref() {
-                    conversation.call_finished(&call_id);
+                    conversation.call_finished(&call_id, &output);
                 }
             }
             ApiEvent::ToolCall {
