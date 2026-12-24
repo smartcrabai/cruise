@@ -1408,7 +1408,7 @@ async fn run_with_candidates_inner(
                 None
             };
             let cooldown_model = if sdk == Sdk::Devin
-                && engine.cooldown_applies(retry::RetryClass::RateLimit, model.as_deref())
+                && engine.cooldown_applies(jcode_fallback::RetryClass::RateLimit, model.as_deref())
             {
                 model.clone()
             } else {
@@ -1601,8 +1601,7 @@ async fn run_with_candidates_inner(
                     }
                     notify_candidate_exhaustion(req.on_notice, &engine, failed.message());
                 }
-                let error_type =
-                    class.map_or_else(|| failed.error_type(), retry::RetryClass::telemetry_type);
+                let error_type = class.map_or_else(|| failed.error_type(), retry::telemetry_type);
                 attempt.set_error_type(error_type);
                 attempt.finish("error");
                 let error = failed.into_error();
@@ -1637,7 +1636,7 @@ async fn run_with_candidates_inner(
                         ..
                     } => crate::telemetry::record_retry(
                         "fallback",
-                        class.telemetry_reason(),
+                        retry::telemetry_type(class),
                         *retry_attempt,
                         from.as_deref(),
                         Some(to.as_str()),
@@ -1648,7 +1647,7 @@ async fn run_with_candidates_inner(
                     } => {
                         crate::telemetry::record_retry(
                             "backoff",
-                            class.telemetry_reason(),
+                            retry::telemetry_type(class),
                             *retry_attempt,
                             model.as_deref(),
                             model.as_deref(),
@@ -1659,9 +1658,8 @@ async fn run_with_candidates_inner(
             }
             (action, retry_class)
         };
-        attempt.set_error_type(
-            retry_class.map_or_else(|| failed.error_type(), retry::RetryClass::telemetry_type),
-        );
+        attempt
+            .set_error_type(retry_class.map_or_else(|| failed.error_type(), retry::telemetry_type));
         attempt.finish("error");
         let delay = match action {
             RetryAction::GiveUp => {
@@ -1687,7 +1685,8 @@ async fn run_with_candidates_inner(
                     && matches!(
                         retry_class,
                         Some(
-                            retry::RetryClass::ModelUnusable | retry::RetryClass::LaunchUnavailable
+                            jcode_fallback::RetryClass::ModelUnusable
+                                | jcode_fallback::RetryClass::LaunchUnavailable
                         )
                     ) {
                     no_isolatable_candidate_error()

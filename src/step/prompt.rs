@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
+use jcode_fallback::is_rate_limited;
 use opentelemetry::trace::FutureExt as OtelFutureExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::cancellation::CancellationToken;
 use crate::error::{CruiseError, Result};
-use crate::step::command::{calculate_backoff, is_rate_limited};
+use crate::step::command::calculate_backoff;
 
 /// Result of executing a prompt step.
 #[derive(Debug, Clone)]

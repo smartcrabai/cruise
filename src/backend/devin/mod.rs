@@ -1199,7 +1199,7 @@ fn capability_missing(feature: &str) -> String {
 fn is_auth_error(error: &RpcError) -> bool {
     error.code == -32000
         || error.message.to_lowercase().contains("auth")
-        || crate::retry::is_auth_failure(&error.message)
+        || jcode_fallback::is_auth_failure(&error.message)
 }
 
 fn launch_rpc_error(method: &str, error: &RpcError) -> Launch {
@@ -1217,7 +1217,7 @@ fn prompt_error(error: &RpcError, quiet: bool) -> StreamChunk {
         return StreamChunk::Error(AUTH_HINT.to_owned());
     }
     let detail = error.to_string();
-    if crate::retry::names_rate_limit(&error.message) {
+    if jcode_fallback::names_rate_limit(&error.message) {
         let limit = LimitError {
             provider: "devin".to_owned(),
             detail,
