@@ -501,6 +501,9 @@ impl Agent<'_> {
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::super::Image;
     use super::*;

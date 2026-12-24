@@ -187,10 +187,8 @@ fn read(dir: &Path) -> Result<(InboxSummary, bool), CruiseError> {
         }
         let v: Value = match serde_json::from_slice(line) {
             Ok(v) => v,
-            Err(e) if i > 0 && i == lines.len() - 1 && !data.ends_with(b"\n") => {
-                let _ = e;
-                break;
-            }
+            // A process died while it appended this event; `append` removes it.
+            Err(_) if i == lines.len() - 1 && !data.ends_with(b"\n") => break,
             Err(e) => return Err(TellRejection::Corrupt(e.to_string()).into()),
         };
         let kind = v["kind"]
@@ -663,5 +661,32 @@ impl Drop for Lease<'_> {
         if !self.done {
             self.record("released", "dropped");
         }
+    }
+}
+
+#[cfg(test)]
+mod replay;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_opens_after_the_first_ledger_write_was_cut_short()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let id = "20261224000001";
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join(id);
+        fs::create_dir(&dir)?;
+        let ledger = dir.join("instructions.jsonl");
+        fs::write(&ledger, r#"{"kind":"run_op"#)?;
+        assert!(!summary(root.path(), id)?.open);
+        let inbox = RunInbox::open(root.path(), id)?;
+        assert!(summary(root.path(), id)?.open);
+        inbox.close(RunOutcome::Completed)?;
+        for line in fs::read_to_string(&ledger)?.lines() {
+            serde_json::from_str::<Value>(line)?;
+        }
+        Ok(())
     }
 }
