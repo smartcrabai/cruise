@@ -228,13 +228,20 @@ mod platform {
     use super::{Identity, Process};
     use std::ffi::OsStr;
     use std::fs;
-    use std::io;
+    use std::io::{self, Read as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
+    use std::time::{Duration, Instant};
+
+    /// How long one process may stay inside `execve` before it is left unmarked.
+    const EXEC_TIMEOUT: Duration = Duration::from_secs(1);
+    const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
     /// Live processes. Zombies run nothing and are left to their parent.
     pub(super) fn list(marker: &OsStr) -> io::Result<Vec<Process>> {
         let mut processes = Vec::new();
+        // Larger than a usual environment; grown when one is not.
+        let mut buffer = vec![0; 128 * 1024];
         for entry in fs::read_dir("/proc")? {
             let Some(pid) = entry?
                 .file_name()
@@ -244,7 +251,7 @@ mod platform {
                 continue;
             };
             if let Some(mut process) = read(pid) {
-                process.marked = has_environment(pid, marker);
+                process.marked = has_environment(pid, marker, &mut buffer);
                 processes.push(process);
             }
         }
@@ -253,9 +260,7 @@ mod platform {
 
     fn read(pid: u32) -> Option<Process> {
         let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-        // The command name may hold anything, so fields start after its ')'.
-        let rest = &stat[stat.iter().rposition(|byte| *byte == b')')? + 1..];
-        let fields: Vec<&str> = std::str::from_utf8(rest).ok()?.split_whitespace().collect();
+        let fields = fields(&stat)?;
         if matches!(fields.first(), Some(&"Z" | &"X") | None) {
             return None;
         }
@@ -269,12 +274,61 @@ mod platform {
         })
     }
 
-    fn has_environment(pid: u32, marker: &OsStr) -> bool {
-        fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environment| {
-            environment
-                .split(|byte| *byte == 0)
-                .any(|entry| entry == marker.as_bytes())
-        })
+    /// An environment reads as empty while its process is inside `execve`, so an
+    /// empty read counts only once the process is known to have none.
+    fn has_environment(pid: u32, marker: &OsStr, buffer: &mut Vec<u8>) -> bool {
+        let deadline = Instant::now() + EXEC_TIMEOUT;
+        loop {
+            let Ok(environment) = environment(pid, buffer) else {
+                return false;
+            };
+            if !environment.is_empty() {
+                return environment
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry == marker.as_bytes());
+            }
+            if has_no_environment(pid) || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(EXEC_POLL_INTERVAL);
+        }
+    }
+
+    /// The whole environment from one `read`. Reading it in pieces can end early
+    /// without an error when the process calls `execve` in between.
+    fn environment(pid: u32, buffer: &mut Vec<u8>) -> io::Result<&[u8]> {
+        loop {
+            let len = fs::File::open(format!("/proc/{pid}/environ"))?.read(buffer)?;
+            if len < buffer.len() {
+                return Ok(&buffer[..len]);
+            }
+            buffer.resize(buffer.len() * 2, 0);
+        }
+    }
+
+    /// No memory of its own (a kernel thread, or gone), or a finished `execve`
+    /// that was given no variable. `execve` sets the end of the code after the
+    /// environment bounds, which can be equal before then.
+    fn has_no_environment(pid: u32) -> bool {
+        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
+            return true;
+        };
+        let Some(fields) = fields(&stat) else {
+            return true;
+        };
+        // vsize, endcode, env_start and env_end are fields 23, 27, 50 and 51 of
+        // proc(5).
+        fields.get(20) == Some(&"0")
+            || (fields.get(24) != Some(&"0")
+                && fields.get(47) != Some(&"0")
+                && fields.get(47) == fields.get(48))
+    }
+
+    /// The fields after the command name, which may hold anything: index 0 is
+    /// field 3 of proc(5).
+    fn fields(stat: &[u8]) -> Option<Vec<&str>> {
+        let rest = &stat[stat.iter().rposition(|byte| *byte == b')')? + 1..];
+        Some(std::str::from_utf8(rest).ok()?.split_whitespace().collect())
     }
 
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {

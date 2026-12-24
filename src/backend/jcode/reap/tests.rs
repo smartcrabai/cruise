@@ -150,7 +150,10 @@ fn stops_this_conversations_commands_and_nothing_else() {
     // parent is gone.
     let listed = commands(&home, &baseline);
     for pid in [child, stripped, detached] {
-        assert!(listed.iter().any(|identity| identity.pid == pid));
+        assert!(
+            listed.iter().any(|identity| identity.pid == pid),
+            "command {pid} was not listed"
+        );
     }
 
     stop_commands(&home, &baseline, &[]).unwrap_or_else(|error| panic!("{error}"));
@@ -331,5 +334,33 @@ fn a_failed_stop_leaves_nothing_frozen() {
             };
             assert!(sent.contains(&(*identity, release)), "{failing}: {sent:?}");
         }
+    }
+}
+
+#[test]
+fn a_command_inside_execve_is_still_listed() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let dir = temp.path();
+    let home = dir.join("home");
+    std::fs::write(dir.join("loop.sh"), "echo $$ > pid\nexec sh ./loop.sh\n")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut started = Started::default();
+    // Detached, so only its environment ties it to the home.
+    let status = Command::new("sh")
+        .args(["-c", "setsid sh ./loop.sh >/dev/null 2>&1 &"])
+        .current_dir(dir)
+        .env(JCODE_HOME_ENV, &home)
+        .status()
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(status.success());
+    let pid = record(&mut started, dir, "pid");
+
+    for listing in 0..1000 {
+        assert!(
+            commands(&home, &[])
+                .iter()
+                .any(|identity| identity.pid == pid),
+            "missed on listing {listing}"
+        );
     }
 }

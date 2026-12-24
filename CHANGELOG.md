@@ -81,6 +81,7 @@
 
 ### Fixed
 
+- On Linux, stop a detached `sdk: jcode` command even when it is replacing its program (`execve`) at the moment Cruise looks for it. Its environment then reads as empty or cut short, so it could be missed while the stop was reported as complete.
 - Stop the commands a `sdk: jcode` attempt started when it fails, times out, or is interrupted. A foreground or background command used to keep running, so it could still change the working tree while the retry ran. A command that detached itself and cannot be traced may still run; Cruise prints a one-line warning when such a command may still be running, and on Windows that it cannot confirm everything stopped.
 - Redact credentials that follow a tab or a carriage return in captured output, such as `user<TAB>ghp_…`, and keep a tab as a space instead of joining the words around it.
 - Open the instruction inbox when the first ledger write of a session was cut short; `cruise tell` no longer reports the ledger as corrupt for the rest of the session.
