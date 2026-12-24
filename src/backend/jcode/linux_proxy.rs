@@ -482,7 +482,7 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
     segments[0] & 0xe000 == 0x2000
         && !(segments[0] == 0x2001 && segments[1] <= 0x01ff)
         && !(segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32
-        && !(segments[0] == 0x3fff && segments[1] <= 0x000f) // 3fff::/20 documentation
+        && !(segments[0] == 0x3fff && segments[1] <= 0x0fff) // 3fff::/20 documentation
         && segments[0] != 0x2002 // 6to4
 }
 
@@ -952,6 +952,8 @@ mod tests {
             "2001:db8::1",
             "2002::1",
             "3fff::1",
+            "3fff:10::1",
+            "3fff:fff:ffff::1",
         ] {
             let address = address
                 .parse::<IpAddr>()
@@ -968,5 +970,59 @@ mod tests {
                 .parse()
                 .unwrap_or_else(|error| panic!("parse public IPv6: {error}"))
         ));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Special-purpose blocks of the IANA registries that must stay unreachable.
+    const NON_PUBLIC_V4: [(Ipv4Addr, u32); 15] = [
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 0, 0, 0), 24),
+        (Ipv4Addr::new(192, 0, 2, 0), 24),
+        (Ipv4Addr::new(192, 88, 99, 0), 24),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        (Ipv4Addr::new(198, 18, 0, 0), 15),
+        (Ipv4Addr::new(198, 51, 100, 0), 24),
+        (Ipv4Addr::new(203, 0, 113, 0), 24),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+
+    const NON_PUBLIC_V6: [(Ipv6Addr, u32); 4] = [
+        (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+        (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+        (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+        (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    ];
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn no_special_purpose_ipv4_address_is_public() {
+        let address = Ipv4Addr::from_bits(kani::any());
+        let special = NON_PUBLIC_V4
+            .iter()
+            .any(|(block, prefix)| (address.to_bits() ^ block.to_bits()) >> (32 - prefix) == 0);
+        // The code also refuses the rest of 192.0.0.0/16.
+        let also_refused = address.to_bits() >> 16 == 0xc000;
+        assert_eq!(is_public_ipv4(address), !(special || also_refused));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn only_unicast_ipv6_outside_special_blocks_is_public() {
+        let address = Ipv6Addr::from_bits(kani::any());
+        let special = NON_PUBLIC_V6
+            .iter()
+            .any(|(block, prefix)| (address.to_bits() ^ block.to_bits()) >> (128 - prefix) == 0);
+        let unicast = address.to_bits() >> 125 == 1;
+        assert_eq!(is_public_ipv6(address), unicast && !special);
     }
 }

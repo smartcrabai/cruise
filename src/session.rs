@@ -1921,6 +1921,28 @@ mod tests {
     }
 
     #[test]
+    fn seconds_to_datetime_is_the_calendar_until_2100() {
+        // Every day in order, compared with counting days, months and years up by hand.
+        let (mut year, mut month, mut day) = (1970u16, 1u8, 1u8);
+        for days in 0..u64::from(date_to_days(2100, 1, 1)) {
+            let secs = days * 86400;
+            assert_eq!(seconds_to_datetime(secs), (year, month, day, 0, 0, 0));
+            assert_eq!(
+                seconds_to_datetime(secs + 86399),
+                (year, month, day, 23, 59, 59)
+            );
+            day += 1;
+            if day > months_in_year(year)[usize::from(month) - 1] {
+                (month, day) = (month + 1, 1);
+            }
+            if month > 12 {
+                (year, month) = (year + 1, 1);
+            }
+        }
+        assert_eq!((year, month, day), (2100, 1, 1));
+    }
+
+    #[test]
     fn test_parse_iso8601_known_date() {
         // 2026-03-06T00:00:00Z = days from 1970-01-01 * 86400
         let secs =

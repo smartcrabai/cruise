@@ -1,6 +1,6 @@
 use crate::error::{CruiseError, Result};
-use crate::retry::{RetryClass, classify_retryable, is_auth_failure};
 use crate::session::{SessionManager, SessionPhase, SessionState};
+use jcode_fallback::{RetryClass, classify_retryable, is_auth_failure};
 
 pub(crate) fn is_eligible_error(error: &CruiseError) -> bool {
     match error {

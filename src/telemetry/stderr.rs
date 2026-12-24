@@ -277,15 +277,16 @@ fn sanitize_line_content(
         }
 
         let character = line[index..].chars().next().unwrap_or('\u{fffd}');
-        if character.is_control() {
+        if character.is_control() && character != '\t' {
+            // A carriage return starts the line over, so a new word follows.
+            if character == '\r' {
+                previous_key_byte = false;
+                previous_url_scheme_byte = false;
+            }
             index += character.len_utf8();
             continue;
         }
-        if character == '\t' {
-            output.push(' ');
-        } else {
-            output.push(character);
-        }
+        output.push(if character == '\t' { ' ' } else { character });
         update_shell_quote(character, &mut shell_quote, &mut shell_quote_escaped);
         previous_key_byte = character.is_ascii() && is_key_byte(character as u8);
         previous_url_scheme_byte = character.is_ascii() && is_url_scheme_byte(character as u8);
@@ -1060,15 +1061,11 @@ fn emit_clean(text: &str, output: &mut BoundedOutput) {
             continue;
         }
         let character = text[index..].chars().next().unwrap_or('\u{fffd}');
-        if character.is_control() {
+        if character.is_control() && character != '\t' {
             index += character.len_utf8();
             continue;
         }
-        if character == '\t' {
-            output.push(' ');
-        } else {
-            output.push(character);
-        }
+        output.push(if character == '\t' { ' ' } else { character });
         index += character.len_utf8();
     }
 }
@@ -1201,6 +1198,33 @@ mod tests {
         }
         assert!(result.body.contains("Authorization: [REDACTED]"));
         assert!(result.body.contains("Done"));
+    }
+
+    #[test]
+    fn a_tab_separates_words_like_a_space() {
+        for spaced in [
+            "a b",
+            "user ghp_GitHubToken123",
+            "foo PASSWORD=plain-secret",
+            "id https://user:url-secret@example.test/",
+            "Authorization: Bearer header-secret",
+            "PASSWORD=plain-secret next",
+        ] {
+            assert_eq!(
+                sanitize(&spaced.replace(' ', "\t")).body,
+                sanitize(spaced).body,
+                "{spaced}"
+            );
+        }
+        assert_eq!(sanitize("user\tghp_GitHubToken123").body, "user [REDACTED]");
+    }
+
+    #[test]
+    fn redacts_secrets_after_a_carriage_return() {
+        assert_eq!(
+            sanitize("50%\rfoo\rPASSWORD=plain-secret\r\nbar\rghp_GitHubToken123").body,
+            "50%fooPASSWORD=[REDACTED]\nbar[REDACTED]"
+        );
     }
 
     #[test]
@@ -1495,5 +1519,58 @@ mod tests {
                 sanitize_with_limit(&sanitized, limit).body
             );
         }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{ansi_escape_end, prefix_by_bytes, suffix_by_bytes};
+
+    const CHARS: usize = 4;
+
+    /// Any text of up to four characters, each of one to four bytes.
+    fn any_text(buffer: &mut [u8; 4 * CHARS]) -> &str {
+        let count: usize = kani::any();
+        kani::assume(count <= CHARS);
+        let mut len = 0;
+        for _ in 0..count {
+            let character: char = kani::any();
+            len += character.encode_utf8(&mut buffer[len..]).len();
+        }
+        // SAFETY: only whole encoded characters were written.
+        unsafe { std::str::from_utf8_unchecked(&buffer[..len]) }
+    }
+
+    /// The redactor slices the line at the returned index, which panics inside a character.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn an_escape_sequence_ends_between_characters() {
+        let mut buffer = [0; 4 * CHARS];
+        let text = any_text(&mut buffer);
+        let index: usize = kani::any();
+        kani::assume(index < text.len() && text.is_char_boundary(index));
+        if let Some(end) = ansi_escape_end(text.as_bytes(), index) {
+            kani::cover!(end < text.len(), "text follows the sequence");
+            assert!(index < end && end <= text.len());
+            assert!(text.is_char_boundary(end));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn excerpts_are_the_longest_that_fit() {
+        let mut buffer = [0; 4 * CHARS];
+        let text = any_text(&mut buffer);
+        let max: usize = kani::any();
+        let (head, tail) = (prefix_by_bytes(text, max), suffix_by_bytes(text, max));
+        assert!(head.len() <= max && tail.len() <= max);
+        // A character has at most four bytes, so less than that is ever left out.
+        assert!(head.len() == text.len() || max - head.len() < 4);
+        assert!(tail.len() == text.len() || max - tail.len() < 4);
+        assert!(std::ptr::eq(head.as_ptr(), text.as_ptr()));
+        assert!(std::ptr::eq(
+            tail.as_bytes().as_ptr_range().end,
+            text.as_bytes().as_ptr_range().end
+        ));
     }
 }
