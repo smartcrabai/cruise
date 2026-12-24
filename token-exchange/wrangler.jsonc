@@ -10,6 +10,10 @@
   "workers_dev": false,
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 1,
+    // Export to the self-hosted OTLP gateway. Query strings are never recorded.
+    "redact_query_string": true,
+    "traces": { "enabled": true, "destinations": ["otel-gateway-traces"] },
+    "logs": { "enabled": true, "destinations": ["otel-gateway-logs"] }
   }
 }
