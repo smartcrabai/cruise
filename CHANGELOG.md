@@ -22,7 +22,8 @@
 
 ### Changed
 
-- A failed `sdk: jcode` step attempt that used any tool other than a reading one is continued in the same conversation. The original prompt is not sent again, including on a model switch, a retry, `if.fail.retry`, after a step timeout, and after a daemon restart, crash or `run --all` requeue. Cruise stops the step when it cannot continue safely. See [Continuing after a failed attempt](docs/en/sdk.md#continuing-after-a-failed-attempt).
+- A failed `sdk: jcode` step attempt that used any tool other than a reading one is continued in the same conversation. The original prompt is not sent again, including on a model switch, a retry, `if.fail.retry`, after a step timeout, and after a daemon restart, crash or `run --all` requeue. Cruise stops the step when it cannot continue safely, which includes Windows and a jcode runtime that exited while a command was running. See [Continuing after a failed attempt](docs/en/sdk.md#continuing-after-a-failed-attempt).
+- Retry classification and model fallback now come from the shared `jcode-fallback` crate; behavior is unchanged.
 - `cruise daemon start` and `cruise daemon restart` no longer print the WebUI login URL. They tell you to run `cruise webui`, which prints it; `-o`/`--open` still opens the browser.
 - `cruise daemon restart` now refuses while the daemon has active sessions, a batch run or Manager work, or when its status cannot be read. The error names the work; `--force` restarts anyway and cancels it. Simultaneous restarts replace the daemon once: the others keep the daemon that was just started, also with `--force`.
 - Start and stop lines in `daemon.log` carry the UTC time and PID, and shutdown lines name their cause. The next start records a previous daemon that was killed or crashed.
@@ -80,7 +81,7 @@
 
 ### Fixed
 
-- Stop the commands a `sdk: jcode` attempt started when it fails, times out, or is interrupted. A foreground or background command used to keep running, so it could still change the working tree while the retry ran. A command that detached itself and cannot be traced may still run; on Windows Cruise warns that it cannot confirm everything stopped.
+- Stop the commands a `sdk: jcode` attempt started when it fails, times out, or is interrupted. A foreground or background command used to keep running, so it could still change the working tree while the retry ran. A command that detached itself and cannot be traced may still run; Cruise prints a one-line warning when such a command may still be running, and on Windows that it cannot confirm everything stopped.
 - Redact credentials that follow a tab or a carriage return in captured output, such as `user<TAB>ghp_…`, and keep a tab as a space instead of joining the words around it.
 - Open the instruction inbox when the first ledger write of a session was cut short; `cruise tell` no longer reports the ledger as corrupt for the rest of the session.
 - Repair a cut-short instruction ledger on Windows too; the repair failed with "Access is denied".
