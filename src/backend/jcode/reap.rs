@@ -139,22 +139,20 @@ mod unix {
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
     /// Freeze the runtime so it starts nothing new, freeze targets until no new
-    /// one appears, then kill them all.
+    /// one appears, then kill them all. A failure never leaves a process
+    /// stopped: every target is still killed and the runtime resumed.
     pub(super) fn stop(
         runtime: &[Identity],
         known: &[Identity],
         list: impl Fn() -> io::Result<Vec<Process>>,
         signal: impl Fn(Identity, i32) -> io::Result<()>,
     ) -> io::Result<()> {
+        let mut result = runtime
+            .iter()
+            .try_for_each(|identity| signal(*identity, libc::SIGSTOP))
+            .and_then(|()| kill_targets(runtime, known, list, &signal));
         for identity in runtime {
-            signal(*identity, libc::SIGSTOP)?;
-        }
-        let result = kill_targets(runtime, known, list, &signal);
-        for identity in runtime {
-            let resumed = signal(*identity, libc::SIGCONT);
-            if result.is_ok() {
-                resumed?;
-            }
+            result = result.and(signal(*identity, libc::SIGCONT));
         }
         result
     }
@@ -169,26 +167,13 @@ mod unix {
         // Killed processes stay targets: their children are reparented and would
         // otherwise drop out of the tree.
         let mut frozen = HashSet::new();
-        loop {
-            let found = targets(&list()?, runtime, known);
-            let fresh: Vec<_> = found
-                .iter()
-                .filter(|identity| !frozen.contains(*identity))
-                .collect();
-            if fresh.is_empty() {
-                break;
-            }
-            for identity in fresh {
-                signal(*identity, libc::SIGSTOP)?;
-                frozen.insert(*identity);
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("new processes kept appearing"));
-            }
-        }
+        let froze = freeze(&mut frozen, deadline, runtime, known, &list, signal);
+        // Even when freezing failed: nothing may stay stopped.
+        let mut killed = Ok(());
         for identity in &frozen {
-            signal(*identity, libc::SIGKILL)?;
+            killed = killed.and(signal(*identity, libc::SIGKILL));
         }
+        froze.and(killed)?;
         loop {
             let processes = list()?;
             let mut survivors = targets(&processes, runtime, known);
@@ -208,6 +193,32 @@ mod unix {
                 signal(identity, libc::SIGKILL)?;
             }
             std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Stop targets until no new one appears. `frozen` holds every process a
+    /// stop was attempted on, also when this fails.
+    fn freeze(
+        frozen: &mut HashSet<Identity>,
+        deadline: Instant,
+        runtime: &[Identity],
+        known: &[Identity],
+        list: &impl Fn() -> io::Result<Vec<Process>>,
+        signal: &impl Fn(Identity, i32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        loop {
+            let mut found = targets(&list()?, runtime, known);
+            found.retain(|identity| !frozen.contains(identity));
+            if found.is_empty() {
+                return Ok(());
+            }
+            for identity in found {
+                frozen.insert(identity);
+                signal(identity, libc::SIGSTOP)?;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("new processes kept appearing"));
+            }
         }
     }
 }
@@ -356,20 +367,26 @@ mod platform {
 
     #[cfg(unix)]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
-        super::unix::stop(
-            runtime,
-            known,
-            || list(marker),
-            |identity, signal| send(marker, identity, signal),
-        )
+        super::unix::stop(runtime, known, || list(marker), send)
     }
 
     #[cfg(unix)]
-    fn send(marker: &OsStr, identity: Identity, signal: i32) -> io::Result<()> {
-        if !list(marker)?
-            .iter()
-            .any(|process| process.identity == identity)
-        {
+    fn start_time(pid: u32) -> io::Result<Option<u64>> {
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new().map_err(io::Error::other)?;
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        Ok(system.process(pid).map(sysinfo::Process::start_time))
+    }
+
+    #[cfg(unix)]
+    fn send(identity: Identity, signal: i32) -> io::Result<()> {
+        // Only this process: a full listing per signal is slow and can fail
+        // between stopping a process and killing it.
+        if start_time(identity.pid)? != Some(identity.start) {
             return Ok(());
         }
         let pid = i32::try_from(identity.pid).map_err(io::Error::other)?;
