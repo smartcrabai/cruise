@@ -131,6 +131,8 @@ When a timeout fires:
 - **Command steps**: the child process is killed and `{prev.success}` is `false`. Required commands with `accepted_exit_codes` stop the workflow; other commands follow normal failure routing (`if.fail`).
 - **Prompt steps**: the LLM call is aborted and the step is treated as a failure.
 
+With `sdk: jcode`, when a prompt attempt fails, times out, or is interrupted, Cruise also stops the commands that attempt started (including background ones) before going on. It only stops processes that descend from the attempt's private jcode runtime or carry its private `JCODE_HOME`. Commands left by a successful attempt are not stopped. A command that detached itself and can no longer be traced may keep running; on macOS this includes detached system binaries, which hide their environment. On Windows Cruise stops what it can find and warns that it cannot confirm the rest.
+
 Invalid timeout strings are rejected at config validation time. Timeouts are also honoured for steps defined inside groups and `after-pr`.
 
 <a id="option-step-interactive-selection"></a>

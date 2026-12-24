@@ -79,6 +79,7 @@
 
 ### Fixed
 
+- Stop the commands a `sdk: jcode` attempt started when it fails, times out, or is interrupted. A foreground or background command used to keep running, so it could still change the working tree while the retry ran. A command that detached itself and cannot be traced may still run; on Windows Cruise warns that it cannot confirm everything stopped.
 - Keep the daemon running when the Orca agent session that started it closes. Orca kills every process that carries its session markers, so the daemon no longer inherits `ORCA_PROVIDER_TREE` and `ORCA_AGENT_SESSION_*`; all other environment variables reach it as before.
 - Treat a killed-but-unreaped process as dead on macOS too: sysinfo does not list zombies there ([sysinfo#1838](https://github.com/GuillaumeGomez/sysinfo/issues/1838)), so a daemon killed in a container without an init process still appeared to be running.
 - Count executable-bit and symlink-target changes as file changes in `if.file-changed` and the read-only guard, and report an error instead of silently skipping tracked files when `git ls-files` fails.

@@ -119,6 +119,8 @@ steps:
 - **命令步骤**：终止子进程，并将 `{prev.success}` 设为 `false`。指定 `accepted_exit_codes` 时停止工作流，否则按常规失败路径（`if.fail`）执行。
 - **提示步骤**：LLM 调用会中止，步骤被视为失败。
 
+使用 `sdk: jcode` 时，如果某次提示尝试失败、超时或被中断，Cruise 会先停止该尝试启动的命令（包括后台命令），然后再继续。只会停止该尝试专用 jcode runtime 的子孙进程，或带有其专用 `JCODE_HOME` 的进程。成功的尝试遗留的命令不会被停止。脱离进程树且无法再追踪的命令可能继续运行（在 macOS 上包括脱离后的系统二进制文件，它们的环境变量不可读取）。在 Windows 上，Cruise 会停止能找到的进程，并警告无法确认其余进程是否已停止。
+
 无效的超时字符串会在配置校验时被拒绝。group 和 `after-pr` 中定义的步骤也遵守超时设置。
 
 <a id="option-step-interactive-selection"></a>
