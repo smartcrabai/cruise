@@ -2359,7 +2359,10 @@ mod tests {
 
 #[cfg(kani)]
 mod verification {
-    use super::{BACKOFF_CEILING_MS, backoff_delay};
+    use jcode_fallback::backoff_delay;
+
+    /// The ceiling `jcode-fallback` puts on a computed delay, before jitter.
+    const BACKOFF_CEILING_MS: u64 = 8_000;
 
     #[kani::proof]
     fn retry_delay_never_overflows_or_exceeds_the_ceiling() {
