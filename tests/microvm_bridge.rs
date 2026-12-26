@@ -906,6 +906,131 @@ fn guest_programs_reach_only_the_relay_policy_fixed_on_the_host() {
     assert_eq!(bridge.result(2)["output"], "still served");
 }
 
+/// The lowercase response head to one proxy request on its own connection.
+fn response_head(proxy: std::net::SocketAddr, request: &str) -> String {
+    use std::io::Read as _;
+
+    let mut client = ok(std::net::TcpStream::connect(proxy));
+    ok(client.set_read_timeout(Some(LIMIT)));
+    ok(client.write_all(request.as_bytes()));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        ok(client.read_exact(&mut byte));
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).to_ascii_lowercase()
+}
+
+/// Tools find the proxy and its certificate through the environment that the
+/// guest agent gives the worker. The refusals here come before DNS, so this
+/// needs no network. `microvm_proxy.rs` covers what the relay lets through.
+#[test]
+fn guest_programs_get_a_loopback_proxy_that_is_decided_on_the_host() {
+    use std::net::{Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+
+    let fixture = Fixture::new();
+    // Record every byte the bridge sends to the guest agent.
+    let mut command: Vec<OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "tap=$1; shift; /usr/bin/tee \"$tap\" | \"$@\"".into(),
+        "sh".into(),
+        fixture.guest("tunnel-in").into(),
+    ];
+    command.extend(fixture.agent());
+    let options = ["--no-default-domains", "--allow", "allowed.example"];
+    let mut bridge = fixture.bridge_with(&options, command);
+    bridge.send(&fixture.call(1, "read", json!({"file_path": "control.txt"})));
+    bridge.result(1);
+
+    let environment = ok(fs::read_to_string(fixture.guest("worker-env")));
+    let variables: Vec<_> = environment
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let proxy = |name: &str| -> SocketAddr {
+        let url = variables
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| panic!("the worker has no {name}"))
+            .1;
+        let address = url.strip_prefix("http://").unwrap_or(url);
+        ok(address.trim_end_matches('/').parse())
+    };
+    let address = proxy("http_proxy");
+    assert_eq!(address, proxy("https_proxy"));
+    assert_eq!(address.ip().to_string(), "127.0.0.1");
+
+    // A wildcard listener would also answer on the guest's other addresses.
+    let mut others = vec![SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))];
+    if cfg!(target_os = "linux") {
+        others.push(SocketAddr::from(([127, 0, 0, 2], address.port())));
+    }
+    // Connecting a UDP socket only selects a route. It sends nothing.
+    let routed = UdpSocket::bind(("0.0.0.0", 0)).and_then(|socket| {
+        socket.connect(("192.0.2.1", 9))?;
+        socket.local_addr()
+    });
+    others.extend(routed.map(|local| SocketAddr::new(local.ip(), address.port())));
+    for other in others {
+        assert!(
+            TcpStream::connect_timeout(&other, Duration::from_secs(2)).is_err(),
+            "the proxy also listens on {other}"
+        );
+    }
+
+    let certificates: Vec<String> = variables
+        .iter()
+        .filter(|(_, value)| value.starts_with('/'))
+        .filter_map(|(_, value)| fs::read_to_string(value).ok())
+        .filter(|text| text.contains("-----BEGIN CERTIFICATE-----"))
+        .collect();
+    assert!(!certificates.is_empty(), "the worker has no CA certificate");
+    let received = ok(fs::read(fixture.guest("tunnel-in")));
+    for text in certificates
+        .iter()
+        .map(String::as_str)
+        .chain([&*String::from_utf8_lossy(&received)])
+    {
+        assert!(!text.contains("PRIVATE KEY"), "the guest got a private key");
+    }
+
+    // Package managers open several connections, and some of them stay idle.
+    let _idle = ok(TcpStream::connect(address));
+    for (request, reason) in [
+        (
+            "GET http://unknown.example/ HTTP/1.1\r\nHost: unknown.example\r\n\r\n",
+            "not_allowed",
+        ),
+        (
+            "CONNECT unknown.example:443 HTTP/1.1\r\nHost: unknown.example:443\r\n\r\n",
+            "not_allowed",
+        ),
+        (
+            "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+            "private_address",
+        ),
+        (
+            "POST http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\
+             Content-Length: 2\r\n\r\nno",
+            "write_not_allowed",
+        ),
+    ] {
+        let head = response_head(address, request);
+        assert!(head.starts_with("http/1.1 403 "), "{request}: {head}");
+        assert!(
+            head.contains(&format!("\r\nx-deny-reason: {reason}\r\n")),
+            "{request}: {head}"
+        );
+    }
+
+    // The relay and the tools share one stream, and both still work.
+    fixture.reply(2, &[result(json!({"output": "still served"}))]);
+    bridge.send(&fixture.call(2, "read", json!({"file_path": "a.txt"})));
+    assert_eq!(bridge.result(2)["output"], "still served");
+}
+
 #[test]
 fn guest_metadata_never_makes_the_bridge_open_a_host_file() {
     let fixture = Fixture::new();

@@ -76,7 +76,7 @@ def docker_args(args, name):
                        for arg in ("--env", f"{name_case}=")]
     return [DOCKER, "--config", str(args.docker_config), "--host", args.docker_host,
             "run", "--rm", "-i", "--name", name, "--platform", args.platform,
-            "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/fixture:exec",
+            "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/fixture:exec", "--tmpfs", "/tmp",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--env", "HOME=/fixture/home",
             "--env", "JCODE_HOME=/fixture/home", "--env", "JCODE_NO_TELEMETRY=1",
             *proxy_overrides, args.image]

@@ -1,24 +1,44 @@
 //! Guest end of the experimental tool boundary. It starts the pinned
 //! `jcode server exec-worker`, relays its messages, and holds back every tool
 //! result until no process started for a tool is left. It runs no model.
+//!
+//! It also offers the host's egress relay to guest programs as an HTTP proxy on
+//! the loopback address.
 
+use super::streams::Streams;
 use super::tunnel::{
     Channel, Frame, MAX_RELAY_FRAME, read_frames, read_line, read_lines, write_frames,
 };
 use crate::backend::jcode::reap;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt as _, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::spawn_blocking;
 
 const QUEUE: usize = 16;
+/// Where common programs look for their proxy. Some know only one spelling.
+const PROXY_VARIABLES: [&str; 4] = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"];
+/// Servers that guest programs start for themselves need no proxy.
+const NO_PROXY_VARIABLES: [&str; 2] = ["no_proxy", "NO_PROXY"];
+/// Where common programs look for trusted certificates. The proxy signs every
+/// certificate they get to see, so its authority is the only one they need.
+const CERTIFICATE_VARIABLES: [&str; 6] = [
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "CARGO_HTTP_CAINFO",
+];
 
 #[derive(clap::Args, Debug)]
 pub struct GuestArgs {
@@ -58,11 +78,33 @@ pub(crate) fn run(args: &GuestArgs) -> i32 {
 async fn serve(args: &GuestArgs) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     adopt_orphans()?;
-    let mut worker = start_worker(args)?;
+    let (to_host, outgoing) = mpsc::channel(QUEUE);
+    let (incoming, mut from_host) = mpsc::channel(1);
+    tokio::spawn(read_frames(tokio::io::stdin(), incoming));
+    let certificate = match from_host.recv().await.transpose()? {
+        Some(Frame {
+            channel: Channel::Authority,
+            payload,
+        }) => payload,
+        Some(_) => return Err(io::Error::other("the bridge sent no certificate")),
+        None => return Ok(()),
+    };
+    let streams = Streams::new(to_host.clone());
+    let proxy = Proxy::start(&certificate, streams.clone()).await?;
+    let mut worker = start_worker(args, &proxy)?;
     let pid = worker
         .id()
         .ok_or_else(|| io::Error::other("the jcode worker already exited"))?;
-    let result = exchange(args, &mut worker, pid).await;
+    let result = exchange(
+        args,
+        &mut worker,
+        pid,
+        from_host,
+        to_host,
+        outgoing,
+        streams,
+    )
+    .await;
     // Whatever ended the exchange, leave nothing running.
     let stopped = stop_work(pid, false).await;
     result.and(stopped)
@@ -80,12 +122,54 @@ fn adopt_orphans() -> io::Result<()> {
     }
 }
 
-fn start_worker(args: &GuestArgs) -> io::Result<Child> {
+/// What a guest program needs to use the proxy.
+struct Proxy {
+    url: String,
+    directory: PathBuf,
+}
+
+impl Proxy {
+    async fn start(certificate: &[u8], streams: Streams) -> io::Result<Self> {
+        // A guest address outside loopback could offer the proxy to others.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let name = format!("cruise-egress-{}", uuid::Uuid::new_v4().simple());
+        let proxy = Self {
+            url: format!("http://{}", listener.local_addr()?),
+            directory: std::env::temp_dir().join(name),
+        };
+        std::fs::create_dir(&proxy.directory)?;
+        std::fs::write(proxy.certificate(), certificate)?;
+        tokio::spawn(streams.listen(listener));
+        Ok(proxy)
+    }
+
+    fn certificate(&self) -> PathBuf {
+        self.directory.join("ca.pem")
+    }
+
+    fn environment(&self) -> impl Iterator<Item = (&'static str, OsString)> {
+        let certificate = self.certificate();
+        PROXY_VARIABLES
+            .map(|name| (name, self.url.clone().into()))
+            .into_iter()
+            .chain(NO_PROXY_VARIABLES.map(|name| (name, "localhost,127.0.0.1,::1".into())))
+            .chain(CERTIFICATE_VARIABLES.map(|name| (name, certificate.clone().into())))
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn start_worker(args: &GuestArgs, proxy: &Proxy) -> io::Result<Child> {
     Command::new(&args.jcode)
         .args(["--no-update", "--no-selfdev", "server", "exec-worker"])
         .arg("--workdir")
         .arg(&args.workdir)
         .current_dir(&args.workdir)
+        .envs(proxy.environment())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .process_group(0)
@@ -138,15 +222,20 @@ struct Head {
     id: u64,
 }
 
-async fn exchange(args: &GuestArgs, worker: &mut Child, pid: u32) -> io::Result<()> {
+async fn exchange(
+    args: &GuestArgs,
+    worker: &mut Child,
+    pid: u32,
+    mut from_host: mpsc::Receiver<io::Result<Frame>>,
+    to_host: mpsc::Sender<Frame>,
+    outgoing: mpsc::Receiver<Frame>,
+    streams: Streams,
+) -> io::Result<()> {
     let (Some(mut worker_stdin), Some(worker_stdout)) = (worker.stdin.take(), worker.stdout.take())
     else {
         return Err(io::Error::other("the jcode worker has no stdio"));
     };
-    let (to_host, outgoing) = mpsc::channel(QUEUE);
     let mut writer = tokio::spawn(write_frames(tokio::io::stdout(), outgoing));
-    let (incoming, mut from_host) = mpsc::channel(1);
-    tokio::spawn(read_frames(tokio::io::stdin(), incoming));
 
     let (to_worker, mut requests) = mpsc::channel::<Vec<u8>>(QUEUE);
     tokio::spawn(async move {
@@ -195,6 +284,12 @@ async fn exchange(args: &GuestArgs, worker: &mut Child, pid: u32) -> io::Result<
                             .await
                             .map_err(|_| io::Error::other("the relay socket stopped"))?;
                     }
+                }
+                Some(Frame { channel: Channel::Proxy, payload }) => {
+                    streams.receive_from_host(&payload)?;
+                }
+                Some(Frame { channel: Channel::Authority, .. }) => {
+                    return Err(io::Error::other("the bridge sent a second certificate"));
                 }
                 None => {
                     writer.abort();

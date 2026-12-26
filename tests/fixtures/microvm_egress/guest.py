@@ -41,7 +41,8 @@ def rejected(reason, expected_hostname, **overrides):
     check(result == expected, f"expected {expected!r}, got {result!r}")
 
 
-response = relay(headers=[["x-fixture-proof", "guest"]])
+response = relay(headers=[["x-fixture-proof", "guest"], ["cookie", "session=synthetic-guest-secret"],
+                          ["authorization", "Basic synthetic-guest-secret"]])
 check(response.get("type") == "response" and response.get("status") == 200, response)
 check(base64.b64decode(response["body_base64"], validate=True) == b"fake upstream\n", response)
 check(["x-fixture", "local"] in response["headers"], response)
