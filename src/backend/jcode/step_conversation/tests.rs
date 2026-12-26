@@ -155,3 +155,6 @@ fn a_finished_or_stopped_call_is_not_left_open() {
     assert!(conversation.stop_error().is_none());
     assert!(conversation.is_pending());
 }
+
+#[cfg(all(unix, feature = "microvm-experimental"))]
+mod microvm;

@@ -453,6 +453,8 @@ pub enum InternalCommand {
     JcodePreTool,
     /// Serve Cruise tools to a Devin session over stdio MCP.
     AcpTools,
+    #[cfg(feature = "microvm-experimental")]
+    MicrovmIsolation,
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     JcodeRelay {
         #[arg(long)]

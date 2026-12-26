@@ -1,0 +1,652 @@
+//! Admission policy for one experimental guest. This module performs no I/O.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use url::{Host, Position, Url};
+
+pub(super) const REQUEST_BUDGET: usize = 10_000_000;
+const DEFAULT_HOSTS: &[&str] = &[
+    "github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "repo.yarnpkg.com",
+    "jsr.io",
+    "npm.jsr.io",
+    "nodejs.org",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+    "static.rust-lang.org",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "repo.maven.apache.org",
+    "repo1.maven.org",
+    "plugins.gradle.org",
+    "plugins-artifacts.gradle.org",
+    "services.gradle.org",
+    "rubygems.org",
+    "index.rubygems.org",
+    "api.nuget.org",
+    "repo.packagist.org",
+    "cdn.amazonlinux.com",
+    "deb.debian.org",
+    "security.debian.org",
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ports.ubuntu.com",
+    "dl-cdn.alpinelinux.org",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "public.ecr.aws",
+];
+
+#[cfg(test)]
+#[test]
+fn default_hosts_match_the_required_catalog() {
+    let mut required = include!("../../tests/fixtures/microvm_egress/default_hosts.rs");
+    let mut actual = DEFAULT_HOSTS.to_vec();
+    actual.sort_unstable();
+    required.sort_unstable();
+    assert_eq!(actual.as_slice(), required.as_slice());
+}
+
+// ALLOCATED rows of the IANA IPv6 Global Unicast Address Space registry,
+// last updated 2025-10-10: https://www.iana.org/assignments/ipv6-unicast-address-assignments
+// All listed prefixes fit in the first 32 bits. Special-purpose rules still apply.
+const ALLOCATED_V6: &[(u32, u8)] = &[
+    (0x2001_0000, 23),
+    (0x2001_0200, 23),
+    (0x2001_0400, 23),
+    (0x2001_0600, 23),
+    (0x2001_0800, 22),
+    (0x2001_0c00, 23),
+    (0x2001_0e00, 23),
+    (0x2001_1200, 23),
+    (0x2001_1400, 22),
+    (0x2001_1800, 23),
+    (0x2001_1a00, 23),
+    (0x2001_1c00, 22),
+    (0x2001_2000, 19),
+    (0x2001_4000, 23),
+    (0x2001_4200, 23),
+    (0x2001_4400, 23),
+    (0x2001_4600, 23),
+    (0x2001_4800, 23),
+    (0x2001_4a00, 23),
+    (0x2001_4c00, 23),
+    (0x2001_5000, 20),
+    (0x2001_8000, 19),
+    (0x2001_a000, 20),
+    (0x2001_b000, 20),
+    (0x2002_0000, 16),
+    (0x2003_0000, 18),
+    (0x2400_0000, 12),
+    (0x2410_0000, 12),
+    (0x2600_0000, 12),
+    (0x2610_0000, 23),
+    (0x2620_0000, 23),
+    (0x2630_0000, 12),
+    (0x2800_0000, 12),
+    (0x2a00_0000, 12),
+    (0x2a10_0000, 12),
+    (0x2c00_0000, 12),
+];
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Mode {
+    None,
+    Limited,
+    Full,
+}
+
+pub struct AllowRule {
+    pub hostname: String,
+    pub write: bool,
+}
+
+/// Configuration from the trusted caller, not deserializable from guest requests.
+pub struct UserSettings {
+    pub mode: Option<Mode>,
+    pub default_domains: bool,
+    pub allow: Vec<AllowRule>,
+    pub translation: TranslationSettings,
+}
+
+pub enum TranslationSettings {
+    Unknown,
+    NoNetworkSpecific,
+    CompleteInventory(Vec<String>),
+}
+
+struct TranslationPrefix {
+    network: Ipv6Addr,
+    bits: u8,
+}
+
+impl TranslationPrefix {
+    fn parse(value: &str) -> Option<Self> {
+        let (network, bits) = value.split_once('/')?;
+        let network: Ipv6Addr = network.parse().ok()?;
+        let bits: u8 = bits.parse().ok()?;
+        (matches!(bits, 32 | 40 | 48 | 56 | 64 | 96)
+            && u128::from(network).trailing_zeros() >= 128 - u32::from(bits)
+            && network.octets()[8] == 0)
+            .then_some(Self { network, bits })
+    }
+
+    fn matches(&self, ip: Ipv6Addr) -> bool {
+        (u128::from(ip) ^ u128::from(self.network)).leading_zeros() >= u32::from(self.bits)
+    }
+
+    fn decode(&self, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+        // RFC 6052 §2.2: the IPv4 octets straddle the reserved zero octet
+        // for shorter prefixes. Do not admit noncanonical reserved suffixes.
+        let octets = ip.octets();
+        if self.bits == 96 {
+            return Some(Ipv4Addr::new(
+                octets[12], octets[13], octets[14], octets[15],
+            ));
+        }
+        let start = usize::from(self.bits / 8);
+        let before_u = 8 - start;
+        let end = 9 + (4 - before_u);
+        if octets[8] != 0 || octets[end..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        let mut ipv4 = [0; 4];
+        ipv4[..before_u].copy_from_slice(&octets[start..8]);
+        ipv4[before_u..].copy_from_slice(&octets[9..end]);
+        Some(ipv4.into())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub scheme: &'a str,
+    pub method: &'a str,
+    pub hostname: &'a str,
+    pub port: u16,
+    pub path_and_query: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: &'a [u8],
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Rejection {
+    pub reason: &'static str,
+    pub hostname: Option<String>,
+}
+
+/// The URL supplies the original origin identity for HTTP and TLS; the socket
+/// is the only network address that may be used for this request.
+pub(super) struct Target {
+    #[cfg(all(test, unix))]
+    pub(super) url: Url,
+    pub(super) socket: SocketAddr,
+}
+
+struct Grant {
+    name: String,
+    subdomains: bool,
+    write: bool,
+}
+
+pub struct Policy {
+    mode: Mode,
+    default_domains: bool,
+    grants: Vec<Grant>,
+    // None is unknown; an empty inventory is an explicit host attestation.
+    translation: Option<Vec<TranslationPrefix>>,
+    remaining: usize,
+}
+
+impl Policy {
+    /// Freeze the trusted user's settings for one task.
+    ///
+    /// # Errors
+    /// Rejects invalid hostnames, wildcard rules, and translation inventories.
+    pub fn from_user_settings(settings: &UserSettings) -> Result<Self, Rejection> {
+        let grants = settings
+            .allow
+            .iter()
+            .map(|rule| {
+                let suffix = rule.hostname.strip_prefix("*.");
+                let name = normalize_name(suffix.unwrap_or(&rule.hostname))?;
+                if suffix.is_some() && !name.contains('.') {
+                    return Err(reject("not_allowed", None));
+                }
+                Ok(Grant {
+                    name,
+                    subdomains: suffix.is_some(),
+                    write: rule.write,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let translation = match &settings.translation {
+            TranslationSettings::Unknown => None,
+            TranslationSettings::NoNetworkSpecific => Some(Vec::new()),
+            TranslationSettings::CompleteInventory(prefixes) => {
+                if prefixes.is_empty() {
+                    return Err(reject("invalid_translation_policy", None));
+                }
+                Some(
+                    prefixes
+                        .iter()
+                        .map(|prefix| {
+                            TranslationPrefix::parse(prefix)
+                                .ok_or_else(|| reject("invalid_translation_policy", None))
+                        })
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        };
+        Ok(Self {
+            mode: settings.mode.unwrap_or(Mode::Limited),
+            default_domains: settings.default_domains,
+            grants,
+            translation,
+            remaining: REQUEST_BUDGET,
+        })
+    }
+
+    /// Return a checked socket address and charge the admitted request to this task.
+    ///
+    /// # Errors
+    /// Rejects requests outside the launch policy, protocol limits, or remaining budget,
+    /// and resolutions that are empty or contain any non-public address. One answer
+    /// on any supplied host-interface subnet rejects the whole resolution, even if
+    /// otherwise public, including when an IPv6 answer embeds such an IPv4 address.
+    /// An unknown translation policy rejects the whole resolution if it contains
+    /// any IPv6 answer, even an otherwise public address.
+    pub fn decide(
+        &mut self,
+        request: Request<'_>,
+        host_networks: &[(IpAddr, u8)],
+        resolve: impl FnOnce(&str) -> Vec<IpAddr>,
+    ) -> Result<SocketAddr, Rejection> {
+        self.authorize(request, host_networks, resolve)
+            .map(|target| target.socket)
+    }
+
+    pub(super) fn authorize<I: IntoIterator<Item = IpAddr>>(
+        &mut self,
+        request: Request<'_>,
+        host_networks: &[(IpAddr, u8)],
+        resolve: impl FnOnce(&str) -> I,
+    ) -> Result<Target, Rejection> {
+        let name = normalize_name(request.hostname)?;
+        let deny = |reason| reject(reason, Some(&name));
+        if matches!(self.mode, Mode::None) {
+            return Err(deny("not_allowed"));
+        }
+        if !matches!(request.port, 80 | 443) {
+            return Err(deny("port"));
+        }
+        if !matches!(request.scheme, "http" | "https") {
+            return Err(deny("relay_path"));
+        }
+
+        let mut explicit = false;
+        let mut explicitly_named = false;
+        let mut writable = false;
+        for grant in &self.grants {
+            let matched = if grant.subdomains {
+                name.strip_suffix(&grant.name)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            } else {
+                name == grant.name
+            };
+            explicit |= matched;
+            explicitly_named |= matched && !grant.subdomains;
+            writable |= matched && grant.write;
+        }
+        let full = matches!(self.mode, Mode::Full);
+        let from_default = self.default_domains && DEFAULT_HOSTS.contains(&name.as_str());
+        if !(full || explicit || from_default) {
+            return Err(deny("not_allowed"));
+        }
+
+        let read = matches!(request.method, "GET" | "HEAD");
+        if !request.body.is_empty()
+            && (request.method.eq_ignore_ascii_case("GET")
+                || request.method.eq_ignore_ascii_case("HEAD"))
+        {
+            return Err(deny("write_not_allowed"));
+        }
+        let (path, query) = request
+            .path_and_query
+            .split_once('?')
+            .map_or((request.path_and_query, None), |(path, query)| {
+                (path, Some(query))
+            });
+        if !path.starts_with('/')
+            || request
+                .path_and_query
+                .bytes()
+                .any(|b| b.is_ascii_control() || matches!(b, b'\\' | b'#'))
+        {
+            return Err(deny("relay_path"));
+        }
+        let header_and_body =
+            request
+                .headers
+                .iter()
+                .fold(request.body.len(), |sum, (key, value)| {
+                    sum.saturating_add(key.len())
+                        .saturating_add(value.len())
+                        .saturating_add(4)
+                });
+        if header_and_body > self.remaining {
+            return Err(deny("request_budget"));
+        }
+
+        // Normalize restricted routes and use that same path on the wire.
+        let checked_path = if !full && !writable && !read {
+            let git = (name == "github.com"
+                && request.method == "POST"
+                && git_media_type(request.headers))
+            .then(|| normalized_path(path))
+            .flatten()
+            .filter(|path| path.ends_with("/git-upload-pack"));
+            Some(git.ok_or_else(|| deny("write_not_allowed"))?)
+        } else if !full
+            && from_default
+            && !explicitly_named
+            && matches!(name.as_str(), "proxy.golang.org" | "sum.golang.org")
+        {
+            let go = normalized_path(path).filter(|path| permits_go_module(&name, path));
+            Some(go.ok_or_else(|| deny("relay_path"))?)
+        } else {
+            None
+        };
+
+        let url = origin_url(request, &name, path, query, checked_path.as_deref())
+            .ok_or_else(|| deny("relay_path"))?;
+        // The HTTP client adds Host from this exact authority, not the guest's headers.
+        let host_header = "host: \r\n".len() + url[Position::BeforeHost..Position::AfterPort].len();
+        let remaining = self
+            .remaining
+            .checked_sub(header_and_body.saturating_add(url.as_str().len() + host_header))
+            .ok_or_else(|| deny("request_budget"))?;
+
+        let mut answers = resolve(&name).into_iter().peekable();
+        let first = *answers.peek().ok_or_else(|| deny("not_allowed"))?;
+        if answers.any(|ip| !public_address(ip, host_networks, self.translation.as_deref())) {
+            return Err(deny("private_address"));
+        }
+        self.remaining = remaining;
+        Ok(Target {
+            #[cfg(all(test, unix))]
+            url,
+            socket: SocketAddr::new(first, request.port),
+        })
+    }
+}
+
+fn origin_url(
+    request: Request<'_>,
+    name: &str,
+    path: &str,
+    query: Option<&str>,
+    checked_path: Option<&str>,
+) -> Option<Url> {
+    let mut url = Url::parse(&format!("{}://{name}:{}", request.scheme, request.port)).ok()?;
+    if let Some(path) = checked_path {
+        url.path_segments_mut()
+            .ok()?
+            .clear()
+            .extend(path[1..].split('/'));
+    } else {
+        url.set_path(path);
+    }
+    url.set_query(query);
+    Some(url)
+}
+
+fn reject(reason: &'static str, name: Option<&str>) -> Rejection {
+    Rejection {
+        reason,
+        hostname: name.map(str::to_owned),
+    }
+}
+
+fn normalize_name(raw: &str) -> Result<String, Rejection> {
+    if raw.parse::<IpAddr>().is_ok() {
+        return Err(reject("private_address", None));
+    }
+    // Host::parse does IDNA and recognizes legacy IPv4 spellings. Hostnames
+    // here are bare DNS names, not percent-encoded URL authority components.
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'%' | b' '))
+    {
+        return Err(reject("not_allowed", None));
+    }
+    let mut name = match Host::parse(raw) {
+        Ok(Host::Domain(name)) => name,
+        Ok(Host::Ipv4(_) | Host::Ipv6(_)) => return Err(reject("private_address", None)),
+        Err(_) => return Err(reject("not_allowed", None)),
+    };
+    if name.ends_with('.') {
+        name.truncate(name.len() - 1);
+    }
+    if name.len() > 253
+        || !name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(reject("not_allowed", None));
+    }
+    Ok(name)
+}
+
+fn git_media_type(headers: &[(&str, &str)]) -> bool {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    values.next().is_some_and(|(_, value)| {
+        value.split(';').next().is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-git-upload-pack-request")
+        })
+    }) && values.next().is_none()
+}
+
+fn normalized_path(path: &str) -> Option<String> {
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            hex(bytes.next()?)? * 16 + hex(bytes.next()?)?
+        } else {
+            byte
+        };
+        if byte.is_ascii_control() || matches!(byte, b'%' | b'\\' | b'?' | b'#') {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    let decoded = std::str::from_utf8(&decoded).ok()?;
+    let mut path = String::with_capacity(decoded.len());
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => (),
+            ".." => path.truncate(path.rfind('/').unwrap_or(0)),
+            segment => {
+                path.push('/');
+                path.push_str(segment);
+            }
+        }
+    }
+    if path.is_empty()
+        || decoded.ends_with('/')
+        || decoded.ends_with("/.")
+        || decoded.ends_with("/..")
+    {
+        path.push('/');
+    }
+    Some(path)
+}
+
+fn permits_go_module(name: &str, path: &str) -> bool {
+    let module = if name == "proxy.golang.org" {
+        path.strip_prefix('/').and_then(|path| {
+            path.strip_suffix("/@latest").or_else(|| {
+                let (module, action) = path.rsplit_once("/@v/")?;
+                (!action.is_empty() && !action.contains('/')).then_some(module)
+            })
+        })
+    } else {
+        path.strip_prefix("/lookup/").and_then(|path| {
+            let (module, version) = path.rsplit_once('@')?;
+            (!version.is_empty() && !version.contains('/')).then_some(module)
+        })
+    };
+    module.is_some_and(|module| {
+        let Some((domain, tail)) = module.split_once('/') else {
+            return false;
+        };
+        matches!(
+            domain,
+            "github.com"
+                | "golang.org"
+                | "google.golang.org"
+                | "gopkg.in"
+                | "go.uber.org"
+                | "k8s.io"
+                | "sigs.k8s.io"
+        ) && !tail.is_empty()
+            && tail
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-~!".contains(&byte))
+    })
+}
+
+fn public_address(
+    ip: IpAddr,
+    host_networks: &[(IpAddr, u8)],
+    translation: Option<&[TranslationPrefix]>,
+) -> bool {
+    if on_host_network(ip, host_networks) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => {
+            let Some(prefixes) = translation else {
+                return false;
+            };
+            let permits_v4 = |v4| public_v4(v4) && !on_host_network(v4.into(), host_networks);
+            if prefixes
+                .iter()
+                .filter(|prefix| prefix.matches(ip))
+                .any(|prefix| !prefix.decode(ip).is_some_and(permits_v4))
+            {
+                return false;
+            }
+            if let Some(v4) = embedded_v4(ip) {
+                return permits_v4(v4);
+            }
+            // Global unicast only, excluding protocol assignments and documentation.
+            let [first, second, ..] = ip.segments();
+            let high = (u32::from(first) << 16) | u32::from(second);
+            ALLOCATED_V6
+                .iter()
+                .any(|&(prefix, bits)| (high ^ prefix).leading_zeros() >= u32::from(bits))
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x3fff, 0..=0x0fff)
+                )
+        }
+    }
+}
+
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let [first, second, third, fourth, fifth, sixth, seventh, eighth] = ip.segments();
+    let words = if first == 0x2002 {
+        // 6to4
+        [second, third]
+    } else if [first, second, third, fourth, fifth, sixth] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        [seventh, eighth] // Well-known NAT64 prefix; local-use NAT64 is denied above.
+    } else {
+        return ip.to_ipv4_mapped();
+    };
+    let [a, b] = words[0].to_be_bytes();
+    let [c, d] = words[1].to_be_bytes();
+    Some(Ipv4Addr::new(a, b, c, d))
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+    )
+}
+
+fn on_host_network(ip: IpAddr, networks: &[(IpAddr, u8)]) -> bool {
+    networks
+        .iter()
+        .any(|&(interface, bits)| match (ip, interface) {
+            (IpAddr::V4(ip), IpAddr::V4(interface)) => {
+                bits > 32
+                    || ((u32::from(ip) ^ u32::from(interface)).leading_zeros() >= u32::from(bits))
+            }
+            (IpAddr::V6(ip), IpAddr::V6(interface)) => {
+                bits > 128
+                    || ((u128::from(ip) ^ u128::from(interface)).leading_zeros() >= u32::from(bits))
+            }
+            _ => false,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn normalized_path_preserves_the_checked_wire_bytes() {
+        for (raw, expected) in [
+            ("/", "/"),
+            ("////", "/"),
+            ("/one/..", "/"),
+            ("/one//two", "/one/two"),
+            ("/one//two//", "/one/two/"),
+            ("/one/two/.", "/one/two/"),
+            ("/one/two/..", "/one/"),
+        ] {
+            assert_eq!(
+                super::normalized_path(raw).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+    }
+}

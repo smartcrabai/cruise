@@ -686,6 +686,7 @@ dependencies = [
  "reedline",
  "regex",
  "reqwest",
+ "rustls-native-certs",
  "semver",
  "serde",
  "serde_json",

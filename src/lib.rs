@@ -66,6 +66,8 @@ pub mod manager_git;
 mod manager_provider;
 pub mod manager_publication;
 pub mod metadata;
+#[cfg(feature = "microvm-experimental")]
+pub mod microvm;
 pub mod model_schedule;
 pub mod model_selection;
 pub mod new_session_draft;

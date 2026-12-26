@@ -69,6 +69,7 @@ path = ".agents/skills/verify-cruise/scripts/verify_pty.rs"
 
 [features]
 jcode-bubblewrap = []
+microvm-experimental = ["dep:rustls-native-certs"]
 test-utils = []
 
 [dependencies]
@@ -148,6 +149,9 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 notify-rust = "=4.19.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustls-native-certs = { version = "=0.8.5", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

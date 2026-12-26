@@ -32,6 +32,15 @@ pub fn entry() {
     ) {
         std::process::exit(crate::backend::devin::bridge::run_acp_tools_stdio());
     }
+    #[cfg(feature = "microvm-experimental")]
+    if matches!(
+        &cli.command,
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::MicrovmIsolation,
+        }))
+    ) {
+        crate::microvm::isolation::reject_launch();
+    }
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     if let Some(cli::Commands::Internal(cli::InternalArgs {
         command:
@@ -431,6 +440,10 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::AcpTools,
         })) => unreachable!("acp tools server exits before runtime initialization"),
+        #[cfg(feature = "microvm-experimental")]
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::MicrovmIsolation,
+        })) => unreachable!("microVM isolation admission exits before runtime initialization"),
         #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::JcodeRelay { .. },
