@@ -10,6 +10,7 @@ use super::{
     sha256_hex, short_home_alias_root, source_app_config_dir,
 };
 use crate::error::{CruiseError, Result};
+use crate::microvm::records::RECORDS_ENV;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -19,6 +20,8 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io, io::Read as _};
 
 mod prompt;
+mod tool_calls;
+pub(super) use tool_calls::ToolCalls;
 
 const BASE_TOOLS: &str = "bash,read,write,edit,apply_patch,agentgrep,batch,todo";
 // v1.11.7 auth::router_transfer::env_file_names: fixed files and catalog profiles.
@@ -229,6 +232,23 @@ impl StagedHostRelease {
         let staged = verify_host_release(&staged)?;
         Ok((release, staged))
     }
+
+    /// The bridge's records for this attempt, removed with the release.
+    pub(super) fn records(&self) -> PathBuf {
+        self.0.join("bridge-records.jsonl")
+    }
+}
+
+/// A finished turn succeeds only if the bridge saw every workspace tool the SDK
+/// reported, and the guest confirmed that all of their processes stopped.
+pub(super) fn check_tool_calls(
+    config: &JcodeRunnerConfig,
+    calls: &ToolCalls,
+    records: &Path,
+) -> std::result::Result<(), String> {
+    let records = crate::microvm::records::read(records)
+        .map_err(|error| format!("could not read the MicroVM bridge records: {error}"))?;
+    calls.check(&records, permission_disabled_tools(config.permission))
 }
 
 impl Drop for StagedHostRelease {
@@ -743,6 +763,7 @@ pub(super) fn launch_environment(
     home: &SessionHome,
     guest: &Guest,
     trusted_sources: &str,
+    records: &Path,
 ) -> HashMap<OsString, OsString> {
     let denied_tools = permission_disabled_tools(config.permission);
     let tools = BASE_TOOLS
@@ -754,9 +775,11 @@ pub(super) fn launch_environment(
     let disabled = denied_tools.join(",");
     // The pinned runtime starts its worker through `sh -c`. Start the
     // trusted command in a clean environment and outside the host session cwd.
+    let quoted = |text: &str| text.replace('\'', "'\\''");
     let worker_command = format!(
-        "exec /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh -c 'cd / && exec {}'",
-        guest.worker_command.replace('\'', "'\\''")
+        "exec /usr/bin/env -i PATH=/usr/bin:/bin {RECORDS_ENV}='{}' /bin/sh -c 'cd / && exec {}'",
+        quoted(&records.to_string_lossy()),
+        quoted(&guest.worker_command)
     );
     let initial: [(&str, OsString); 7] = [
         (NO_TELEMETRY_ENV, "1".into()),

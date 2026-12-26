@@ -69,7 +69,7 @@ path = ".agents/skills/verify-cruise/scripts/verify_pty.rs"
 
 [features]
 jcode-bubblewrap = []
-microvm-experimental = ["dep:rustls-native-certs"]
+microvm-experimental = ["dep:rustls-native-certs", "tokio/io-std"]
 test-utils = []
 
 [dependencies]

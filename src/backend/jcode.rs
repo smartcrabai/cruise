@@ -37,7 +37,7 @@ use crate::provider_install::release::JCODE_MIN_VERSION;
 
 mod credential_sync;
 pub(crate) use credential_sync::OAuthStore;
-mod reap;
+pub(crate) mod reap;
 pub(crate) mod step_conversation;
 use step_conversation::StepConversation;
 
@@ -410,6 +410,14 @@ fn run_attempt(
                 &mut home,
                 &mut turn,
             );
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            let result = match (result, &runtime.staged_host) {
+                (Ok(done @ StreamChunk::Done(_)), Some(staged)) => {
+                    microvm::check_tool_calls(config, &turn.tool_calls, &staged.records())
+                        .map(|()| done)
+                }
+                (result, _) => result,
+            };
             if result.is_err() {
                 record_failure(
                     &mut turn.failure_recorded,
@@ -501,6 +509,8 @@ struct TurnState {
     /// The runtime's own processes, known once a prompt is about to be sent.
     runtime_processes: Vec<reap::Identity>,
     prompt_sent: bool,
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    tool_calls: microvm::ToolCalls,
 }
 
 /// What has to be known about an attempt to stop what it left running.
@@ -584,7 +594,7 @@ struct Runtime {
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     sandbox: Option<linux::Runtime>,
     #[cfg(all(unix, feature = "microvm-experimental"))]
-    _staged_host: Option<microvm::StagedHostRelease>,
+    staged_host: Option<microvm::StagedHostRelease>,
 }
 
 impl Runtime {
@@ -699,28 +709,6 @@ fn launch_client(
             format!("could not clean up stale private jcode runtime: {error}")
         })?;
     }
-    let env = match mode {
-        LaunchMode::Default => client_environment(config, home, isolated),
-        #[cfg(all(unix, feature = "microvm-experimental"))]
-        LaunchMode::MicroVm(guest) => {
-            microvm::launch_environment(config, home, guest, trusted_sources)
-        }
-    };
-    #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
-    if isolated {
-        let (client, sandbox) = linux::launch(config, home, env).inspect_err(|_| {
-            record_failure(failure_recorded, "launch", "sandbox_setup_failed");
-        })?;
-        return Ok(Runtime {
-            client,
-            sandbox: Some(sandbox),
-            #[cfg(all(unix, feature = "microvm-experimental"))]
-            _staged_host: None,
-        });
-    }
-    // The short alias selects sockets, not jcode's real auth directory.
-    let mut env = env;
-    env.insert(JCODE_HOME_ENV.into(), home.storage_home.as_os_str().into());
     let binary = config.binary.clone();
     #[cfg(all(unix, feature = "microvm-experimental"))]
     let (staged_host, binary) = if matches!(mode, LaunchMode::MicroVm(_)) {
@@ -734,6 +722,32 @@ fn launch_client(
     } else {
         (None, binary)
     };
+    let env = match mode {
+        LaunchMode::Default => client_environment(config, home, isolated),
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        LaunchMode::MicroVm(guest) => {
+            let records = staged_host
+                .as_ref()
+                .map(microvm::StagedHostRelease::records)
+                .ok_or("missing staged MicroVM host jcode release")?;
+            microvm::launch_environment(config, home, guest, trusted_sources, &records)
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
+    if isolated {
+        let (client, sandbox) = linux::launch(config, home, env).inspect_err(|_| {
+            record_failure(failure_recorded, "launch", "sandbox_setup_failed");
+        })?;
+        return Ok(Runtime {
+            client,
+            sandbox: Some(sandbox),
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            staged_host: None,
+        });
+    }
+    // The short alias selects sockets, not jcode's real auth directory.
+    let mut env = env;
+    env.insert(JCODE_HOME_ENV.into(), home.storage_home.as_os_str().into());
     let options = LaunchOptions {
         binary,
         jcode_home: Some(home.sdk_home().to_path_buf()),
@@ -752,7 +766,7 @@ fn launch_client(
             #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
             sandbox: None,
             #[cfg(all(unix, feature = "microvm-experimental"))]
-            _staged_host: staged_host,
+            staged_host,
         })
         .map_err(|error| {
             record_sdk_failure(failure_recorded, "launch", &error);
@@ -1091,6 +1105,8 @@ fn run_client_turn(
         failure_recorded,
         runtime_processes,
         prompt_sent,
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        tool_calls,
     } = turn;
     #[cfg(all(test, unix, feature = "microvm-experimental"))]
     let fixture_client = matches!(mode, LaunchMode::MicroVm(_))
@@ -1338,6 +1354,10 @@ fn run_client_turn(
             }
             continue;
         };
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        if matches!(mode, LaunchMode::MicroVm(_)) {
+            tool_calls.observe(&event, permission_disabled_tools(config.permission))?;
+        }
         match event {
             ApiEvent::TokenUsage {
                 input,

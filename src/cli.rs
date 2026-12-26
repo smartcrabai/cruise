@@ -455,6 +455,12 @@ pub enum InternalCommand {
     AcpTools,
     #[cfg(feature = "microvm-experimental")]
     MicrovmIsolation,
+    /// Serve jcode's tool calls from a guest reached through a host command.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicrovmBridge(crate::microvm::bridge::BridgeArgs),
+    /// Serve the bridge inside a guest.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicrovmGuest(crate::microvm::guest::GuestArgs),
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     JcodeRelay {
         #[arg(long)]

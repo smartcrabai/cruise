@@ -188,7 +188,7 @@ pub struct Rejection {
 /// The URL supplies the original origin identity for HTTP and TLS; the socket
 /// is the only network address that may be used for this request.
 pub(super) struct Target {
-    #[cfg(all(test, unix))]
+    #[cfg(unix)]
     pub(super) url: Url,
     pub(super) socket: SocketAddr,
 }
@@ -384,7 +384,7 @@ impl Policy {
         }
         self.remaining = remaining;
         Ok(Target {
-            #[cfg(all(test, unix))]
+            #[cfg(unix)]
             url,
             socket: SocketAddr::new(first, request.port),
         })
