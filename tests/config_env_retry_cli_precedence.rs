@@ -17,6 +17,8 @@ fn exec_retry_flag_takes_precedence_over_environment() -> Result<(), Box<dyn std
             .current_dir(temp.path())
             .env("HOME", temp.path())
             .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .env("XDG_STATE_HOME", temp.path().join("state"))
             .env("CRUISE_MAX_RETRIES", env_retries)
             .args(["exec", "--dry-run", "-c"])
             .arg(&workflow);

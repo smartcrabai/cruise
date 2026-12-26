@@ -42,6 +42,24 @@ pub fn state_dir() -> Result<PathBuf> {
 }
 
 fn xdg_or_home(xdg_var: &str, home_base: &[&str]) -> Result<PathBuf> {
+    let path = resolve(xdg_var, home_base)?;
+    // A test that reaches the developer's own directories can change live sessions and Goals.
+    #[cfg(test)]
+    assert!(
+        is_temporary(&path),
+        "test uses {} outside the temporary directory; isolate HOME and {xdg_var}",
+        path.display()
+    );
+    Ok(path)
+}
+
+#[cfg(test)]
+fn is_temporary(path: &std::path::Path) -> bool {
+    let temp = std::env::temp_dir();
+    path.starts_with(&temp) || temp.canonicalize().is_ok_and(|temp| path.starts_with(temp))
+}
+
+fn resolve(xdg_var: &str, home_base: &[&str]) -> Result<PathBuf> {
     use crate::error::CruiseError;
     if let Some(val) = std::env::var_os(xdg_var) {
         return Ok(PathBuf::from(val).join("cruise"));
@@ -77,6 +95,14 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::test_support::{EnvGuard, lock_process, set_fake_home};
+
+    #[test]
+    #[should_panic(expected = "outside the temporary directory")]
+    fn a_test_cannot_reach_directories_outside_the_temporary_one() {
+        let _lock = lock_process();
+        let _data = EnvGuard::set("XDG_DATA_HOME", env!("CARGO_MANIFEST_DIR"));
+        let _ = data_dir();
+    }
 
     // -- Windows defaults -----------------------------------------------------
 

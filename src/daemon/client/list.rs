@@ -1050,6 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn create_pr_setup_failure_returns_error_to_client_without_waiting() {
         let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let _env = isolate_environment(dir.path());
         let server = Server::start(dir).await;
         let base = server.dir.path().join("missing-worktree-base");
         std::fs::create_dir_all(&base).unwrap_or_else(|error| panic!("create base: {error}"));

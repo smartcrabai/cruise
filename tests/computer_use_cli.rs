@@ -20,6 +20,11 @@ fn exec_dry_run_accepts_computer_use_with_jcode() {
     }
     let output = command
         .env("CRUISE_UI_LANGUAGE", "en")
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .env("XDG_STATE_HOME", temp.path().join("state"))
         .args(["exec", "--dry-run", "--config"])
         .arg(&config)
         .output()
