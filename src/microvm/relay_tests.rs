@@ -1,8 +1,12 @@
 use super::{
-    Method, Policy, Reply, Request, Target, TranslationSettings, UserSettings, origin_headers,
-    send_checked,
+    Method, Policy, Reply, Request, System, Target, TranslationSettings, TrustRoots, UserSettings,
+    origin_headers, send_checked,
 };
-use std::{net::SocketAddr, process::Command, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    process::Command,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::TcpListener,
@@ -24,7 +28,8 @@ fn docker_egress_driver() {
     let fd: u32 = ok(ok(env::var("CRUISE_MICROVM_DOCKER_RELAY_FD")).parse());
     assert!(fd > 2, "framed output must use a separate file descriptor");
     let output = ok(OpenOptions::new().write(true).open(format!("/dev/fd/{fd}")));
-    ok(super::run(args, io::stdin().lock(), output));
+    let policy = std::sync::Mutex::new(ok(args.policy()));
+    ok(super::run(&policy, io::stdin().lock(), output));
 }
 
 const ORIGIN: &str = "checked-origin.invalid";
@@ -35,7 +40,23 @@ fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| panic!("fixture failed: {error:?}"))
 }
 
-async fn get(scheme: &str, host: &str, socket: SocketAddr, path: &str) -> Reply {
+/// The fixture's root, or `None` when the roots cannot be loaded.
+struct Roots(Option<Vec<u8>>);
+
+impl TrustRoots for Roots {
+    fn certificates(&self) -> std::io::Result<Vec<Vec<u8>>> {
+        let root = self.0.clone().ok_or(std::io::ErrorKind::NotFound)?;
+        Ok(vec![root])
+    }
+}
+
+async fn get(
+    trust_roots: &dyn TrustRoots,
+    scheme: &str,
+    host: &str,
+    socket: SocketAddr,
+    path: &str,
+) -> Reply {
     // Fixtures start downstream of admission. No launch flag can use a local target.
     let target = Target {
         url: ok(url::Url::parse(&format!("{scheme}://{host}{path}"))),
@@ -44,7 +65,7 @@ async fn get(scheme: &str, host: &str, socket: SocketAddr, path: &str) -> Reply 
     let headers = origin_headers(Vec::new(), 0).unwrap_or_else(|| panic!("empty headers"));
     ok(timeout(
         IO_LIMIT,
-        send_checked(target, Method::GET, headers, Vec::new()),
+        send_checked(target, Method::GET, headers, Vec::new(), trust_roots),
     )
     .await)
 }
@@ -72,28 +93,24 @@ async fn transport_sends_the_checked_default_go_path() {
         allow: Vec::new(),
         translation: TranslationSettings::Unknown,
     }));
-    let mut target = ok(policy.authorize(
-        Request {
-            scheme: "http",
-            method: "GET",
-            hostname: "proxy.golang.org",
-            port: 80,
-            path_and_query: "/ignored%2f..%2fgithub.com/org/mod/@v/v1.2.3.info",
-            headers: &[],
-            body: &[],
-        },
-        &[],
-        |name| {
-            assert_eq!(name, "proxy.golang.org");
-            [[8, 8, 8, 8].into()]
-        },
-    ));
+    let checked = ok(policy.check(Request {
+        scheme: "http",
+        method: "GET",
+        hostname: "proxy.golang.org",
+        port: 80,
+        path_and_query: "/ignored%2f..%2fgithub.com/org/mod/@v/v1.2.3.info",
+        headers: &[],
+        body: &[],
+    }));
+    assert_eq!(checked.name, "proxy.golang.org");
+    let answers = [IpAddr::from([8, 8, 8, 8])];
+    let mut target = ok(policy.admit(checked, &[], &answers));
     let origin = ok(TcpListener::bind(("127.0.0.1", 0)).await);
     target.socket = ok(origin.local_addr());
     let headers = origin_headers(Vec::new(), 0).unwrap_or_else(|| panic!("empty headers"));
     let (reply, request) = ok(timeout(IO_LIMIT, async {
         tokio::join!(
-            send_checked(target, Method::GET, headers, Vec::new()),
+            send_checked(target, Method::GET, headers, Vec::new(), &System),
             respond(&origin, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         )
     })
@@ -146,7 +163,7 @@ fn transport_ignores_proxy_credentials_and_sends_a_clean_read() {
         let origin = ok(TcpListener::bind(("127.0.0.1", 0)).await);
         let (reply, request) = ok(timeout(IO_LIMIT, async {
             tokio::join!(
-                get("http", ORIGIN, ok(origin.local_addr()), "/read"),
+                get(&System, "http", ORIGIN, ok(origin.local_addr()), "/read"),
                 respond(&origin, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             )
         }).await);
@@ -165,7 +182,7 @@ async fn transport_returns_same_origin_redirect_without_a_second_request() {
     let origin = ok(TcpListener::bind(("127.0.0.1", 0)).await);
     let socket = ok(origin.local_addr());
     let (reply, (first, second)) = ok(timeout(IO_LIMIT, async {
-        tokio::join!(get("http", ORIGIN, socket, "/redirect"), async {
+        tokio::join!(get(&System, "http", ORIGIN, socket, "/redirect"), async {
             let first = respond(&origin, b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             let second = timeout(Duration::from_millis(500), respond(&origin, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")).await;
             (first, second)
@@ -185,34 +202,39 @@ async fn transport_returns_same_origin_redirect_without_a_second_request() {
         if headers.iter().any(|(name, value)| name == "location" && value == "/second")));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn macos_transport_requires_a_complete_local_chain_and_the_original_hostname() {
-    use std::{io::BufRead as _, process::Stdio};
+fn transport_requires_a_complete_local_chain_and_the_original_hostname() {
+    use std::{io::BufRead as _, path::PathBuf, process::Stdio};
 
     const CHILD: &str = "CRUISE_RELAY_TLS_TEST_SOCKETS";
     if let Ok(sockets) = std::env::var(CHILD) {
         let sockets: Vec<SocketAddr> = sockets.split_whitespace().map(|s| ok(s.parse())).collect();
-        let [complete, incomplete, wrong_name, missing_roots] = sockets.as_slice() else {
-            panic!("expected four fixture sockets: {sockets:?}");
+        let [complete, incomplete, wrong_name, missing, environment] = sockets.as_slice() else {
+            panic!("expected five fixture sockets: {sockets:?}");
         };
+        let pem = PathBuf::from(ok(std::env::var("SSL_CERT_FILE")));
+        let roots = Roots(Some(ok(std::fs::read(pem.with_extension("der")))));
         ok(tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build())
         .block_on(async {
-            assert!(matches!(get("https", ORIGIN, *complete, "/").await,
+            assert!(matches!(get(&roots, "https", ORIGIN, *complete, "/").await,
                 Reply::Response { status: 200, body_base64, .. } if body_base64 == "b2s="));
             assert!(matches!(
-                get("https", ORIGIN, *incomplete, "/").await,
+                get(&roots, "https", ORIGIN, *incomplete, "/").await,
                 Reply::UpstreamUnavailable
             ));
             assert!(matches!(
-                get("https", "wrong-origin.invalid", *wrong_name, "/").await,
+                get(&roots, "https", "wrong-origin.invalid", *wrong_name, "/").await,
                 Reply::UpstreamUnavailable
             ));
-            ok(std::fs::remove_file(ok(std::env::var("SSL_CERT_FILE"))));
             assert!(matches!(
-                get("https", ORIGIN, *missing_roots, "/").await,
+                get(&Roots(None), "https", ORIGIN, *missing, "/").await,
+                Reply::UpstreamUnavailable
+            ));
+            // The environment names the root that signed this origin.
+            assert!(matches!(
+                get(&System, "https", ORIGIN, *environment, "/").await,
                 Reply::UpstreamUnavailable
             ));
         });
@@ -238,7 +260,7 @@ fn macos_transport_requires_a_complete_local_chain_and_the_original_hostname() {
     let output = Command::new(ok(std::env::current_exe()))
         .args([
             "--exact",
-            "microvm::relay::tests::macos_transport_requires_a_complete_local_chain_and_the_original_hostname",
+            "microvm::relay::tests::transport_requires_a_complete_local_chain_and_the_original_hostname",
             "--nocapture",
         ])
         .env(CHILD, sockets)

@@ -1,6 +1,8 @@
 //! Admission policy for one experimental guest. This module performs no I/O.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use url::{Host, Position, Url};
 
 pub(super) const REQUEST_BUDGET: usize = 10_000_000;
@@ -193,6 +195,23 @@ pub(super) struct Target {
     pub(super) socket: SocketAddr,
 }
 
+/// A name and port the launch policy lets the guest reach for some request.
+pub(super) struct Destination {
+    pub(super) name: String,
+    explicitly_named: bool,
+    writable: bool,
+    from_default: bool,
+}
+
+/// A request that passed every check that comes before DNS.
+pub(super) struct Checked {
+    pub(super) name: String,
+    #[cfg(unix)]
+    url: Url,
+    port: u16,
+    cost: usize,
+}
+
 struct Grant {
     name: String,
     subdomains: bool,
@@ -272,25 +291,28 @@ impl Policy {
         host_networks: &[(IpAddr, u8)],
         resolve: impl FnOnce(&str) -> Vec<IpAddr>,
     ) -> Result<SocketAddr, Rejection> {
-        self.authorize(request, host_networks, resolve)
+        let checked = self.check(request)?;
+        let answers = resolve(&checked.name);
+        self.admit(checked, host_networks, &answers)
             .map(|target| target.socket)
     }
 
-    pub(super) fn authorize<I: IntoIterator<Item = IpAddr>>(
-        &mut self,
-        request: Request<'_>,
-        host_networks: &[(IpAddr, u8)],
-        resolve: impl FnOnce(&str) -> I,
-    ) -> Result<Target, Rejection> {
-        let name = normalize_name(request.hostname)?;
+    /// Decide whether a name may be reached at all.
+    pub(super) fn destination(
+        &self,
+        scheme: &str,
+        hostname: &str,
+        port: u16,
+    ) -> Result<Destination, Rejection> {
+        let name = normalize_name(hostname)?;
         let deny = |reason| reject(reason, Some(&name));
         if matches!(self.mode, Mode::None) {
             return Err(deny("not_allowed"));
         }
-        if !matches!(request.port, 80 | 443) {
+        if !matches!(port, 80 | 443) {
             return Err(deny("port"));
         }
-        if !matches!(request.scheme, "http" | "https") {
+        if !matches!(scheme, "http" | "https") {
             return Err(deny("relay_path"));
         }
 
@@ -308,11 +330,28 @@ impl Policy {
             explicitly_named |= matched && !grant.subdomains;
             writable |= matched && grant.write;
         }
-        let full = matches!(self.mode, Mode::Full);
         let from_default = self.default_domains && DEFAULT_HOSTS.contains(&name.as_str());
-        if !(full || explicit || from_default) {
+        if !(self.full() || explicit || from_default) {
             return Err(deny("not_allowed"));
         }
+        Ok(Destination {
+            name,
+            explicitly_named,
+            writable,
+            from_default,
+        })
+    }
+
+    /// Everything about a request that can be decided without its addresses.
+    pub(super) fn check(&self, request: Request<'_>) -> Result<Checked, Rejection> {
+        let Destination {
+            name,
+            explicitly_named,
+            writable,
+            from_default,
+        } = self.destination(request.scheme, request.hostname, request.port)?;
+        let deny = |reason| reject(reason, Some(&name));
+        let full = self.full();
 
         let read = matches!(request.method, "GET" | "HEAD");
         if !request.body.is_empty()
@@ -335,11 +374,12 @@ impl Policy {
         {
             return Err(deny("relay_path"));
         }
+        let method_and_payload = request.body.len().saturating_add(request.method.len());
         let header_and_body =
             request
                 .headers
                 .iter()
-                .fold(request.body.len(), |sum, (key, value)| {
+                .fold(method_and_payload, |sum, (key, value)| {
                     sum.saturating_add(key.len())
                         .saturating_add(value.len())
                         .saturating_add(4)
@@ -372,23 +412,71 @@ impl Policy {
             .ok_or_else(|| deny("relay_path"))?;
         // The HTTP client adds Host from this exact authority, not the guest's headers.
         let host_header = "host: \r\n".len() + url[Position::BeforeHost..Position::AfterPort].len();
+        let cost = header_and_body.saturating_add(url.as_str().len() + host_header);
+        if cost > self.remaining {
+            return Err(deny("request_budget"));
+        }
+        Ok(Checked {
+            name,
+            #[cfg(unix)]
+            url,
+            port: request.port,
+            cost,
+        })
+    }
+
+    /// Check the only DNS answers this request may use, and charge it.
+    pub(super) fn admit(
+        &mut self,
+        checked: Checked,
+        host_networks: &[(IpAddr, u8)],
+        answers: &[IpAddr],
+    ) -> Result<Target, Rejection> {
+        let deny = |reason| reject(reason, Some(&checked.name));
+        // Another request may have been charged since this one was checked.
         let remaining = self
             .remaining
-            .checked_sub(header_and_body.saturating_add(url.as_str().len() + host_header))
+            .checked_sub(checked.cost)
             .ok_or_else(|| deny("request_budget"))?;
-
-        let mut answers = resolve(&name).into_iter().peekable();
-        let first = *answers.peek().ok_or_else(|| deny("not_allowed"))?;
-        if answers.any(|ip| !public_address(ip, host_networks, self.translation.as_deref())) {
+        let first = *answers.first().ok_or_else(|| deny("not_allowed"))?;
+        let translation = self.translation.as_deref();
+        if answers
+            .iter()
+            .any(|&ip| !public_address(ip, host_networks, translation))
+        {
             return Err(deny("private_address"));
         }
         self.remaining = remaining;
         Ok(Target {
             #[cfg(unix)]
-            url,
-            socket: SocketAddr::new(first, request.port),
+            url: checked.url,
+            socket: SocketAddr::new(first, checked.port),
         })
     }
+
+    fn full(&self) -> bool {
+        matches!(self.mode, Mode::Full)
+    }
+
+    /// Whether this guest header must not go upstream. Outside full mode this
+    /// removes `Cookie` and Basic `Authorization`. Other credentials, including
+    /// the Bearer tokens that registries need, are not removed here for any host.
+    #[cfg(unix)]
+    pub(super) fn removes_header(&self, name: &str, value: &str) -> bool {
+        let basic = || {
+            let scheme = value.trim().split([' ', '\t']).next();
+            scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
+        };
+        !self.full()
+            && (name.eq_ignore_ascii_case("cookie")
+                || (name.eq_ignore_ascii_case("authorization") && basic()))
+    }
+}
+
+/// One policy decides and charges everything that leaves a task's guest.
+#[cfg(unix)]
+pub(super) fn lock(policy: &Mutex<Policy>) -> MutexGuard<'_, Policy> {
+    policy.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn origin_url(
@@ -411,14 +499,14 @@ fn origin_url(
     Some(url)
 }
 
-fn reject(reason: &'static str, name: Option<&str>) -> Rejection {
+pub(super) fn reject(reason: &'static str, name: Option<&str>) -> Rejection {
     Rejection {
         reason,
         hostname: name.map(str::to_owned),
     }
 }
 
-fn normalize_name(raw: &str) -> Result<String, Rejection> {
+pub(super) fn normalize_name(raw: &str) -> Result<String, Rejection> {
     if raw.parse::<IpAddr>().is_ok() {
         return Err(reject("private_address", None));
     }

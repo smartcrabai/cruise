@@ -4,7 +4,7 @@
 // all match. BadProtocol represents a literal, disallowed port or GET/HEAD
 // body. Module paths are classified after decoding and dot normalization.
 // A successful relay connects to an address from the checked DNS answer only.
-// The two-unit budget abstracts cumulative URL, header and body bytes.
+// The two-unit budget abstracts cumulative method, URL, header and body bytes.
 // The good direct transition assumes isolation blocks the attempted route. This
 // model does not establish that Docker, a host kernel, or a real VM enforces it.
 module microvm_egress {

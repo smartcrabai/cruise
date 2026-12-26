@@ -1,4 +1,4 @@
-"""Local TLS origin and auxiliary-fetch trap for the macOS relay transport test."""
+"""Local TLS origin and auxiliary-fetch trap for the relay transport test."""
 
 import os
 from pathlib import Path
@@ -30,7 +30,8 @@ def sign(name, issuer, serial, extensions):
 
 
 os.chdir(sys.argv[1])
-with listen() as trap, listen() as complete, listen() as incomplete, listen() as wrong, listen() as missing:
+with (listen() as trap, listen() as complete, listen() as incomplete, listen() as wrong,
+      listen() as missing, listen() as environment):
     Path("root.cnf").write_text("""[req]
 distinguished_name = dn
 x509_extensions = ca
@@ -41,6 +42,7 @@ keyUsage = critical,keyCertSign,cRLSign
 """, encoding="ascii")
     openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=root",
             "-config", "root.cnf", "-keyout", "root.key", "-out", "root.pem", "-days", "1")
+    openssl("x509", "-in", "root.pem", "-outform", "DER", "-out", "root.der")
     sign("intermediate", "root", 2, "basicConstraints=critical,CA:TRUE,pathlen:0\n"
          "keyUsage=critical,keyCertSign,cRLSign\n")
     sign("leaf", "intermediate", 3, "basicConstraints=critical,CA:FALSE\n"
@@ -70,10 +72,12 @@ keyUsage = critical,keyCertSign,cRLSign
 
     threads = [threading.Thread(target=serve, args=args, daemon=True) for args in [
         ("complete", complete, full), ("incomplete", incomplete, partial), ("wrong", wrong, full),
+        ("environment", environment, full),
     ]]
     for thread in threads:
         thread.start()
-    print(*(f"127.0.0.1:{s.getsockname()[1]}" for s in (complete, incomplete, wrong, missing)), flush=True)
+    print(*(f"127.0.0.1:{s.getsockname()[1]}" for s in (complete, incomplete, wrong, missing, environment)),
+          flush=True)
     sys.stdin.read()
     for thread in threads:
         thread.join()
@@ -85,4 +89,5 @@ keyUsage = critical,keyCertSign,cRLSign
             continue
         connection.close()
         raise AssertionError("unexpected connection to auxiliary or missing-root listener")
-    assert observed == {"complete": [b"GET / HTTP/1.1\r\n"], "incomplete": [], "wrong": []}, observed
+    assert observed == {"complete": [b"GET / HTTP/1.1\r\n"], "incomplete": [], "wrong": [],
+                        "environment": []}, observed

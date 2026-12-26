@@ -2,9 +2,12 @@
 //! worker. It forwards workspace tool calls to the guest agent and never runs,
 //! repeats or redirects one itself.
 
+use super::egress::{Policy, Rejection};
 use super::messages::{Reply, Request, WORKSPACE_TOOLS, refusal, strip_controls};
+use super::proxy;
 use super::records::{Recorder, State};
 use super::relay;
+use super::streams::Streams;
 use super::tunnel::{
     Channel, Frame, MAX_RELAY_FRAME, RelayReader, RelayWriter, read_frames, read_lines,
     write_frames,
@@ -14,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
@@ -33,6 +38,8 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_STREAMED: usize = 64 * 1024 * 1024;
 /// Guest diagnostics shown on the host.
 const MAX_DIAGNOSTICS: u64 = 64 * 1024;
+/// Refused proxy requests shown on the host. A guest can cause any number.
+const MAX_SHOWN_REFUSALS: usize = 1000;
 const QUEUE: usize = 16;
 
 #[derive(clap::Args, Debug)]
@@ -73,6 +80,11 @@ pub(crate) fn run(args: BridgeArgs) -> i32 {
 
 async fn serve(args: BridgeArgs) -> io::Result<()> {
     let records = Recorder::from_env()?;
+    let proxy = proxy::Relay::new(
+        args.relay.policy()?,
+        proxy::Upstream::system(),
+        show_refusals(),
+    )?;
     let mut guest = start_guest(&args.command)?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (guest.stdin.take(), guest.stdout.take(), guest.stderr.take())
@@ -83,6 +95,13 @@ async fn serve(args: BridgeArgs) -> io::Result<()> {
 
     let (to_guest, outgoing) = mpsc::channel(QUEUE);
     let writer = tokio::spawn(write_frames(stdin, outgoing));
+    // The guest agent starts its worker with this certificate. The queue is
+    // still empty, so this does not wait for the guest.
+    let certificate = Frame {
+        channel: Channel::Authority,
+        payload: proxy.ca_certificate_pem().into(),
+    };
+    let _ = to_guest.send(certificate).await;
     let (incoming, from_guest) = mpsc::channel(1);
     let reader = tokio::spawn(read_frames(stdout, incoming));
 
@@ -91,9 +110,11 @@ async fn serve(args: BridgeArgs) -> io::Result<()> {
         records,
         pending: HashMap::new(),
         cancelled: HashSet::new(),
-        to_guest: to_guest.clone(),
+        streams: Streams::new(to_guest.clone()),
+        proxy: Arc::new(proxy),
+        to_guest,
     }
-    .exchange(from_guest, start_relay(args.relay, to_guest)?)
+    .exchange(from_guest)
     .await;
 
     // Closing both pipes tells the guest agent to stop its work and exit.
@@ -152,20 +173,31 @@ async fn show_diagnostics(mut stderr: impl AsyncRead + Unpin) {
     let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
 }
 
+/// Reasons are fixed texts and hostnames are checked, so both are safe to show.
+fn show_refusals() -> proxy::Record {
+    let shown = AtomicUsize::new(0);
+    Box::new(move |Rejection { reason, hostname }| {
+        if shown.fetch_add(1, Ordering::Relaxed) < MAX_SHOWN_REFUSALS {
+            let hostname = hostname.as_deref().unwrap_or("an unnamed destination");
+            eprintln!("cruise: microVM egress to {hostname} refused: {reason}");
+        }
+    })
+}
+
 struct Relay {
     requests: mpsc::Sender<Vec<u8>>,
     stopped: oneshot::Receiver<io::Result<()>>,
 }
 
-/// The relay blocks on DNS and HTTP, so it runs on its own thread. Its policy
-/// is fixed here, from the bridge's own arguments.
-fn start_relay(args: relay::Args, to_guest: mpsc::Sender<Frame>) -> io::Result<Relay> {
+/// The relay blocks on DNS and HTTP, so it runs on its own thread. It shares the
+/// policy and the budget of the guest's proxy.
+fn start_relay(policy: Arc<Mutex<Policy>>, to_guest: mpsc::Sender<Frame>) -> io::Result<Relay> {
     let (requests, chunks) = mpsc::channel(QUEUE);
     let (finished, stopped) = oneshot::channel();
     std::thread::Builder::new().spawn(move || {
         let input = BufReader::new(RelayReader::new(chunks));
         let output = BufWriter::with_capacity(MAX_RELAY_FRAME, RelayWriter(to_guest));
-        let _ = finished.send(relay::run(args, input, output));
+        let _ = finished.send(relay::run(&policy, input, output));
     })?;
     Ok(Relay { requests, stopped })
 }
@@ -184,6 +216,8 @@ struct Bridge {
     /// A reply can already be on its way when its call is cancelled.
     cancelled: HashSet<u64>,
     to_guest: mpsc::Sender<Frame>,
+    streams: Streams,
+    proxy: Arc<proxy::Relay>,
 }
 
 impl Bridge {
@@ -192,8 +226,8 @@ impl Bridge {
     async fn exchange(
         mut self,
         mut from_guest: mpsc::Receiver<io::Result<Frame>>,
-        mut relay: Relay,
     ) -> io::Result<()> {
+        let mut relay = start_relay(self.proxy.policy(), self.to_guest.clone())?;
         let (requests, mut from_jcode) = mpsc::channel(1);
         tokio::spawn(read_lines(
             tokio::io::BufReader::new(tokio::io::stdin()),
@@ -221,6 +255,12 @@ impl Bridge {
                         .send(payload)
                         .await
                         .map_err(|_| io::Error::other("the egress relay stopped"))?,
+                    Some(Frame { channel: Channel::Proxy, payload }) => {
+                        self.streams.receive_from_guest(&payload, &self.proxy)?;
+                    }
+                    Some(Frame { channel: Channel::Authority, .. }) => {
+                        return Err(io::Error::other("the guest sent a certificate"));
+                    }
                     None => return Err(io::Error::other("the guest connection was lost")),
                 },
                 ended = &mut relay.stopped => {

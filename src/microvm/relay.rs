@@ -6,8 +6,9 @@ mod tests;
 
 use super::egress::{
     AllowRule, Mode, Policy, REQUEST_BUDGET, Rejection, Request, Target, TranslationSettings,
-    UserSettings,
+    UserSettings, lock,
 };
+use super::proxy::{System, TrustRoots};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{
     Method,
@@ -18,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    sync::Mutex,
     time::Duration,
 };
 
 // JSON can use six input bytes for one decoded byte, even in header values.
 pub(super) const MAX_FRAME: usize = 6 * REQUEST_BUDGET + 4096;
-const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+pub(super) const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 #[derive(clap::Parser, Debug)]
 pub struct Args {
@@ -78,31 +80,41 @@ impl Reply {
     }
 }
 
-pub(super) fn run(args: Args, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let allow = args
-        .allow
-        .into_iter()
-        .map(|hostname| (hostname, false))
-        .chain(
-            args.allow_write
-                .into_iter()
-                .map(|hostname| (hostname, true)),
-        )
-        .map(|(hostname, write)| AllowRule { hostname, write })
-        .collect();
-    let mut policy = Policy::from_user_settings(&UserSettings {
-        mode: args.mode,
-        default_domains: !args.no_default_domains,
-        allow,
-        translation: if args.no_network_specific_translation {
-            TranslationSettings::NoNetworkSpecific
-        } else if args.nat64_prefix.is_empty() {
-            TranslationSettings::Unknown
-        } else {
-            TranslationSettings::CompleteInventory(args.nat64_prefix)
-        },
-    })
-    .map_err(|error| io::Error::other(format!("invalid user egress settings: {error:?}")))?;
+impl Args {
+    /// Freeze the launch options as this task's policy.
+    pub(super) fn policy(self) -> io::Result<Policy> {
+        let allow = self
+            .allow
+            .into_iter()
+            .map(|hostname| (hostname, false))
+            .chain(
+                self.allow_write
+                    .into_iter()
+                    .map(|hostname| (hostname, true)),
+            )
+            .map(|(hostname, write)| AllowRule { hostname, write })
+            .collect();
+        Policy::from_user_settings(&UserSettings {
+            mode: self.mode,
+            default_domains: !self.no_default_domains,
+            allow,
+            translation: if self.no_network_specific_translation {
+                TranslationSettings::NoNetworkSpecific
+            } else if self.nat64_prefix.is_empty() {
+                TranslationSettings::Unknown
+            } else {
+                TranslationSettings::CompleteInventory(self.nat64_prefix)
+            },
+        })
+        .map_err(|error| io::Error::other(format!("invalid user egress settings: {error:?}")))
+    }
+}
+
+pub(super) fn run(
+    policy: &Mutex<Policy>,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -126,7 +138,7 @@ pub(super) fn run(args: Args, mut input: impl BufRead, mut output: impl Write) -
             Reply::malformed()
         } else {
             match serde_json::from_slice::<Frame>(&line) {
-                Ok(frame) => runtime.block_on(forward(&mut policy, frame)),
+                Ok(frame) => runtime.block_on(forward(policy, frame)),
                 Err(_) => Reply::malformed(),
             }
         };
@@ -159,7 +171,7 @@ fn origin_headers(headers: Vec<(String, String)>, body_length: usize) -> Option<
     Some(result)
 }
 
-fn reserved_header(name: &str) -> bool {
+pub(super) fn reserved_header(name: &str) -> bool {
     name.starts_with("proxy-")
         || matches!(
             name,
@@ -174,7 +186,7 @@ fn reserved_header(name: &str) -> bool {
         )
 }
 
-async fn forward(policy: &mut Policy, frame: Frame) -> Reply {
+async fn forward(policy: &Mutex<Policy>, mut frame: Frame) -> Reply {
     let Ok(method) = Method::from_bytes(frame.method.as_bytes()) else {
         return Reply::malformed();
     };
@@ -184,6 +196,9 @@ async fn forward(policy: &mut Policy, frame: Frame) -> Reply {
     let Ok(body) = STANDARD.decode(frame.body_base64) else {
         return Reply::malformed();
     };
+    frame
+        .headers
+        .retain(|(name, value)| !lock(policy).removes_header(name, value));
     let Some(headers) = origin_headers(frame.headers, body.len()) else {
         return Reply::malformed();
     };
@@ -206,22 +221,32 @@ async fn forward(policy: &mut Policy, frame: Frame) -> Reply {
     let Ok(networks) = host_networks() else {
         return Reply::UpstreamUnavailable;
     };
-    let target = match policy.authorize(request, &networks, |name| {
-        // Use an absolute DNS name. Local search suffixes are not user grants.
-        (format!("{name}."), frame.port)
-            .to_socket_addrs()
-            .ok()
-            .into_iter()
-            .flatten()
-            .map(|answer| answer.ip())
-    }) {
+    let checked = lock(policy).check(request);
+    let target = checked.and_then(|checked| {
+        let answers = lookup(&checked.name).unwrap_or_default();
+        lock(policy).admit(checked, &networks, &answers)
+    });
+    let target = match target {
         Ok(target) => target,
         Err(rejection) => return Reply::Rejected(rejection),
     };
-    send_checked(target, method, headers, body).await
+    send_checked(target, method, headers, body, &System).await
 }
 
-async fn send_checked(target: Target, method: Method, headers: HeaderMap, body: Vec<u8>) -> Reply {
+/// Ask the host's DNS for an absolute name. Local search suffixes are not user
+/// grants.
+pub(super) fn lookup(name: &str) -> io::Result<Vec<IpAddr>> {
+    let answers = (format!("{name}."), 0).to_socket_addrs()?;
+    Ok(answers.map(|answer| answer.ip()).collect())
+}
+
+async fn send_checked(
+    target: Target,
+    method: Method,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    trust_roots: &dyn TrustRoots,
+) -> Reply {
     let Some(origin) = target.url.host_str() else {
         return Reply::malformed();
     };
@@ -240,9 +265,8 @@ async fn send_checked(target: Target, method: Method, headers: HeaderMap, body: 
             origin.to_owned(),
             target.socket,
         )));
-    #[cfg(target_os = "macos")]
     let builder = if target.url.scheme() == "https" {
-        let Some(builder) = local_tls(builder) else {
+        let Some(builder) = trust_only(builder, trust_roots) else {
             return Reply::UpstreamUnavailable;
         };
         builder
@@ -285,19 +309,17 @@ async fn send_checked(target: Target, method: Method, headers: HeaderMap, body: 
     }
 }
 
-#[cfg(target_os = "macos")]
-fn local_tls(builder: reqwest::ClientBuilder) -> Option<reqwest::ClientBuilder> {
-    // Read anchors from the host, but do not use Apple's network-capable trust
-    // evaluator. With only these roots, rustls checks the supplied chain and
-    // the URL's original hostname in-process, without fetching missing certs.
-    let roots = rustls_native_certs::load_native_certs();
-    if !roots.errors.is_empty() || roots.certs.is_empty() {
-        return None;
-    }
+/// The default verifier would take roots from the environment or a keychain.
+/// With only these roots, rustls checks the supplied chain and the URL's
+/// original hostname in-process, without fetching missing certificates.
+fn trust_only(
+    builder: reqwest::ClientBuilder,
+    trust_roots: &dyn TrustRoots,
+) -> Option<reqwest::ClientBuilder> {
+    let roots = trust_roots.certificates().ok()?;
     let roots = roots
-        .certs
         .iter()
-        .map(|der| reqwest::Certificate::from_der(der.as_ref()))
+        .map(|der| reqwest::Certificate::from_der(der))
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     Some(builder.tls_backend_rustls().tls_certs_only(roots))
@@ -325,7 +347,7 @@ impl Drop for Interfaces {
     }
 }
 
-fn host_networks() -> io::Result<Vec<(IpAddr, u8)>> {
+pub(super) fn host_networks() -> io::Result<Vec<(IpAddr, u8)>> {
     let mut head = std::ptr::null_mut();
     // SAFETY: getifaddrs initializes the list head on success.
     if unsafe { libc::getifaddrs(&raw mut head) } != 0 {

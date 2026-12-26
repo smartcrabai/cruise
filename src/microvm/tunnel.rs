@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 /// Holds the largest accepted image batch as base64, plus its text.
 pub(super) const MAX_TOOL_FRAME: usize = 48 * 1024 * 1024;
-/// The relay channel is a byte stream, so its frames only need to be chunks.
+/// The other channels carry byte streams, so their frames only need to be chunks.
 /// Short ones let tool frames in between.
 pub(super) const MAX_RELAY_FRAME: usize = 64 * 1024;
 /// Time for one started frame to cross the stream in either direction.
@@ -23,6 +23,10 @@ pub(super) enum Channel {
     Tool,
     /// Bytes of the newline-delimited relay protocol.
     Relay,
+    /// One message about one of the guest's proxy connections.
+    Proxy,
+    /// The certificate of the host relay's authority. The host's first frame.
+    Authority,
 }
 
 impl Channel {
@@ -30,6 +34,8 @@ impl Channel {
         match byte {
             1 => Some(Self::Tool),
             2 => Some(Self::Relay),
+            3 => Some(Self::Proxy),
+            4 => Some(Self::Authority),
             _ => None,
         }
     }
@@ -38,13 +44,15 @@ impl Channel {
         match self {
             Self::Tool => 1,
             Self::Relay => 2,
+            Self::Proxy => 3,
+            Self::Authority => 4,
         }
     }
 
     fn limit(self) -> usize {
         match self {
             Self::Tool => MAX_TOOL_FRAME,
-            Self::Relay => MAX_RELAY_FRAME,
+            Self::Relay | Self::Proxy | Self::Authority => MAX_RELAY_FRAME,
         }
     }
 }

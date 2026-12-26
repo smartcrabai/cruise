@@ -713,6 +713,28 @@ fn budget_sums_url_headers_and_body_across_requests_and_hosts() {
 }
 
 #[test]
+fn budget_counts_long_extension_methods() {
+    let method = "M".repeat(60_000);
+    for (mut policy, host) in [
+        (
+            policy(Some(Mode::Limited), false, &[("upload.example", true)]),
+            "upload.example",
+        ),
+        (policy(Some(Mode::Full), false, &[]), "outside.example"),
+    ] {
+        let request = Request {
+            method: &method,
+            ..get(host)
+        };
+        // The methods of 166 requests are 9.96 MB, and one more is over 10 MB.
+        for i in 0..166 {
+            assert!(decide(&mut policy, request).is_ok(), "{host} {i}");
+        }
+        rejected(decide(&mut policy, request), "request_budget", host);
+    }
+}
+
+#[test]
 fn rejection_does_not_report_invalid_or_overlong_raw_hostnames() {
     let mut policy = policy(Some(Mode::Full), false, &[]);
     let long_label = format!("{}.example", "a".repeat(64));
