@@ -441,6 +441,8 @@ groups:
 
           Add/update tests only to defend the corrected observable contract, never for an unlisted item. Do not change expected-output assertions without higher-authority contract evidence. Preserve selected project tools/setup; verify every applicable in-scope contract through real project paths and required services. Missing runtime/service capability is blocked, not a mock or pretend pass. No formatter/linter; the combined verification below is the only check command.
 
+          When looking for a dependency or tool on your own, check only the explicit working directory, dependency locations the user or project named, and PATH lookup (`command -v`). If it is not there, report it missing; never search `/`, `$HOME`, or a parent of the working directory recursively. Directory names such as `Pictures` or `Music` do not change this, and user-specified commands and required builds and tests still run as before.
+
           ## Procedure
 
           1. Read the worklist and `$(dirname {plan})/artifacts/cruise-findings-ledger.md` before editing; it is per-session, outside the workspace. This step emits ledger records; the trusted host quality gate is the ledger's sole writer.
