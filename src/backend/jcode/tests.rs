@@ -75,6 +75,69 @@ fn fake_harness_with_capabilities(
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
+#[test]
+fn ordinary_sdk_errors_recommend_the_managed_install() {
+    assert_sdk_remedies(
+        &LaunchMode::Default,
+        "cruise install jcode",
+        "checksum-verified MicroVM host jcode release",
+    );
+}
+
+#[cfg(feature = "microvm-experimental")]
+#[test]
+fn microvm_sdk_errors_recommend_checking_the_pinned_release() {
+    assert_sdk_remedies(
+        &LaunchMode::MicroVm(microvm::Guest {
+            worker_command: String::new(),
+            workdir: String::new(),
+            base_commit: String::new(),
+            branch: String::new(),
+        }),
+        "checksum-verified MicroVM host jcode release",
+        "cruise install jcode",
+    );
+}
+
+fn assert_sdk_remedies(mode: &LaunchMode, expected: &str, unexpected: &str) {
+    for kind in [
+        ErrorKind::JcodeNotFound,
+        ErrorKind::HandshakeFailed,
+        ErrorKind::Harness(ErrorCode::UnsupportedVersion),
+    ] {
+        let error = Error::new(kind, "fixture SDK detail");
+        let message = sdk_startup_error(mode, &error);
+        assert!(message.starts_with("could not start the jcode SDK runtime;"));
+        assert!(message.ends_with(&error.to_string()), "{message}");
+        assert!(
+            message.contains(expected) && !message.contains(unexpected),
+            "{message}"
+        );
+    }
+    let error = Error::new(ErrorKind::Timeout, "fixture timeout");
+    assert_eq!(
+        sdk_startup_error(mode, &error),
+        format!("could not start the jcode SDK runtime: {error}")
+    );
+    for (capabilities, missing) in [
+        (vec![], "sessions"),
+        (vec!["sessions".into()], "session tools"),
+    ] {
+        let client =
+            fake_harness_with_capabilities(capabilities, |_, _| panic!("unexpected SDK request"));
+        let mut recorded = false;
+        let Err(message) = check_sdk_capabilities(&client, true, mode, &mut recorded) else {
+            panic!("SDK unexpectedly supported {missing}");
+        };
+        assert!(recorded);
+        assert!(message.starts_with(&format!("the jcode harness does not support {missing};")));
+        assert!(
+            message.contains(expected) && !message.contains(unexpected),
+            "{message}"
+        );
+    }
+}
+
 fn send_reply<W: Write>(frame: &ClientFrame, event: jcode_sdk::ApiEvent, writer: &mut W) {
     write_frame(
         writer,
@@ -120,6 +183,25 @@ fn session(id: &str) -> SessionInfo {
     }
 }
 
+#[cfg(feature = "microvm-experimental")]
+pub(super) fn microvm_attached_fixture() -> Option<JcodeClient> {
+    let reported = std::env::var("MICROVM_TEST_ATTACHED_CWD").ok()?;
+    let working_dir = (!reported.is_empty()).then_some(reported);
+    Some(fake_harness(move |frame, writer| match &frame.request {
+        ApiRequest::AttachSession { session_id } => send_reply(
+            frame,
+            jcode_sdk::ApiEvent::Attached {
+                session: SessionInfo {
+                    working_dir: working_dir.clone(),
+                    ..session(session_id)
+                },
+            },
+            writer,
+        ),
+        request => panic!("unexpected request after fixture Attached response: {request:?}"),
+    }))
+}
+
 fn session_home() -> (TempDir, SessionHome) {
     let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
     let source_home = temp.path().join("source");
@@ -131,9 +213,8 @@ fn session_home() -> (TempDir, SessionHome) {
         SessionHome {
             source_home,
             storage_root,
-            storage_home: storage_home.clone(),
+            storage_home,
             expected_home: None,
-            sdk_home: storage_home,
             temporary_alias: None,
             stable_alias_root: None,
             fresh: true,
@@ -158,7 +239,14 @@ fn spawn_turn(
     let (temp, mut home) = session_home();
     let worker = std::thread::spawn(move || {
         let mut turn = TurnState::default();
-        let result = run_client_turn(&client, &config, "do the task", &tx, &mut home, &mut turn);
+        let result = run_client_turn(
+            &client,
+            (&config, &LaunchMode::Default),
+            "do the task",
+            &tx,
+            &mut home,
+            &mut turn,
+        );
         (result, turn.session_id, temp)
     });
     (rx, worker)
@@ -1415,7 +1503,7 @@ fn fresh_and_resumed_session_alias_socket_paths_are_valid() {
     let mut fresh =
         prepare_session_home(source_home.clone(), &fresh_key, None, &mcp_servers, false)
             .unwrap_or_else(|error| panic!("{error}"));
-    assert_alias(&fresh.sdk_home);
+    assert_alias(fresh.sdk_home());
     finish_session_home(&mut fresh, None, false).unwrap_or_else(|error| panic!("{error}"));
 
     let session_id = "resumed-session-for-socket-path-regression";
@@ -1434,7 +1522,7 @@ fn fresh_and_resumed_session_alias_socket_paths_are_valid() {
     )
     .unwrap_or_else(|error| panic!("{error}"));
     assert!(resumed.resume_session_found);
-    assert_alias(&resumed.sdk_home);
+    assert_alias(resumed.sdk_home());
     finish_session_home(&mut resumed, None, false).unwrap_or_else(|error| panic!("{error}"));
 }
 
@@ -2249,9 +2337,8 @@ fn captured_launch_session_home(root: &std::path::Path) -> SessionHome {
     SessionHome {
         source_home: root.join("source"),
         storage_root: root.to_path_buf(),
-        storage_home: home_path.clone(),
+        storage_home: home_path,
         expected_home: None,
-        sdk_home: home_path,
         temporary_alias: None,
         stable_alias_root: None,
         fresh: true,
@@ -2353,8 +2440,10 @@ fn launch_client_captured_environment_probe() {
         .unwrap_or_else(|error| panic!("{error}"));
     }
     let mut failure_recorded = false;
+    let mode = LaunchMode::Default;
+    let launched = launch_client(&config, &home, &mode, "", &mut failure_recorded, false);
     assert!(
-        launch_client(&config, &home, &mut failure_recorded, false).is_err(),
+        launched.is_err(),
         "capture-only stub must not connect a runtime"
     );
     assert_captured_launch_environment(&case, &root, no_shell);
