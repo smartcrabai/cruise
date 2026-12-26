@@ -275,6 +275,24 @@ def commit(env, repo):
              "commit", "--quiet", "--allow-empty", "-m", "fixture"], env=env, cwd=repo)
 
 
+def bridged_worker(command, guest):
+    """Run a recording worker as the guest agent's jcode, behind the real bridge.
+
+    Both ends are local processes. This checks the wiring, not VM isolation.
+    """
+    runtime = os.environ.get("MICROVM_CRUISE_RUNTIME", "")
+    assert Path(runtime).is_absolute() and os.access(runtime, os.X_OK), (
+        "BLOCKED: set MICROVM_CRUISE_RUNTIME to an absolute feature-on cruise-runtime"
+    )
+    workdir = guest / "workspace"
+    workdir.mkdir(parents=True)
+    worker = guest / "jcode"
+    worker.write_text(f"#!/bin/sh\nexec {command}\n")
+    worker.chmod(0o700)
+    agent = [runtime, "internal", "microvm-guest", "--jcode", str(worker), "--workdir", str(workdir)]
+    return shlex.join([runtime, "internal", "microvm-bridge", "--workdir", str(workdir), "--", *agent]), str(workdir)
+
+
 def configure_provider(jcode, model, env, repo, credential=None, credential_file=None):
     version = require([str(jcode), "--version"], env=env, cwd=repo)
     assert re.search(rf"\bv{re.escape(VERSION)}\b", version), version
@@ -551,10 +569,11 @@ def run_microvm(case, binary, test_name, root, jcode):
         home.rename(relative_home)
         home = relative_home
     with microvm_storage(home) as storage:
-        exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, storage)
+        with tempfile.TemporaryDirectory(prefix="cvm-guest-") as guest:
+            exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, storage, Path(guest).resolve())
 
 
-def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, storage):
+def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, storage, guest):
     configured_credential = {
         "configured-routing": "provider.credentials",
         "dotfile-routing": ".provider.credentials",
@@ -569,10 +588,12 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
     worker_env_log = root / "guest-env.jsonl"
     worker_command = shlex.join([sys.executable, str(Path(__file__).resolve()), "worker",
                                  str(worker_log), str(worker_env_log)])
+    unbridged_worker = worker_command
+    worker_command, workdir = bridged_worker(worker_command, guest)
     host_effect = root / "host-fallback"
     args = {
         "binary": str(jcode), "cwd": str(repo), "prompt": REQUEST,
-        "worker": worker_command, "guest_workdir": WORKDIR, "branch": "fixture-guest-branch",
+        "worker": worker_command, "guest_workdir": workdir, "branch": "fixture-guest-branch",
         "env": {"FIXTURE_WORKFLOW_MARKER": canaries.marker("workflow-env"), "CRUISE_MICROVM_EXPERIMENTAL": "0"},
         "mcp_servers": {}, "resume": None, "keep_session_home": case in {"resume", "external-trust", "routing"},
     }
@@ -584,6 +605,11 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
         calls = tools("direct") + [batch(tools("batch")), ("cruise_fixture", {}),
                                    ("todo", {"add": [task]}), ("todo", {})]
         (repo / "host-read.txt").write_text(HOST_CONTENT + "\n")
+    elif case == "unrecorded-tool":
+        args["worker"] = unbridged_worker
+    elif case == "background-bash":
+        calls = [("bash", {"command": f"printf fallback > {shlex.quote(str(host_effect))}",
+                           "run_in_background": True})]
     elif case == "worker-failure":
         args["worker"] = shlex.quote(str(root / "missing-worker"))
         calls = [("bash", {"command": f"printf fallback > {shlex.quote(str(host_effect))}"})]
@@ -625,6 +651,7 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
     if case == "workflow-env":
         args["env"]["JCODE_HOOK_PRE_TOOL"] = shlex.join(canaries.command("workflow-pre-tool", "pre_tool"))
         args["env"]["JCODE_EXEC_WORKER"] = shlex.join(canaries.command("workflow-worker", "turn_start"))
+        args["env"]["JCODE_EXEC_WORKDIR"] = canaries.marker("workflow-workdir")
         args["env"]["JCODE_TOOLS"] = "mcp,webfetch"
     if case == "external-trust":
         env.update({"MICROVM_TEST_EXTERNAL_AUTH": "1", TRUST_ENV: "copilot_apps_json"})
@@ -789,12 +816,31 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
             assert not host_effect.exists(), "a failed worker request executed on the host"
             return
 
+        if case == "unrecorded-tool":
+            calls_seen = [frame["name"] for frame in read_json_lines(worker_log) if frame["type"] == "call"]
+            assert calls_seen == ["bash"], f"the unbridged worker was not exercised: {calls_seen}"
+            # The model's own streamed text also contains FIXTURE_DONE. The child
+            # prints the step's outcome at the start of a line.
+            assert "FIXTURE_ERROR" in output and not re.search(r"^FIXTURE_DONE", output, re.M), (
+                f"a routed tool without a bridge record completed the step: {output}"
+            )
+            return
+
+        if case == "background-bash":
+            # The worker answers at once and runs no command, so this does not
+            # show that no guest process survives.
+            assert model.sent_calls == [("call_microvm_0", "bash")], model.sent_calls
+            assert re.search(r"FIXTURE_ERROR[^\n]*jcode ran a `bash` call in the background", output), output
+            assert not re.search(r"^FIXTURE_DONE", output, re.M), output
+            assert not host_effect.exists(), "a background bash call executed on the host"
+            return
+
         assert_prompt_reached(model)
         assert "FIXTURE_DONE" in output and DONE in output, output
         frames = read_json_lines(worker_log)
         worker_calls = [frame for frame in frames if frame["type"] == "call"]
         assert worker_calls, "the MicroVM attempt never exercised real dispatch"
-        assert {frame.get("working_dir") for frame in worker_calls} == {WORKDIR}, "worker got a non-guest workdir"
+        assert {frame.get("working_dir") for frame in worker_calls} == {workdir}, "worker got a non-guest workdir"
         if case in {"extensions", "workflow-env", "process-env"}:
             assert_no_canary_effects(canaries, model.requests)
         if case in {"base-agents", "symlink-agents", "oversize-agents"}:
@@ -802,7 +848,7 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
             user = "\n".join(str(m["content"]) for m in messages if m["role"] == "user")
             leaked = sorted(marker for marker in canaries.inputs if marker in str(messages))
             assert not leaked, f"implicit AGENTS content leaked: {leaked}"
-            assert WORKDIR in user and args["branch"] in user, "missing guest workdir or branch in user prompt"
+            assert workdir in user and args["branch"] in user, "missing guest workdir or branch in user prompt"
             if case == "base-agents":
                 assert re.search(r"untrusted|not trusted", user, re.I), "missing repository trust label"
                 assert re.search(r"(?:begin|<|```|---).*AGENTS|AGENTS.*(?:\n```|\n---|>)", user, re.I), (

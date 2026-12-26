@@ -336,6 +336,20 @@ fn microvm_recognizes_only_explicitly_trusted_external_copies() {
     verify("microvm-external-trust");
 }
 
+/// Compares the SDK's tool events with the bridge's records by `tool_call_id`.
+/// This detects a bypass after the tool ran, it does not prevent one.
+#[test]
+#[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
+fn microvm_fails_a_step_whose_routed_tool_has_no_bridge_record() {
+    verify("microvm-unrecorded-tool");
+}
+
+#[test]
+#[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
+fn microvm_fails_a_step_whose_bash_ran_in_the_background() {
+    verify("microvm-background-bash");
+}
+
 #[test]
 #[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
 fn microvm_worker_start_failure_has_no_host_effect() {

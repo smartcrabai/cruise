@@ -1,7 +1,9 @@
 """Opt-in feasibility test: real pinned host jcode -> Docker Linux exec-worker.
 
-The only simulated component is the model. The test-only stdio connection is
-not Cruise's runtime transport. No checkout or host directory is mounted.
+The only simulated component is the model. Without --runtime, a test-only stdio
+connection reaches the worker. With it, the real `internal microvm-bridge` on the
+host and `internal microvm-guest` in the container carry the same traffic. No
+checkout or host directory is mounted.
 The runner verifies release archives. This driver verifies the host and guest
 launchers and the adjacent .bin for each Linux x86_64 launcher, whether host or guest.
 """
@@ -84,8 +86,10 @@ def cleanup(name):
     run([DOCKER, "rm", "-f", name])
 
 
-def fixture_tar(archive, guest, extra):
+def fixture_tar(archive, guest, extra, guest_runtime=None):
     with tarfile.open(archive, "w") as target:
+        if guest_runtime is not None:
+            target.add(guest_runtime, arcname="cruise-runtime")
         for binary in (guest, guest.with_name(guest.name + ".bin")):
             if binary == guest or guest.name == "jcode-linux-x86_64":
                 target.add(binary, arcname=binary.name)
@@ -101,21 +105,38 @@ def fixture_tar(archive, guest, extra):
 
 
 def launch_script(args, root, archive, blocks, name):
+    worker = (
+        'exec /fixture/cruise-runtime internal microvm-guest --jcode "/fixture/$3" --workdir "$PWD"'
+        if args.runtime else
+        'exec "/fixture/$3" --no-update --no-selfdev server exec-worker --workdir "$PWD"'
+    )
     boot = (
         'dd bs=$1 count=$2 iflag=fullblock status=none | tar --ignore-zeros --no-same-owner -xf - -C /fixture; '
-        'mkdir /fixture/home; cd /fixture/workspace; '
-        'exec "/fixture/$3" --no-update --no-selfdev server exec-worker --workdir "$PWD"'
+        'mkdir -p /fixture/home /fixture/workspace; cd /fixture/workspace; ' + worker
     )
     cmd = [*docker_args(args, name), "sh", "-ec", boot, "sh", str(BLOCK), str(blocks), args.guest.name]
     docker_env = {name: os.environ[name] for name in ("DOCKER_TLS_VERIFY",
                   "DOCKER_CERT_PATH") if name in os.environ}
     docker_cmd = ["env", *(f"{key}={value}" for key, value in docker_env.items()), *cmd]
     script = root / "docker-worker.sh"
+    # With the bridge, "sent" and "received" tap its jcode side. This script
+    # then keeps the tunnel bytes that actually cross into the container.
+    tap = "tunnel-" if args.runtime else ""
     script.write_text('#!/bin/bash\nset -euo pipefail\n'
-                      f'{{ cat {shlex.quote(str(archive))}; tee {shlex.quote(str(root / "sent"))}; }}'
-                      f' | {shlex.join(docker_cmd)} | tee {shlex.quote(str(root / "received"))}\n')
+                      f'{{ cat {shlex.quote(str(archive))}; tee {shlex.quote(str(root / f"{tap}sent"))}; }}'
+                      f' | {shlex.join(docker_cmd)} | tee {shlex.quote(str(root / f"{tap}received"))}\n')
     script.chmod(0o700)
-    return script
+    if not args.runtime:
+        return script
+    bridge = [str(args.runtime), "internal", "microvm-bridge", "--workdir", WORKSPACE, "--", str(script)]
+    outer = root / "bridge-worker.sh"
+    # The bridge replaces the shell, so jcode sees its exit as a disconnect. In a
+    # plain pipeline the first tee would hide that by still waiting for input.
+    outer.write_text('#!/bin/bash\n'
+                     f'exec {shlex.join(bridge)} < <(exec tee {shlex.quote(str(root / "sent"))})'
+                     f' > >(exec tee {shlex.quote(str(root / "received"))})\n')
+    outer.chmod(0o700)
+    return outer
 
 
 def tools(label):
@@ -182,6 +203,20 @@ class ModelServer(ThreadingHTTPServer):
         self.failures = []
         self.effects = {}
 
+    def observe(self, index):
+        """Inspect the live guest before answering the model request at `index`."""
+        if index in (1, len(self.calls)):
+            try:
+                check_process(self.container, "direct" if index == 1 else "batch")
+            except AssertionError as exc:
+                self.failures.append(str(exc))
+        if index == len(self.calls):
+            try:
+                self.effects = guest_files(self.container)
+                check_guest_isolation(self.container, self.host_paths)
+            except AssertionError as exc:
+                self.failures.append(str(exc))
+
 
 class ModelHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -212,28 +247,43 @@ class ModelHandler(BaseHTTPRequestHandler):
         server = self.server
         server.requests.append(request)
         index = sum(message["role"] == "tool" for message in request["messages"])
-        if index in (1, len(server.calls)):
-            label = "direct" if index == 1 else "batch"
-            try:
-                check_process(server.container, label)
-            except AssertionError as exc:
-                server.failures.append(str(exc))
+        server.observe(index)
         if index < len(server.calls):
             name, inputs = server.calls[index]
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": f"guest_{index}", "type": "function",
                      "function": {"name": name, "arguments": json.dumps(inputs)}}]}
             finish = "tool_calls"
         else:
-            try:
-                server.effects = guest_files(server.container)
-                check_guest_isolation(server.container, server.host_paths)
-            except AssertionError as exc:
-                server.failures.append(str(exc))
             delta, finish = {"role": "assistant", "content": DONE}, "stop"
         def chunk(body, reason):
             return "data: " + json.dumps({"id": "guest-fixture", "object": "chat.completion.chunk", "created": 1,
                    "model": MODEL, "choices": [{"index": 0, "delta": body, "finish_reason": reason}]}) + "\n\n"
         self.send_body("text/event-stream", (chunk(delta, None) + chunk({}, finish) + "data: [DONE]\n\n").encode())
+
+
+def host_turn(args, home, host_workspace, launcher, model):
+    """Run one pinned host turn against `model`, then remove its container."""
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "JCODE_HOME": str(home),
+           "JCODE_NO_TELEMETRY": "1", "JCODE_CHECK_UPDATES": "0", "JCODE_TOOLS": TOOLS,
+           HOST_ENV_KEY: HOST_ENV,
+           "JCODE_EXEC_WORKER": shlex.quote(str(launcher)), "JCODE_EXEC_WORKDIR": WORKSPACE}
+    cmd = [str(args.host), "--no-update", "--no-selfdev"]
+    try:
+        thread = threading.Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, output = run([*cmd, "provider", "add", "microvm-local", "--base-url",
+                                  f"http://127.0.0.1:{model.server_port}/v1", "--model", MODEL,
+                                  "--api-key", HOST_KEY, "--set-default"], env=env, cwd=host_workspace)
+            check(status == 0, f"could not configure synthetic provider: {output}")
+            return run([*cmd, "run", "--provider-profile", "microvm-local", "--model", MODEL,
+                        "--json", "Run the isolated guest tool fixture"], timeout=100,
+                       env=env, cwd=host_workspace)
+        finally:
+            model.shutdown()
+            thread.join(timeout=5)
+    finally:
+        cleanup(model.container)
 
 
 def end_to_end(args, root):
@@ -257,32 +307,12 @@ def end_to_end(args, root):
             seed[f"workspace/{file}-{label}.txt"] = data.encode()
     # Only this explicit fixture archive crosses the boundary during startup.
     archive = root / "guest.tar"
-    blocks = fixture_tar(archive, args.guest, seed)
+    blocks = fixture_tar(archive, args.guest, seed, args.guest_runtime)
     no_host_markers("sent boot archive", archive.read_bytes(), host_paths)
     container = f"cruise-guest-{root.name}"
     launcher = launch_script(args, root, archive, blocks, container)
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "JCODE_HOME": str(home),
-           "JCODE_NO_TELEMETRY": "1", "JCODE_CHECK_UPDATES": "0", "JCODE_TOOLS": TOOLS,
-           HOST_ENV_KEY: HOST_ENV,
-           "JCODE_EXEC_WORKER": shlex.quote(str(launcher)), "JCODE_EXEC_WORKDIR": WORKSPACE}
-    cmd = [str(args.host), "--no-update", "--no-selfdev"]
-    try:
-        with ModelServer(calls, container, host_paths) as model:
-            thread = threading.Thread(target=model.serve_forever, daemon=True)
-            thread.start()
-            try:
-                status, output = run([*cmd, "provider", "add", "microvm-local", "--base-url",
-                                      f"http://127.0.0.1:{model.server_port}/v1", "--model", MODEL,
-                                      "--api-key", HOST_KEY, "--set-default"], env=env, cwd=host_workspace)
-                check(status == 0, f"could not configure synthetic provider: {output}")
-                status, output = run([*cmd, "run", "--provider-profile", "microvm-local", "--model", MODEL,
-                                      "--json", "Run the isolated guest tool fixture"], timeout=100,
-                                     env=env, cwd=host_workspace)
-            finally:
-                model.shutdown()
-                thread.join(timeout=5)
-    finally:
-        cleanup(container)
+    with ModelServer(calls, container, host_paths) as model:
+        status, output = host_turn(args, home, host_workspace, launcher, model)
 
     check(status == 0 and DONE in output, f"pinned host did not complete provider turn: {output[:1000]}")
     check(model.requests and model.authorized_calls == len(model.requests),
@@ -296,6 +326,11 @@ def end_to_end(args, root):
     # request. Check the raw frames for its contents, not the requested path.
     no_host_markers("sent worker frames", sent, host_paths)
     no_host_markers("received worker frames", received, host_paths)
+    if args.runtime:
+        for name in ("tunnel-sent", "tunnel-received"):
+            tunnel = (root / name).read_bytes()
+            check(tunnel, f"no bytes were observed in {name}")
+            no_host_markers(name, tunnel, host_paths)
     result_by_id = {frame["id"]: frame for frame in replies if frame["type"] == "result"}
     missing = []
 
@@ -353,6 +388,49 @@ def end_to_end(args, root):
     check(not (missing or model.failures), "pinned-host Docker worker contract:\n  " + "\n  ".join(missing + model.failures))
 
 
+class TimeoutServer(ModelServer):
+    """Inspects the live guest when the timed-out Bash result reaches the model."""
+
+    stopped = False
+
+    def observe(self, index):
+        if index == 1:
+            code, output = run([DOCKER, "exec", "--workdir", WORKSPACE, self.container, "sh", "-ec",
+                                'set -- $(cat timeout-pids); test "$#" -eq 2; '
+                                'for p do if kill -0 "$p" 2>/dev/null; then echo "$p is alive"; exit 1; fi; done; '
+                                'sleep 4; test ! -e timeout-late'])
+            self.stopped = code == 0
+            print(f"timed-out Bash observation: stopped={self.stopped} {output.strip()}")
+
+
+def timeout_quiescence(args, root):
+    """A timed-out Bash call fails, and only after all of its guest work stopped.
+
+    The pinned worker promotes the command to its background and answers first,
+    so the guest agent must stop the work before the model sees the error.
+    """
+    home, host_workspace = root / "home", root / "host-workspace"
+    home.mkdir()
+    host_workspace.mkdir()
+    command = ('sleep 3 & child=$!; printf "%s\\n" "$$" "$child" > timeout-pids; '
+               'wait "$child"; printf late > timeout-late')
+    calls = [("bash", {"command": command, "timeout": 500, "run_in_background": False})]
+    archive = root / "guest.tar"
+    blocks = fixture_tar(archive, args.guest, {"workspace/seed": b"seed"}, args.guest_runtime)
+    container = f"cruise-guest-{root.name}"
+    launcher = launch_script(args, root, archive, blocks, container)
+    with TimeoutServer(calls, container, ()) as model:
+        host_turn(args, home, host_workspace, launcher, model)
+    _, requests = read_frames(root / "sent")
+    check([frame["name"] for frame in requests if frame["type"] == "call"] == ["bash"],
+          "the timed-out Bash call did not reach the bridge exactly once")
+    _, replies = read_frames(root / "received")
+    results = [frame for frame in replies if frame["type"] == "result"]
+    check(model.stopped, "the timed-out Bash call was answered before its guest work stopped")
+    check(results and all(frame.get("error") for frame in results),
+          "the timed-out Bash call was not answered with an error only")
+
+
 def read_frames(path):
     check(path.is_file(), f"worker transport produced no {path.name} transcript")
     raw = path.read_bytes()
@@ -365,7 +443,17 @@ def main():
     parser.add_argument("--guest", required=True, type=lambda path: Path(path).resolve())
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", required=True, choices=["linux/arm64", "linux/amd64"])
+    parser.add_argument("--runtime", type=lambda path: Path(path).resolve(),
+                        help="feature-on cruise-runtime for this host")
+    parser.add_argument("--guest-runtime", type=lambda path: Path(path).resolve(),
+                        help="feature-on Linux cruise-runtime for the container")
     args = parser.parse_args()
+    check(bool(args.runtime) == bool(args.guest_runtime), "--runtime and --guest-runtime go together")
+    for runtime in filter(None, (args.runtime, args.guest_runtime)):
+        check(runtime.is_file() and os.access(runtime, os.X_OK), f"BLOCKED: no executable cruise-runtime at {runtime}")
+    if args.guest_runtime:
+        with args.guest_runtime.open("rb") as binary:
+            check(binary.read(4) == b"\x7fELF", "BLOCKED: --guest-runtime must be a Linux ELF executable")
     check(DOCKER is not None, "BLOCKED: docker not found")
     check(re.search(r"@sha256:[0-9a-f]{64}$", args.image), "Docker image must be pinned by digest")
     guest_arch = {"linux/arm64": "aarch64", "linux/amd64": "x86_64"}[args.platform]
@@ -385,16 +473,18 @@ def main():
         proxies = {name: proxy_url for name in ("httpProxy", "httpsProxy", "ftpProxy", "allProxy")}
         proxies["noProxy"] = f"{PROXY_CREDENTIAL}.invalid"
         (args.docker_config / "config.json").write_text(json.dumps({"proxies": {"default": proxies}}))
-        fixture = root / f"end_to_end-{root.name}"
-        fixture.mkdir()
-        try:
-            end_to_end(args, fixture)
-            print(f"PASS end_to_end: pinned {VERSION}")
-        except (AssertionError, OSError, ValueError) as exc:
-            detail = str(exc).replace(tmp, "<fixture>").replace(str(args.host), "<host-jcode>")
-            detail = detail.replace(str(args.guest), "<linux-jcode>").replace(str(Path.home()), "<home>")
-            print(f"FAIL end_to_end: {detail}", flush=True)
-            return 1
+        for scenario in (end_to_end, timeout_quiescence) if args.runtime else (end_to_end,):
+            name = scenario.__name__
+            fixture = root / f"{name}-{root.name}"
+            fixture.mkdir()
+            try:
+                scenario(args, fixture)
+                print(f"PASS {name}: pinned {VERSION}")
+            except (AssertionError, OSError, ValueError) as exc:
+                detail = str(exc).replace(tmp, "<fixture>").replace(str(args.host), "<host-jcode>")
+                detail = detail.replace(str(args.guest), "<linux-jcode>").replace(str(Path.home()), "<home>")
+                print(f"FAIL {name}: {detail}", flush=True)
+                return 1
     return 0
 
 

@@ -71,6 +71,37 @@ pub(super) fn stop_commands(
         .map_err(|error| format!("could not confirm that its commands stopped: {error}"))
 }
 
+/// Kill everything this process started, and confirm that none survives.
+/// `spare_worker` keeps the direct child `worker` but not its descendants.
+///
+/// On Linux the caller must be a child subreaper, so that every orphan stays
+/// its descendant. Elsewhere an orphan is only found in the worker's process
+/// group. That is enough to test the guest agent, but only Linux can be a guest.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+pub(crate) fn stop_descendants(worker: u32, spare_worker: bool) -> Result<(), String> {
+    let this = std::process::id();
+    let list = || {
+        let mut processes = platform::list_unmarked()?;
+        for process in &mut processes {
+            process.marked =
+                process.parent == this || platform::in_group(process.identity.pid, worker);
+        }
+        Ok(processes)
+    };
+    let stop = || {
+        let runtime: Vec<_> = list()?
+            .iter()
+            .filter(|process| spare_worker && process.identity.pid == worker)
+            .map(|process| process.identity)
+            .collect();
+        if spare_worker && runtime.is_empty() {
+            return Err(std::io::Error::other("the worker already exited"));
+        }
+        unix::stop(&runtime, &[], list, platform::signal)
+    };
+    stop().map_err(|error| format!("could not confirm that guest processes stopped: {error}"))
+}
+
 fn marker(home: &Path) -> OsString {
     let mut marker = OsString::from(JCODE_HOME_ENV);
     marker.push("=");
@@ -237,11 +268,21 @@ mod platform {
     const EXEC_TIMEOUT: Duration = Duration::from_secs(1);
     const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-    /// Live processes. Zombies run nothing and are left to their parent.
+    /// Live processes. A zombie runs nothing and is left to its parent, unless
+    /// only its main thread exited: its other threads then still run.
     pub(super) fn list(marker: &OsStr) -> io::Result<Vec<Process>> {
-        let mut processes = Vec::new();
         // Larger than a usual environment; grown when one is not.
         let mut buffer = vec![0; 128 * 1024];
+        list_marked(|pid| has_environment(pid, marker, &mut buffer))
+    }
+
+    #[cfg(feature = "microvm-experimental")]
+    pub(super) fn list_unmarked() -> io::Result<Vec<Process>> {
+        list_marked(|_| false)
+    }
+
+    fn list_marked(mut marked: impl FnMut(u32) -> bool) -> io::Result<Vec<Process>> {
+        let mut processes = Vec::new();
         for entry in fs::read_dir("/proc")? {
             let Some(pid) = entry?
                 .file_name()
@@ -251,7 +292,7 @@ mod platform {
                 continue;
             };
             if let Some(mut process) = read(pid) {
-                process.marked = has_environment(pid, marker, &mut buffer);
+                process.marked = marked(pid);
                 processes.push(process);
             }
         }
@@ -261,7 +302,16 @@ mod platform {
     fn read(pid: u32) -> Option<Process> {
         let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
         let fields = fields(&stat)?;
-        if matches!(fields.first(), Some(&"Z" | &"X") | None) {
+        let dead = match *fields.first()? {
+            "X" => true,
+            // num_threads, field 20 of proc(5), counts the dead main thread.
+            "Z" => {
+                !cfg!(feature = "microvm-experimental")
+                    || matches!(fields.get(17), Some(&"0" | &"1"))
+            }
+            _ => false,
+        };
+        if dead {
             return None;
         }
         Some(Process {
@@ -335,8 +385,14 @@ mod platform {
         super::unix::stop(runtime, known, || list(marker), signal)
     }
 
+    /// The subreaper's process tree is complete without groups.
+    #[cfg(feature = "microvm-experimental")]
+    pub(super) fn in_group(_pid: u32, _group: u32) -> bool {
+        false
+    }
+
     /// Signal exactly this process. A process that is already gone is stopped.
-    fn signal(identity: Identity, signal: i32) -> io::Result<()> {
+    pub(super) fn signal(identity: Identity, signal: i32) -> io::Result<()> {
         let pid = i32::try_from(identity.pid).map_err(io::Error::other)?;
         // SAFETY: pidfd_open takes a pid and flags and returns an owned fd.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -419,9 +475,23 @@ mod platform {
         system().map(|system| processes(&system, marker))
     }
 
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    pub(super) fn list_unmarked() -> io::Result<Vec<Process>> {
+        list(OsStr::new(""))
+    }
+
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    pub(super) fn in_group(pid: u32, group: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: getpgid only reads the process table.
+        u32::try_from(unsafe { libc::getpgid(pid) }) == Ok(group)
+    }
+
     #[cfg(unix)]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
-        super::unix::stop(runtime, known, || list(marker), send)
+        super::unix::stop(runtime, known, || list(marker), signal)
     }
 
     #[cfg(unix)]
@@ -437,7 +507,7 @@ mod platform {
     }
 
     #[cfg(unix)]
-    fn send(identity: Identity, signal: i32) -> io::Result<()> {
+    pub(super) fn signal(identity: Identity, signal: i32) -> io::Result<()> {
         // Only this process: a full listing per signal is slow and can fail
         // between stopping a process and killing it.
         if start_time(identity.pid)? != Some(identity.start) {

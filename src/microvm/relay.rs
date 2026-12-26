@@ -1,5 +1,6 @@
 //! One host-side relay per task. The guest gets only the request/response stream.
 
+#[cfg(test)]
 #[path = "relay_tests.rs"]
 mod tests;
 
@@ -21,11 +22,11 @@ use std::{
 };
 
 // JSON can use six input bytes for one decoded byte, even in header values.
-const MAX_FRAME: usize = 6 * REQUEST_BUDGET + 4096;
+pub(super) const MAX_FRAME: usize = 6 * REQUEST_BUDGET + 4096;
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 #[derive(clap::Parser, Debug)]
-struct Args {
+pub struct Args {
     #[arg(long, value_enum)]
     mode: Option<Mode>,
     #[arg(long)]
@@ -77,7 +78,7 @@ impl Reply {
     }
 }
 
-fn run(args: Args, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+pub(super) fn run(args: Args, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let allow = args
         .allow
         .into_iter()

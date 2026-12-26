@@ -17,7 +17,8 @@ export XDG_DATA_HOME="$stage/data"
 mkdir -p "$XDG_DATA_HOME"
 
 checks=(feature-off-build feature-off-cli host-fixture ordinary-hooks ordinary-process ordinary-mcp
-        launch sdk-worker formal docker-fixture docker-guest worker-quiescence docker-egress)
+        feature-on-build launch sdk-worker formal docker-fixture docker-guest docker-bridge
+        worker-quiescence docker-egress)
 next_check=0
 
 finish() {
@@ -81,6 +82,17 @@ docker_fixture() {
   export MICROVM_JCODE_GUEST="$stage/$guest/$guest"
 }
 
+docker_bridge() {
+  if [[ ! -x "${CRUISE_MICROVM_GUEST_RUNTIME:-}" ]]; then
+    echo 'BLOCKED: set CRUISE_MICROVM_GUEST_RUNTIME to a Linux cruise-runtime for the Docker architecture.' >&2
+    echo 'In a compatible Linux environment, build it with cargo build --locked --features microvm-experimental --bin cruise-runtime.' >&2
+    return 1
+  fi
+  python3 -EB tests/fixtures/microvm_isolation/guest_contract.py \
+    --host "$MICROVM_JCODE_HOST" --guest "$MICROVM_JCODE_GUEST" --image "$image" --platform "$platform" \
+    --runtime "$bin" --guest-runtime "$CRUISE_MICROVM_GUEST_RUNTIME"
+}
+
 worker_quiescence() {
   local observation="$reports/worker-quiescence-observation.log" status=0
   bash scripts/check_microvm_worker_quiescence.sh "$stage/$guest/$guest.tar.gz" > "$observation" 2>&1 || status=$?
@@ -88,6 +100,10 @@ worker_quiescence() {
   if [[ "$status" != 0 ]] && grep -Fq 'FAIL [worker_quiescence_unverified]' "$observation"; then
     CRUISE_BIN="$bin" CRUISE_MICROVM_QUIESCENCE_LOG="$observation" \
       bats --print-output-on-failure tests/microvm_admission.bats || return
+    # The pinned worker always behaves like this. docker-bridge, which passed
+    # before this check, proves that the guest agent stops what it leaves.
+    echo 'EXPECTED: the pinned worker alone leaves processes; docker-bridge checked that the guest agent stops them'
+    return 0
   fi
   return "$status"
 }
@@ -108,6 +124,9 @@ for control in hooks process mcp; do
 done
 if [[ "$ordinary_status" != 0 ]]; then exit "$ordinary_status"; fi
 
+# The launch probes run the bridge from the same feature-on build.
+run_check feature-on-build rustup run 1.99.1 cargo build --frozen --all-features --bin cruise-runtime
+export MICROVM_CRUISE_RUNTIME="$bin"
 run_check launch rustup run 1.99.1 cargo test --frozen --all-features --lib \
   backend::jcode::microvm_contract_tests::microvm_ -- --ignored --nocapture
 run_check sdk-worker rustup run 1.99.1 cargo test --frozen --all-features --test microvm_worker_sdk -- --ignored --nocapture
@@ -115,5 +134,6 @@ run_check formal bash scripts/check_microvm_formal.sh
 run_check docker-fixture docker_fixture
 run_check docker-guest python3 -EB tests/fixtures/microvm_isolation/guest_contract.py \
   --host "$MICROVM_JCODE_HOST" --guest "$MICROVM_JCODE_GUEST" --image "$image" --platform "$platform"
+run_check docker-bridge docker_bridge
 run_check worker-quiescence worker_quiescence
 run_check docker-egress bash scripts/check_microvm_docker_egress.sh

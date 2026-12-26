@@ -10,6 +10,8 @@
 /// worker returned `timeout_promoted: true` and wrote a canary after its deadline
 /// while the worker stayed alive. Neither a completed tool reply nor an input
 /// timeout cap proves that all guest work has stopped before step completion.
+/// The guest agent stops that work before it passes on a reply, but this command
+/// starts no agent, so it still refuses.
 /// Do not replace this denial with a host fallback or a different worker.
 pub(crate) fn reject_launch() -> ! {
     eprintln!(concat!(

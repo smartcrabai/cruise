@@ -1,0 +1,425 @@
+//! What may cross the tool channel, in the terms of the pinned jcode v1.11.7
+//! `exec-worker` protocol. The guest is not trusted: everything it sends is
+//! checked here before jcode sees it.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+
+pub(crate) const WORKSPACE_TOOLS: &[&str] =
+    &["bash", "read", "write", "edit", "apply_patch", "agentgrep"];
+
+/// The pinned worker promotes a longer command to its background.
+const MAX_BASH_MS: u64 = 600_000;
+/// The pinned worker's own default.
+const DEFAULT_BASH_MS: u64 = 120_000;
+
+const IMAGE_TYPES: &[(&str, &[u8])] = &[
+    ("image/png", b"\x89PNG\r\n\x1a\n"),
+    ("image/jpeg", b"\xff\xd8\xff"),
+    ("image/gif", b"GIF8"),
+    ("image/webp", b"RIFF"),
+];
+const MAX_IMAGES: usize = 16;
+/// The pinned `read` tool attaches images up to this size.
+const MAX_IMAGE: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_TOTAL: usize = 32 * 1024 * 1024;
+
+const MAX_OUTPUT: usize = 1024 * 1024;
+const MAX_LABEL: usize = 4096;
+const TRUNCATED: &str = "\n[truncated by cruise]";
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Request {
+    Call {
+        id: u64,
+        name: String,
+        input: Value,
+        session_id: String,
+        message_id: String,
+        tool_call_id: String,
+        working_dir: Option<String>,
+    },
+    Cancel {
+        id: u64,
+    },
+    ProbeEnv {
+        id: u64,
+        working_dir: Option<String>,
+    },
+}
+
+impl Request {
+    /// Confine the request to the guest, or say why it cannot be sent there.
+    pub(super) fn confine(&mut self, guest_dir: &str) -> Result<(), &'static str> {
+        match self {
+            Self::Call {
+                name,
+                input,
+                working_dir,
+                ..
+            } => {
+                if !WORKSPACE_TOOLS.contains(&name.as_str()) {
+                    return Err("this tool is not available in the microVM");
+                }
+                if name == "bash" {
+                    limit_bash(input)?;
+                }
+                *working_dir = Some(guest_dir.to_owned());
+            }
+            Self::ProbeEnv { working_dir, .. } => *working_dir = Some(guest_dir.to_owned()),
+            Self::Cancel { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+fn limit_bash(input: &mut Value) -> Result<(), &'static str> {
+    let input = input
+        .as_object_mut()
+        .ok_or("bash arguments must be an object")?;
+    let timeout = match input.get("timeout") {
+        None | Some(Value::Null) => DEFAULT_BASH_MS,
+        Some(value) => value
+            .as_u64()
+            .ok_or("bash timeout must be a whole number of milliseconds")?
+            .clamp(1, MAX_BASH_MS),
+    };
+    input.insert("timeout".into(), timeout.into());
+    // The pinned host clears this flag and runs the call in the background
+    // itself, so `ToolCalls` detects that request.
+    input.insert("run_in_background".into(), false.into());
+    Ok(())
+}
+
+/// An error answer of the kind jcode expects for `request`.
+pub(super) fn refusal(request: &Value, id: u64, reason: &str) -> Value {
+    let error = format!("cruise microVM bridge: {reason}");
+    match request["type"].as_str() {
+        Some("run_hook") => json!({"type": "hook_result", "id": id, "outcome": {
+            "exit_code": 1, "stdout": "", "stderr": error, "timed_out": false,
+        }}),
+        Some("infer") => json!({"type": "infer_end", "id": id, "error": error}),
+        _ => json!({"type": "result", "id": id, "output": "", "error": error}),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Reply {
+    OutputChunk {
+        id: u64,
+        stream: Stream,
+        data: String,
+    },
+    Result {
+        id: u64,
+        output: String,
+        title: Option<String>,
+        metadata: Option<Value>,
+        #[serde(default)]
+        images: Vec<Image>,
+        error: Option<String>,
+    },
+    EnvInfo {
+        id: u64,
+        info: EnvInfo,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Image {
+    media_type: String,
+    data: String,
+    label: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EnvInfo {
+    os: String,
+    arch: String,
+    hostname: Option<String>,
+    working_dir: Option<String>,
+    git_branch: Option<String>,
+}
+
+impl Reply {
+    /// Parse a guest message. Errors never quote it.
+    pub(super) fn parse(payload: &[u8]) -> Result<Self, &'static str> {
+        serde_json::from_slice(payload).map_err(|_| "the guest sent an unsupported message")
+    }
+
+    /// Bound and clean everything that came from the guest.
+    pub(super) fn sanitize(&mut self) -> Result<(), &'static str> {
+        match self {
+            Self::OutputChunk { data, .. } => clean(data, MAX_OUTPUT),
+            Self::Result {
+                output,
+                title,
+                metadata,
+                images,
+                error,
+                ..
+            } => {
+                check_images(images)?;
+                clean(output, MAX_OUTPUT);
+                if let Some(text) = title {
+                    clean(text, MAX_LABEL);
+                }
+                if let Some(text) = error {
+                    clean(text, MAX_OUTPUT);
+                }
+                // The guest agent killed what the worker calls a background task.
+                if metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata["timeout_promoted"] == true)
+                {
+                    *error = Some(
+                        "the command timed out, and every process it started was stopped".into(),
+                    );
+                }
+                // The rest can name host paths, and nothing on the host needs it.
+                let diff = match metadata.take() {
+                    Some(Value::Object(mut fields)) => fields.remove("diff"),
+                    _ => None,
+                };
+                if let Some(Value::String(mut diff)) = diff {
+                    clean(&mut diff, MAX_OUTPUT);
+                    *metadata = Some(json!({"diff": diff}));
+                }
+            }
+            Self::EnvInfo { info, .. } => {
+                for text in [&mut info.os, &mut info.arch]
+                    .into_iter()
+                    .chain(&mut info.hostname)
+                    .chain(&mut info.working_dir)
+                    .chain(&mut info.git_branch)
+                {
+                    clean(text, MAX_LABEL);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_images(images: &mut [Image]) -> Result<(), &'static str> {
+    if images.len() > MAX_IMAGES {
+        return Err("the guest sent too many images");
+    }
+    let mut total = 0;
+    for image in images {
+        let Some((_, signature)) = IMAGE_TYPES
+            .iter()
+            .find(|(media_type, _)| *media_type == image.media_type)
+        else {
+            return Err("the guest sent an image of an unsupported type");
+        };
+        let data = STANDARD
+            .decode(&image.data)
+            .map_err(|_| "the guest sent an image that is not valid base64")?;
+        if !data.starts_with(signature) {
+            return Err("the guest sent an image that does not match its type");
+        }
+        total += data.len();
+        if data.len() > MAX_IMAGE || total > MAX_IMAGE_TOTAL {
+            return Err("the guest sent images above the size limit");
+        }
+        if let Some(label) = &mut image.label {
+            clean(label, MAX_LABEL);
+        }
+    }
+    Ok(())
+}
+
+fn clean(text: &mut String, limit: usize) {
+    if let Cow::Owned(plain) = strip_controls(text) {
+        *text = plain;
+    }
+    if text.len() > limit {
+        text.truncate(text.floor_char_boundary(limit - TRUNCATED.len()));
+        text.push_str(TRUNCATED);
+    }
+}
+
+/// Remove terminal control sequences and every control character except
+/// newline, tab and carriage return.
+pub(super) fn strip_controls(text: &str) -> Cow<'_, str> {
+    let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\t' | '\r');
+    if text.chars().all(kept) {
+        return Cow::Borrowed(text);
+    }
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    // Without a terminator left, a string sequence loses only its introducer.
+    // Remembering that also keeps this linear.
+    let mut terminated = true;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if kept(c) {
+            plain.push(c);
+            continue;
+        }
+        let introducer = if c == '\u{1b}' {
+            let next = rest.chars().next();
+            match next {
+                // The seven-bit spelling of a C1 control.
+                Some('@'..='_') => {
+                    rest = &rest[1..];
+                    next.and_then(|next| char::from_u32(u32::from(next) + 0x40))
+                }
+                Some(' '..='~') => {
+                    // Intermediates, then one final character.
+                    rest = rest.trim_start_matches(|c| matches!(c, ' '..='/'));
+                    rest = rest
+                        .strip_prefix(|c| matches!(c, '0'..='~'))
+                        .unwrap_or(rest);
+                    None
+                }
+                _ => None,
+            }
+        } else {
+            Some(c)
+        };
+        match introducer {
+            // CSI: parameters and intermediates, then one final character.
+            Some('\u{9b}') => {
+                rest = rest.trim_start_matches(|c| matches!(c, ' '..='?'));
+                rest = rest
+                    .strip_prefix(|c| matches!(c, '@'..='~'))
+                    .unwrap_or(rest);
+            }
+            // DCS, SOS, OSC, PM and APC: everything up to BEL or ST.
+            Some('\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') if terminated => {
+                let end = rest.char_indices().find_map(|(at, c)| match c {
+                    '\u{7}' | '\u{9c}' => Some(at + c.len_utf8()),
+                    '\u{1b}' if rest[at + 1..].starts_with('\\') => Some(at + 2),
+                    _ => None,
+                });
+                match end {
+                    Some(end) => rest = &rest[end..],
+                    None => terminated = false,
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_sequences_are_removed_without_eating_plain_text() {
+        for (raw, plain) in [
+            ("plain\r\n\ttext é", "plain\r\n\ttext é"),
+            ("a\u{1b}[1;31mb\u{1b}[0mc", "abc"),
+            ("a\u{9b}31mb", "ab"),
+            ("a\u{1b}]8;;https://x.invalid\u{1b}\\b", "ab"),
+            ("a\u{1b}Pq#0\u{9c}b\u{9d}0;t\u{7}c", "abc"),
+            ("a\u{1b}(Bb\u{1b}cc\u{1b}7d", "abcd"),
+            ("a\u{8}\u{7f}\u{0}b", "ab"),
+            ("a\u{1b}]no end", "ano end"),
+            ("a\u{1b}[31é", "aé"),
+            ("a\u{1b}", "a"),
+        ] {
+            assert_eq!(strip_controls(raw), plain, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn many_string_sequences_stay_linear() {
+        for unit in ["\u{1b}]", "\u{1b}]\u{1b}\\"] {
+            assert_eq!(strip_controls(&unit.repeat(1024 * 1024)), "");
+        }
+    }
+
+    #[test]
+    fn long_text_is_cut_at_a_character_boundary() {
+        let mut text = "é".repeat(MAX_LABEL);
+        clean(&mut text, MAX_LABEL);
+        assert!(text.len() <= MAX_LABEL && text.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn bash_limits_replace_missing_and_excessive_values() {
+        for (input, expected) in [
+            (json!({}), Ok(DEFAULT_BASH_MS)),
+            (json!({"timeout": null}), Ok(DEFAULT_BASH_MS)),
+            (json!({"timeout": 0}), Ok(1)),
+            (json!({"timeout": u64::MAX}), Ok(MAX_BASH_MS)),
+            (json!({"timeout": "3600000"}), Err(())),
+            (json!({"timeout": -1}), Err(())),
+            (json!([]), Err(())),
+        ] {
+            let mut limited = input.clone();
+            let outcome = limit_bash(&mut limited).map_err(|_| ());
+            assert_eq!(outcome.is_ok(), expected.is_ok(), "{input}");
+            if let Ok(timeout) = expected {
+                assert_eq!(limited["timeout"], timeout);
+                assert_eq!(limited["run_in_background"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_must_match_its_declared_type() {
+        let data = STANDARD.encode("<svg/>");
+        let mut images = [Image {
+            media_type: "image/png".into(),
+            data,
+            label: None,
+        }];
+        assert!(check_images(&mut images).is_err());
+    }
+
+    fn sanitized(raw: &Value) -> Value {
+        let mut reply =
+            Reply::parse(raw.to_string().as_bytes()).unwrap_or_else(|error| panic!("{error}"));
+        reply.sanitize().unwrap_or_else(|error| panic!("{error}"));
+        serde_json::to_value(reply).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn a_promoted_timeout_becomes_an_error() {
+        let reply = sanitized(&json!({
+            "type": "result", "id": 1, "output": "continuing in background",
+            "metadata": {"timeout_promoted": true, "output_file": "/host/file"},
+        }));
+        assert!(
+            reply["error"].is_string() && reply["metadata"].is_null(),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn only_a_clean_diff_is_left_of_the_metadata() {
+        for (metadata, expected) in [
+            (
+                json!({"diff": "-a\u{1b}[31m\n+b\n", "file_path": "/host/file"}),
+                json!({"diff": "-a\n+b\n"}),
+            ),
+            (json!({"diff": ["/host/file"]}), Value::Null),
+            (json!("/host/file"), Value::Null),
+            (json!(["/host/file"]), Value::Null),
+        ] {
+            let reply = sanitized(&json!({
+                "type": "result", "id": 1, "output": "", "metadata": metadata,
+            }));
+            assert_eq!(reply["metadata"], expected);
+        }
+    }
+}
