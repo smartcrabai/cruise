@@ -111,7 +111,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 pulldown-cmark = { version = "0.13", default-features = false, features = [
   "html",
 ] }
-reedline = "0.53"
+reedline = "0.54"
 reqwest = { version = "=0.13.5", default-features = false, features = [
   "rustls",
   "json",
@@ -147,7 +147,7 @@ xz2 = { version = "0.1", features = ["static"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-notify-rust = "=4.19.0"
+notify-rust = "=4.19.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -166,7 +166,7 @@ windows-sys = { version = "0.101.0", features = [
 [dev-dependencies]
 anyhow = "1.0"
 cucumber = "=0.23.0"
-jsonschema = { version = "=0.65.0", default-features = false }
+jsonschema = { version = "=0.67.0", default-features = false }
 opentelemetry-proto = { version = "=0.33.1", features = [
   "gen-tonic-messages",
   "trace",

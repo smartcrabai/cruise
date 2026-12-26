@@ -42,7 +42,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Provider installation Quint, Alloy and production Gherkin specifications
@@ -70,7 +70,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
       - name: Quint instruction inbox protocol
         run: bash scripts/check_instruction_inbox_specs.sh
       - name: Alloy instruction inbox protocol
@@ -102,7 +102,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Local merge Quint, Alloy and production Gherkin
@@ -131,7 +131,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Plan revision Quint, Alloy and production Gherkin
@@ -160,7 +160,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Subagent Quint, Alloy receipts and production Gherkin
@@ -190,7 +190,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
       - name: Advisor Quint, Alloy receipts, production Gherkin and CLI regressions
         run: bash scripts/check_advisor_specs.sh
       - name: Upload advisor specification evidence
@@ -216,7 +216,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Tool restrictions Quint, Alloy receipts and production Gherkin
@@ -246,7 +246,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Auth preflight Quint, Alloy receipts and production Gherkin
@@ -281,7 +281,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
       - name: Directory trust Quint model and entry-point tests
         run: bash scripts/check_trust_specs.sh
@@ -309,7 +309,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Auto-requeue formal models and production behavior
@@ -338,7 +338,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Execution and skip-selection Quint, Alloy receipts and production Gherkin
@@ -380,7 +380,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: Quint, Alloy and executable plan verification scenarios
@@ -408,7 +408,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
       - name: PR review fix Quint, Alloy and production Gherkin
         run: bash scripts/check_pr_review_fix_specs.sh
       - name: Upload specification evidence
@@ -434,7 +434,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
       - name: Continuation model and worker tests
         run: bash scripts/check_continue_run_specs.sh
@@ -462,7 +462,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
 
       - name: SDK-qualified models, Alloy receipts and production Gherkin
@@ -491,7 +491,7 @@ jobs:
       - name: Install pinned Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
 
       - name: Checkpoint and quality-gate Quint, Alloy and production BDD contracts
         run: bash scripts/check_formal.sh
@@ -528,7 +528,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install taplo
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
           tool: taplo-cli
 
@@ -580,9 +580,9 @@ jobs:
         run: rustup toolchain install
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -645,9 +645,9 @@ jobs:
 
       - name: Install cargo-nextest
         if: matrix.check == 'test-windows'
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
