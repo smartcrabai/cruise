@@ -939,6 +939,12 @@ exec "$real_git" ${git_prefix[@]+"${git_prefix[@]}"} "$subcommand" "$@"
 
     #[tokio::test(flavor = "current_thread")]
     async fn pr_review_fix_bdd() {
+        // The workflows run in this process, so they would write to the developer's directories.
+        let dirs = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            // SAFETY: the only test of this binary, on a current-thread runtime, before any spawn.
+            unsafe { std::env::set_var(name, dirs.path()) };
+        }
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/features/pr_review_fix.feature"

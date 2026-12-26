@@ -825,7 +825,11 @@ fn application_graph_entry_point_and_manager_load_the_same_file_reference() {
 
 #[test]
 fn editing_without_a_config_selection_preserves_snapshot_and_reports_no_config_change() {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let _xdg_state = EnvGuard::set("XDG_STATE_HOME", temp.path().join("xdg-state").as_os_str());
     let manager = SessionManager::new(temp.path().join("data"));
     let id = "20260921060001";
     let base_dir = temp.path().join("removed-clone");
@@ -866,6 +870,7 @@ fn explicit_empty_config_selection_reselects_auto_file_instead_of_creating_a_bui
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
     let _xdg_config = EnvGuard::set("XDG_CONFIG_HOME", temp.path().join("config").as_os_str());
+    let _xdg_state = EnvGuard::set("XDG_STATE_HOME", temp.path().join("xdg-state").as_os_str());
     let manager = SessionManager::new(temp.path().join("data"));
     let id = "20260921070001";
     let base_dir = temp.path().join("repo");

@@ -86,6 +86,7 @@ mod contracts {
                 );
                 std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
                 std::env::set_var("XDG_DATA_HOME", root.join("data"));
+                std::env::set_var("XDG_STATE_HOME", root.join("state"));
                 for key in ["CRUISE_MODEL", "CRUISE_PLAN_MODEL", "CRUISE_SDK"] {
                     std::env::remove_var(key);
                 }
