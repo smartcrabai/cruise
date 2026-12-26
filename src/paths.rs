@@ -43,20 +43,22 @@ pub fn state_dir() -> Result<PathBuf> {
 
 fn xdg_or_home(xdg_var: &str, home_base: &[&str]) -> Result<PathBuf> {
     let path = resolve(xdg_var, home_base)?;
-    // A test that reaches the developer's own directories can change live sessions and Goals.
     #[cfg(test)]
-    assert!(
-        is_temporary(&path),
-        "test uses {} outside the temporary directory; isolate HOME and {xdg_var}",
-        path.display()
-    );
+    let path = sandboxed(xdg_var, path);
     Ok(path)
 }
 
+/// A unit test that reaches the developer's own directories can change live sessions and Goals,
+/// so anything outside the temporary directory is replaced by a directory of this process.
 #[cfg(test)]
-fn is_temporary(path: &std::path::Path) -> bool {
+fn sandboxed(xdg_var: &str, path: PathBuf) -> PathBuf {
     let temp = std::env::temp_dir();
-    path.starts_with(&temp) || temp.canonicalize().is_ok_and(|temp| path.starts_with(temp))
+    if path.starts_with(&temp) || temp.canonicalize().is_ok_and(|temp| path.starts_with(temp)) {
+        return path;
+    }
+    temp.join(format!("cruise-test-{}", std::process::id()))
+        .join(xdg_var)
+        .join("cruise")
 }
 
 fn resolve(xdg_var: &str, home_base: &[&str]) -> Result<PathBuf> {
@@ -97,11 +99,11 @@ mod tests {
     use crate::test_support::{EnvGuard, lock_process, set_fake_home};
 
     #[test]
-    #[should_panic(expected = "outside the temporary directory")]
     fn a_test_cannot_reach_directories_outside_the_temporary_one() {
         let _lock = lock_process();
         let _data = EnvGuard::set("XDG_DATA_HOME", env!("CARGO_MANIFEST_DIR"));
-        let _ = data_dir();
+        let data = data_dir().unwrap_or_else(|e| panic!("{e}"));
+        assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
     }
 
     // -- Windows defaults -----------------------------------------------------

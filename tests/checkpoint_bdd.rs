@@ -733,6 +733,12 @@ mod contracts {
 #[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // The workflows run in this process, so they would write to the developer's directories.
+    let dirs = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        // SAFETY: on a current-thread runtime, before any spawn.
+        unsafe { std::env::set_var(name, dirs.path()) };
+    }
     contracts::main().await;
 }
 
