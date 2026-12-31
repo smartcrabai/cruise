@@ -68,7 +68,6 @@ fn source_repo(root: &Path) -> PathBuf {
     fs::remove_file(repo.join("old.txt")).unwrap();
     write(&repo.join("a.txt"), "alpha\n");
     write(&repo.join("dir/b.txt"), "beta\n");
-    std::os::unix::fs::symlink("../a.txt", repo.join("dir/link")).unwrap();
     git(&repo, &["add", "-A"]);
     git(
         &repo,
@@ -310,7 +309,7 @@ fn malicious_trees_are_rejected_with_the_specific_rule() {
         &'static [&'static str],
     );
     let cases: &[Case] = &[
-        ("sub", "160000", None, &["submodules are not supported"]),
+        ("sub", "160000", None, &["gitlinks differ from the base"]),
         (".git/config", "100644", Some(b"x"), FSCK_OR_PATH),
         (
             "hooks/.GIT/post-checkout",
@@ -325,37 +324,37 @@ fn malicious_trees_are_rejected_with_the_specific_rule() {
             "ln",
             "120000",
             Some(b"/etc/passwd"),
-            &["points outside the repository"],
+            &["symbolic links differ from the base"],
         ),
         (
             "dir/ln",
             "120000",
             Some(b"../../outside"),
-            &["points outside the repository"],
+            &["symbolic links differ from the base"],
         ),
         (
             "ln",
             "120000",
             Some(b".."),
-            &["points outside the repository"],
+            &["symbolic links differ from the base"],
         ),
         (
             "ln",
             "120000",
             Some(b".git/config"),
-            &[".git paths are not allowed"],
+            &["symbolic links differ from the base"],
         ),
         (
             "ln",
             "120000",
             Some(b"dir/../../escape"),
-            &["points outside the repository"],
+            &["symbolic links differ from the base"],
         ),
         (
             ".gitmodules",
             "120000",
             Some(b"a.txt"),
-            &["symbolic link .gitmodules", "not self-contained"],
+            &["symbolic links differ from the base", "not self-contained"],
         ),
     ];
     for (path, mode, content, expected) in cases {
@@ -374,9 +373,9 @@ fn malicious_trees_are_rejected_with_the_specific_rule() {
 }
 
 #[test]
-fn in_tree_symlink_to_a_sibling_is_accepted() {
+fn unchanged_base_symlink_is_accepted() {
     let root = TempDir::new().unwrap();
-    let repo = source_repo(root.path());
+    let repo = repository_with_base_links(root.path(), &[("dir/link", "../a.txt")]);
     let base = pin_base(&repo).unwrap();
     let guest = guest_dir(root.path());
     unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
@@ -849,7 +848,10 @@ fn retargeting_an_unchanged_link_through_a_new_link_is_refused() {
     std::os::unix::fs::symlink(".", guest.join("a")).unwrap();
     let export = export_workspace(&guest, &base).unwrap();
     let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
-    assert!(error.contains("points outside the repository"), "{error}");
+    assert!(
+        error.contains("symbolic links differ from the base"),
+        "{error}"
+    );
     assert!(!ref_exists(&repo));
 }
 
@@ -866,7 +868,7 @@ fn new_link_reaching_an_unchanged_escape_through_a_changed_link_is_refused() {
     let export = export_workspace(&guest, &base).unwrap();
     let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
     assert!(
-        error.contains("passes through an unchanged link or submodule"),
+        error.contains("symbolic links differ from the base"),
         "{error}"
     );
     assert!(!ref_exists(&repo));
@@ -883,12 +885,15 @@ fn unchanged_link_reaching_outside_through_a_transitive_change_is_refused() {
     std::os::unix::fs::symlink(".", guest.join("r")).unwrap();
     let export = export_workspace(&guest, &base).unwrap();
     let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
-    assert!(error.contains("points outside the repository"), "{error}");
+    assert!(
+        error.contains("symbolic links differ from the base"),
+        "{error}"
+    );
     assert!(!ref_exists(&repo));
 }
 
 #[test]
-fn non_leading_dotdot_through_a_real_directory_stays_accepted() {
+fn new_symlink_inside_the_tree_is_refused() {
     let root = TempDir::new().unwrap();
     let repo = source_repo(root.path());
     let base = pin_base(&repo).unwrap();
@@ -898,11 +903,12 @@ fn non_leading_dotdot_through_a_real_directory_stays_accepted() {
     std::os::unix::fs::symlink("lib/real", guest.join("alias")).unwrap();
     std::os::unix::fs::symlink("alias/../lib/real/x.txt", guest.join("y")).unwrap();
     let export = export_workspace(&guest, &base).unwrap();
-    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
     assert!(
-        matches!(outcome, ImportOutcome::Imported { .. }),
-        "{outcome:?}"
+        error.contains("symbolic links differ from the base"),
+        "{error}"
     );
+    assert!(!ref_exists(&repo));
 }
 
 #[test]
@@ -917,14 +923,14 @@ fn new_link_through_an_unchanged_link_or_submodule_is_refused() {
         let export = export_workspace(&guest, &base).unwrap();
         let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
         assert!(
-            error.contains("passes through an unchanged link or submodule"),
+            error.contains("symbolic links differ from the base"),
             "{target}: {error}"
         );
     }
 }
 
 #[test]
-fn chains_of_new_links_are_accepted() {
+fn new_link_chains_are_refused() {
     let root = TempDir::new().unwrap();
     let repo = source_repo(root.path());
     let base = pin_base(&repo).unwrap();
@@ -937,11 +943,12 @@ fn chains_of_new_links_are_accepted() {
     std::os::unix::fs::symlink("libx.so.1.2", guest.join("libx.so.1")).unwrap();
     std::os::unix::fs::symlink("libx.so.1", guest.join("libx.so")).unwrap();
     let export = export_workspace(&guest, &base).unwrap();
-    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
     assert!(
-        matches!(outcome, ImportOutcome::Imported { .. }),
-        "{outcome:?}"
+        error.contains("symbolic links differ from the base"),
+        "{error}"
     );
+    assert!(!ref_exists(&repo));
 }
 
 #[test]
@@ -973,7 +980,7 @@ fn sha256_repository_round_trips() {
 }
 
 #[test]
-fn case_alias_climb_is_refused_by_resolution() {
+fn case_alias_climb_is_refused_by_the_exact_link_set() {
     let root = TempDir::new().unwrap();
     let repo = source_repo(root.path());
     let base = pin_base(&repo).unwrap();
@@ -989,20 +996,10 @@ fn case_alias_climb_is_refused_by_resolution() {
     let tree_hex = to_hex(&tree);
     let pack = pack_of_tree(&scratch, &tree);
     let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
-    assert!(error.contains("points outside the repository"), "{error}");
-}
-
-#[test]
-fn dot_git_spelled_through_an_ignorable_code_point_in_a_link_is_refused() {
-    let root = TempDir::new().unwrap();
-    let (_, _, result) = import_malicious(
-        root.path(),
-        "ln",
-        "120000",
-        Some(".g\u{200c}it/config".as_bytes()),
+    assert!(
+        error.contains("symbolic links differ from the base"),
+        "{error}"
     );
-    let error = error_text(result);
-    assert!(error.contains(".git paths are not allowed"), "{error}");
 }
 
 #[test]
@@ -1125,6 +1122,94 @@ fn colliding_case_variants_are_refused() {
     let pack = pack_of_tree(&scratch, &tree);
     let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
     assert!(error.contains("collide case-insensitively"), "{error}");
+}
+
+#[test]
+fn retargeted_base_link_is_refused_and_named() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("up", "a/../b")]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    fs::remove_file(guest.join("up")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", guest.join("up")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(
+        error.contains("symbolic links differ from the base: up"),
+        "{error}"
+    );
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn removed_base_link_is_refused_and_named() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("ext", "../../etc")]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    fs::remove_file(guest.join("ext")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(
+        error.contains("symbolic links differ from the base: ext"),
+        "{error}"
+    );
+}
+
+#[test]
+fn new_entry_colliding_with_a_base_link_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("ext", "../../etc")]);
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let link = blob(&scratch, b"../../etc");
+    let x = blob(&scratch, b"x\n");
+    let dir = tree_of(&scratch, &[("100644", "x", x)]);
+    let tree = tree_of(&scratch, &[("120000", "ext", link), ("40000", "EXT", dir)]);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(
+        error.contains("collides with a base symbolic link"),
+        "{error}"
+    );
+}
+
+#[test]
+fn non_ascii_name_is_refused_beside_a_non_ascii_base_link() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("caf\u{e9}", "a.txt")]);
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let link = blob(&scratch, b"a.txt");
+    let x = blob(&scratch, b"x\n");
+    let tree = tree_of(
+        &scratch,
+        &[
+            ("120000", "caf\u{e9}", link),
+            ("100644", "na\u{ef}ve.txt", x),
+        ],
+    );
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("non-ASCII"), "{error}");
+}
+
+#[test]
+fn name_folding_to_nothing_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let x = blob(&scratch, b"x\n");
+    let tree = tree_of(&scratch, &[("100644", "...", x)]);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("folds to an empty name"), "{error}");
 }
 
 fn to_hex(bytes: &[u8]) -> String {

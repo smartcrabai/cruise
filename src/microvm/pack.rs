@@ -8,7 +8,6 @@
 //! The guest stops its processes before it calls `export_workspace`.
 
 mod names;
-mod resolve;
 mod scan;
 mod walk;
 
@@ -178,6 +177,10 @@ pub fn export_workspace(workspace: &Path, base: &BaseSnapshot) -> Result<Export>
 /// accepted tree's objects reach `repo`, and nothing is checked out.
 ///
 /// `allow_workflow_changes` is the user's explicit override for a `.github/` change.
+///
+/// Symbolic links and gitlinks must equal the base set exactly, so the guest cannot add, change,
+/// remove or move a link. Link targets are never analysed. This is a deliberate limitation: a
+/// legitimate new link is refused, and the rule is easier to audit than target analysis.
 ///
 /// # Errors
 /// Returns an error when any check fails. Nothing is referenced in that case.

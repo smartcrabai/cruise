@@ -33,6 +33,7 @@ pub(crate) fn is_eligible_error(error: &CruiseError) -> bool {
         | CruiseError::QualityGateStopped { .. }
         | CruiseError::RequiredCommandFailed { .. }
         | CruiseError::IoError(_)
+        | CruiseError::PackRefusal(_)
         | CruiseError::SerializationError(_)
         | CruiseError::NotGitRepository
         | CruiseError::WorktreeError(_)

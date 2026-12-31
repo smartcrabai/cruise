@@ -1,11 +1,11 @@
 //! Unit tests for the name, symbolic-link, and pack-header rules of guest packs.
 
 use super::names;
-use super::resolve::{self, Link, Node};
 use super::scan;
+use crate::error::PackRefusal;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io::Write as _;
 
 fn message(result: crate::error::Result<()>) -> String {
@@ -65,67 +65,40 @@ fn check_path_refuses_names_that_hide_or_spoof_text() {
     assert!(names::check_path("ok/fine.txt").is_ok());
 }
 
-/// Build a node map and link list from `(path, target, changed)` triples. Paths are folded.
-fn graph(entries: &[(&str, &str, bool)]) -> (BTreeMap<String, Node>, Vec<Link>) {
-    let mut nodes = BTreeMap::new();
-    let mut links = Vec::new();
-    for (path, target, changed) in entries {
-        let key = names::fold_path(path);
-        nodes.insert(key.clone(), Node::Link(links.len()));
-        links.push(Link {
-            key,
-            parent: names::parent_folded(path),
-            target: target.as_bytes().to_vec(),
-            changed: *changed,
-        });
-    }
-    (nodes, links)
+#[test]
+fn empty_folded_names_are_refused() {
+    let error = message(names::check_path("dir/.../x"));
+    assert!(error.contains("folds to an empty name"), "{error}");
 }
 
 #[test]
-fn chains_of_new_links_resolve_inside_the_tree() {
-    let (nodes, links) = graph(&[
-        ("skills", ".agents/skills", true),
-        ("latest", "skills/foo", true),
-        ("libx.so", "libx.so.1", true),
-        ("libx.so.1", "libx.so.1.2", true),
-    ]);
-    assert!(resolve::check(&nodes, &links).is_ok());
+fn new_entries_colliding_with_a_base_link_are_refused_at_any_depth() {
+    let links: BTreeSet<String> = ["dir/ext".to_string()].into();
+    assert!(names::check_against_links("EXT/x", &links, false).is_ok());
+    let error = message(names::check_against_links("DIR/Ext/y", &links, false));
+    assert!(
+        error.contains("collides with a base symbolic link"),
+        "{error}"
+    );
+    assert!(error.contains("DIR/Ext"), "{error}");
+    assert!(names::check_against_links("dir/ext2/y", &links, false).is_ok());
 }
 
 #[test]
-fn a_changed_link_that_resolves_outside_is_refused() {
-    let (nodes, links) = graph(&[("a", ".", true), ("up", "a/../b", false)]);
-    // `up` is unchanged but resolves through the changed `a`, so it is judged and escapes.
-    let error = message(resolve::check(&nodes, &links));
-    assert!(error.contains("points outside"), "{error}");
+fn non_ascii_new_names_are_refused_only_while_base_links_are_non_ascii() {
+    let links: BTreeSet<String> = BTreeSet::new();
+    assert!(names::check_against_links("caf\u{e9}", &links, false).is_ok());
+    let error = message(names::check_against_links("caf\u{e9}", &links, true));
+    assert!(error.contains("non-ASCII"), "{error}");
 }
 
 #[test]
-fn a_new_link_through_an_unchanged_link_is_refused() {
-    let (nodes, links) = graph(&[("ext", "../../etc", false), ("n", "ext/passwd", true)]);
-    let error = message(resolve::check(&nodes, &links));
-    assert!(error.contains("unchanged link or submodule"), "{error}");
-}
-
-#[test]
-fn a_chain_through_changed_links_into_dot_git_is_refused() {
-    let (nodes, links) = graph(&[("d", ".", true), ("n", "d/.git/config", true)]);
-    let error = message(resolve::check(&nodes, &links));
-    assert!(error.contains(".git paths"), "{error}");
-}
-
-#[test]
-fn a_self_referencing_changed_link_is_refused_as_too_long() {
-    let (nodes, links) = graph(&[("x", "x", true)]);
-    let error = message(resolve::check(&nodes, &links));
-    assert!(error.contains("too long"), "{error}");
-}
-
-#[test]
-fn an_unchanged_link_resolving_through_no_change_is_not_judged() {
-    let (nodes, links) = graph(&[("abs", "/etc/passwd", false), ("up", "a/../b", false)]);
-    assert!(resolve::check(&nodes, &links).is_ok());
+fn pack_refusal_names_the_paths() {
+    let refusal = PackRefusal::SymlinkSet(vec!["up".into(), "ext".into()]);
+    assert_eq!(
+        refusal.to_string(),
+        "symbolic links differ from the base: up, ext"
+    );
 }
 
 #[test]

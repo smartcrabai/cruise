@@ -1,10 +1,11 @@
-//! Name and symbolic-link rules for guest trees. One folding function serves every comparison, so
-//! `.git`, `.github` and their 8.3 short names are matched the same way everywhere.
+//! Name rules for new guest entries. One folding function serves every comparison, so `.git`,
+//! `.github` and their 8.3 short names are matched the same way everywhere. Symbolic links are not
+//! analysed here: they must equal the base set exactly (see `walk`).
 
-use crate::error::{CruiseError, Result};
+use crate::error::{CruiseError, PackRefusal, Result};
+use std::collections::BTreeSet;
 
 pub(super) const MAX_PATH_BYTES: usize = 4096;
-pub(super) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 fn invalid(message: &str) -> CruiseError {
     CruiseError::Other(format!("microVM pack: {message}"))
@@ -62,12 +63,8 @@ pub(super) fn is_github(component: &str) -> bool {
     is_name(&fold(component), ".github")
 }
 
-fn is_gitmodules(component: &str) -> bool {
-    fold(component) == ".gitmodules"
-}
-
-/// Path of a tree entry. Rejects names that a checkout could resolve to `.git`, and names that
-/// do not display or compare the same everywhere.
+/// Path of a new tree entry. Rejects names that a checkout could resolve to `.git`, names that
+/// fold to nothing, and names that do not display or compare the same everywhere.
 pub(super) fn check_path(path: &str) -> Result<()> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES || path.contains('\\') {
         return Err(invalid("path is not allowed"));
@@ -78,6 +75,9 @@ pub(super) fn check_path(path: &str) -> Result<()> {
         }
         if is_dot_git(component) {
             return Err(invalid(".git paths are not allowed"));
+        }
+        if fold(component).is_empty() {
+            return Err(PackRefusal::EmptyName(path.to_string()).into());
         }
     }
     if path.chars().any(display_unsafe) {
@@ -90,40 +90,33 @@ pub(super) fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_gitmodules_not_symlink(path: &str) -> Result<()> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if is_gitmodules(name) {
-        return Err(invalid("symbolic link .gitmodules is not allowed"));
-    }
-    Ok(())
-}
-
 /// Folded form of a whole path, for case-insensitive comparisons.
 pub(super) fn fold_path(path: &str) -> String {
     path.split('/').map(fold).collect::<Vec<_>>().join("/")
 }
 
-/// Text rules for the target of a new or changed link. Resolution is checked in `resolve`.
-pub(super) fn check_target(target: &[u8]) -> Result<()> {
-    let target =
-        std::str::from_utf8(target).map_err(|_| invalid("symbolic link target is not UTF-8"))?;
-    if target.contains(':') {
-        return Err(invalid("symbolic link target contains ':'"));
-    }
-    if target
-        .chars()
-        .any(|character| character == '\\' || character == '\0' || display_unsafe(character))
-    {
-        return Err(invalid(
-            "symbolic link target contains disallowed characters",
-        ));
+/// Refuse a new entry whose folded path, or any folded prefix of it, equals a base symbolic link.
+/// Once a base link has a non-ASCII name, any new non-ASCII name is refused too. No Unicode
+/// normalisation is attempted, so a name that only normalises to a link's name is not caught.
+pub(super) fn check_against_links(
+    path: &str,
+    base_links: &BTreeSet<String>,
+    base_links_non_ascii: bool,
+) -> Result<()> {
+    let mut folded: Vec<String> = Vec::new();
+    let mut exact = String::new();
+    for component in path.split('/') {
+        if base_links_non_ascii && !component.is_ascii() {
+            return Err(PackRefusal::NonAsciiName(path.to_string()).into());
+        }
+        folded.push(fold(component));
+        if !exact.is_empty() {
+            exact.push('/');
+        }
+        exact.push_str(component);
+        if base_links.contains(&folded.join("/")) {
+            return Err(PackRefusal::CollidesWithLink(exact).into());
+        }
     }
     Ok(())
-}
-
-/// Folded directory components above a path's last component.
-pub(super) fn parent_folded(path: &str) -> Vec<String> {
-    let mut parts: Vec<String> = path.split('/').map(fold).collect();
-    parts.pop();
-    parts
 }
