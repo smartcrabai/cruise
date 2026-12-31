@@ -147,6 +147,8 @@ impl AwsController {
             .await;
 
         match result {
+            // A reply without an id does not name the VM, so it cannot be used.
+            Ok(output) if output.microvm_id().is_empty() => LaunchOutcome::Unknown,
             Ok(output) => LaunchOutcome::Accepted {
                 vm_id: output.microvm_id().to_owned(),
             },

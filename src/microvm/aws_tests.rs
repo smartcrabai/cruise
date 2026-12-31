@@ -324,6 +324,7 @@ async fn ambiguous_launch_failures_are_unknown_and_never_retried() {
             },
         ),
         ("unreadable 200", ok("not json")),
+        ("200 without a VM id", ok("{}")),
         ("disconnect", Reply::Drop),
         ("timeout", Reply::Hang),
     ];
