@@ -6,27 +6,24 @@
 #[path = "bridge_tests.rs"]
 mod tests;
 
-use super::egress::{Policy, Rejection};
+use super::egress::{GO_CHECKSUM_DB, Rejection};
 use super::messages::{Reply, Request, WORKSPACE_TOOLS, refusal, strip_controls};
-use super::proxy;
+use super::proxy::{self, GO_CHECKSUM_DB_HELP};
 use super::records::{Recorder, State};
 use super::relay;
 use super::streams::Streams;
-use super::tunnel::{
-    Channel, Frame, MAX_RELAY_FRAME, RelayReader, RelayWriter, read_frames, read_lines,
-    write_frames,
-};
+use super::tunnel::{Channel, Frame, read_frames, read_lines, write_frames};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{self, BufReader, BufWriter};
+use std::io;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 
 /// Longer than any Bash call plus the check that its processes stopped. The
@@ -186,26 +183,11 @@ fn show_refusals() -> proxy::Record {
         if shown.fetch_add(1, Ordering::Relaxed) < MAX_SHOWN_REFUSALS {
             let hostname = hostname.as_deref().unwrap_or("an unnamed destination");
             eprintln!("cruise: microVM egress to {hostname} refused: {reason}");
+            if reason == GO_CHECKSUM_DB {
+                eprint!("{GO_CHECKSUM_DB_HELP}");
+            }
         }
     })
-}
-
-struct Relay {
-    requests: mpsc::Sender<Vec<u8>>,
-    stopped: oneshot::Receiver<io::Result<()>>,
-}
-
-/// The relay blocks on DNS and HTTP, so it runs on its own thread. It shares the
-/// policy and the budget of the guest's proxy.
-fn start_relay(policy: Arc<Mutex<Policy>>, to_guest: mpsc::Sender<Frame>) -> io::Result<Relay> {
-    let (requests, chunks) = mpsc::channel(QUEUE);
-    let (finished, stopped) = oneshot::channel();
-    std::thread::Builder::new().spawn(move || {
-        let input = BufReader::new(RelayReader::new(chunks));
-        let output = BufWriter::with_capacity(MAX_RELAY_FRAME, RelayWriter(to_guest));
-        let _ = finished.send(relay::run(&policy, input, output));
-    })?;
-    Ok(Relay { requests, stopped })
 }
 
 struct Pending {
@@ -233,7 +215,6 @@ impl Bridge {
         mut self,
         mut from_guest: mpsc::Receiver<io::Result<Frame>>,
     ) -> io::Result<()> {
-        let mut relay = start_relay(self.proxy.policy(), self.to_guest.clone())?;
         let (requests, mut from_jcode) = mpsc::channel(1);
         tokio::spawn(read_lines(
             tokio::io::BufReader::new(tokio::io::stdin()),
@@ -256,11 +237,6 @@ impl Bridge {
                     Some(Frame { channel: Channel::Tool, payload }) => {
                         self.on_reply(&payload).await?;
                     }
-                    Some(Frame { channel: Channel::Relay, payload }) => relay
-                        .requests
-                        .send(payload)
-                        .await
-                        .map_err(|_| io::Error::other("the egress relay stopped"))?,
                     Some(Frame { channel: Channel::Proxy, payload }) => {
                         self.streams.receive_from_guest(&payload, &self.proxy)?;
                     }
@@ -269,12 +245,6 @@ impl Bridge {
                     }
                     None => return Err(io::Error::other("the guest connection was lost")),
                 },
-                ended = &mut relay.stopped => {
-                    return Err(match ended {
-                        Ok(Err(error)) => error,
-                        _ => io::Error::other("the egress relay stopped"),
-                    });
-                }
                 () = expired => {
                     return Err(io::Error::other("the guest did not reply in time"));
                 }

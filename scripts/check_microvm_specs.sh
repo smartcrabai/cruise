@@ -80,5 +80,6 @@ verify third-party thirdPartyInit noDisallowedThirdParty 4 UncheckedThirdParty
 verify dns dnsInit noRejectedDns 3 EarlyDns
 verify grant grantInit onlyUserGrants 2 UntrustedGrant
 verify credentials credentialInit noAttachedCredentials 4 AttachCredential
+verify charge chargeInit dnsCharged 3 UnchargedDns
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 exit "$status"

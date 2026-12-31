@@ -1,9 +1,9 @@
-//! Tool and relay channels multiplexed over one bidirectional byte stream.
+//! Tool and proxy channels multiplexed over one bidirectional byte stream.
 //!
 //! A frame is one channel byte, a big-endian `u32` payload length and the
 //! payload. Nothing here depends on what carries the bytes.
 
-use std::io::{self, Read};
+use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
@@ -21,8 +21,6 @@ const FRAME_DEADLINE: Duration = Duration::from_secs(60);
 pub(super) enum Channel {
     /// One JSON message per frame.
     Tool,
-    /// Bytes of the newline-delimited relay protocol.
-    Relay,
     /// One message about one of the guest's proxy connections.
     Proxy,
     /// The certificate of the host relay's authority. The host's first frame.
@@ -33,7 +31,6 @@ impl Channel {
     fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             1 => Some(Self::Tool),
-            2 => Some(Self::Relay),
             3 => Some(Self::Proxy),
             4 => Some(Self::Authority),
             _ => None,
@@ -43,7 +40,6 @@ impl Channel {
     fn byte(self) -> u8 {
         match self {
             Self::Tool => 1,
-            Self::Relay => 2,
             Self::Proxy => 3,
             Self::Authority => 4,
         }
@@ -52,7 +48,7 @@ impl Channel {
     fn limit(self) -> usize {
         match self {
             Self::Tool => MAX_TOOL_FRAME,
-            Self::Relay | Self::Proxy | Self::Authority => MAX_RELAY_FRAME,
+            Self::Proxy | Self::Authority => MAX_RELAY_FRAME,
         }
     }
 }
@@ -132,56 +128,6 @@ pub(super) async fn write_frames(
     Ok(())
 }
 
-/// The relay channel's incoming bytes as a blocking stream.
-pub(super) struct RelayReader {
-    chunks: mpsc::Receiver<Vec<u8>>,
-    current: io::Cursor<Vec<u8>>,
-}
-
-impl RelayReader {
-    pub(super) fn new(chunks: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self {
-            chunks,
-            current: io::Cursor::default(),
-        }
-    }
-}
-
-impl io::Read for RelayReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let read = Read::read(&mut self.current, buffer)?;
-            if read > 0 || buffer.is_empty() {
-                return Ok(read);
-            }
-            match self.chunks.blocking_recv() {
-                Some(chunk) => self.current = io::Cursor::new(chunk),
-                None => return Ok(0),
-            }
-        }
-    }
-}
-
-/// Queues each write as relay frames. Buffer it to avoid tiny frames.
-pub(super) struct RelayWriter(pub(super) mpsc::Sender<Frame>);
-
-impl io::Write for RelayWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let payload = &bytes[..bytes.len().min(MAX_RELAY_FRAME)];
-        self.0
-            .blocking_send(Frame {
-                channel: Channel::Relay,
-                payload: payload.to_vec(),
-            })
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        Ok(payload.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// One newline-terminated line without its newline, or `None` at the end.
 pub(super) async fn read_line(
     input: &mut (impl tokio::io::AsyncBufRead + Unpin),
@@ -233,9 +179,9 @@ mod tests {
     async fn both_channels_share_one_stream_in_order() {
         let (mut near, mut far) = duplex(16);
         let frames = [
-            (Channel::Relay, vec![7; MAX_RELAY_FRAME]),
+            (Channel::Proxy, vec![7; MAX_RELAY_FRAME]),
             (Channel::Tool, b"{}".to_vec()),
-            (Channel::Relay, Vec::new()),
+            (Channel::Proxy, Vec::new()),
         ]
         .map(|(channel, payload)| Frame { channel, payload });
         let write = async {
@@ -255,7 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_length_is_refused_before_any_payload_arrives() {
-        for channel in [Channel::Tool, Channel::Relay] {
+        for channel in [Channel::Tool, Channel::Proxy] {
             let (mut near, mut far) = duplex(64);
             ok(near.write_u8(channel.byte()).await);
             let length = ok(u32::try_from(channel.limit() + 1));

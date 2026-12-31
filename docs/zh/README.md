@@ -27,6 +27,7 @@ Cruise 依据声明式工作流，半确定性地自动推进规划 → 审批 �
 | [workflow-examples.md](workflow-examples.md) | 完整开发流程和简单的自动 commit 流程 |
 | [github-actions.md](github-actions.md) | Action 设置、命令、provider、安全和故障排查 |
 | [telemetry.md](telemetry.md) | OpenTelemetry 配置、导出内容和隐私说明 |
+| [microvm.md](microvm.md) | 实验性隔离模式的网络规则 |
 
 <a id="development-build"></a>
 ## 开发构建

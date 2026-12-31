@@ -13,10 +13,10 @@ module microvm_egress {
   type Method = Read | GitReadPost | Write
   type Path = Ordinary | TrustedModule | UntrustedModule
   type Protocol = ValidProtocol | BadProtocol
-  type Answer = PublicOnly | MixedWithPrivate | PrivateOnly
+  type Answer = PublicOnly | MixedWithPrivate | PrivateOnly | Unresolved
   type Actor = User | Guest | Repository
   type Fault = Good | DirectBypass | RelayBypass | PrivateAnswer | UncheckedWrite
-    | UncheckedThirdParty | EarlyDns | UntrustedGrant | AttachCredential
+    | UncheckedThirdParty | EarlyDns | UntrustedGrant | AttachCredential | UnchargedDns
 
   type Request = { host: Host, method: Method, answer: Answer, path: Path,
     protocol: Protocol, cost: int }
@@ -41,6 +41,7 @@ module microvm_egress {
   action dnsInit = initialize(EarlyDns)
   action grantInit = initialize(UntrustedGrant)
   action credentialInit = initialize(AttachCredential)
+  action chargeInit = initialize(UnchargedDns)
 
   pure def explicitRead(extra: bool, host: Host): bool =
     (host == Extra or host == GoDefault) and extra
@@ -87,8 +88,11 @@ module microvm_egress {
       and s.request.protocol == ValidProtocol
       and (maySendMethod(s.mode, s.request) or s.fault == UncheckedWrite)
       and s.preRequestSpent + s.request.cost <= 2
+    // The name itself can carry data, so the lookup is charged before its
+    // answer is known. A refused or missing answer is not refunded.
     s' = { ...s, phase: 2,
-      dns: allowed or s.fault == EarlyDns }
+      dns: allowed or s.fault == EarlyDns,
+      spent: if (allowed and s.fault != UnchargedDns) s.spent + s.request.cost else s.spent }
   }
   action forward = all {
     s.phase == 2,
@@ -99,9 +103,7 @@ module microvm_egress {
       and s.request.protocol == ValidProtocol
       and (s.request.answer == PublicOnly or s.fault == PrivateAnswer)
       and (maySendMethod(s.mode, s.request) or s.fault == UncheckedWrite)
-      and s.spent + s.request.cost <= 2
     s' = { ...s, phase: 3, relay: permitted,
-      spent: if (permitted) s.spent + s.request.cost else s.spent,
       thirdPartyReached: permitted and s.request.host == GoDefault
         and s.request.path == UntrustedModule,
       credentialAttached: permitted and s.fault == AttachCredential }
@@ -121,7 +123,7 @@ module microvm_egress {
     {
       nondet host = Set(ReadOnly, Github, GoDefault, Writable, Extra, Outside).oneOf()
       nondet method = Set(Read, GitReadPost, Write).oneOf()
-      nondet answer = Set(PublicOnly, MixedWithPrivate, PrivateOnly).oneOf()
+      nondet answer = Set(PublicOnly, MixedWithPrivate, PrivateOnly, Unresolved).oneOf()
       nondet path = Set(Ordinary, TrustedModule, UntrustedModule).oneOf()
       nondet protocol = Set(ValidProtocol, BadProtocol).oneOf()
       nondet cost = Set(1, 2).oneOf()
@@ -142,10 +144,11 @@ module microvm_egress {
     s.request.host) and mayFetchPath(s.mode, s.userExtra, s.request)
     and s.request.protocol == ValidProtocol and maySendMethod(s.mode, s.request)
     and s.preRequestSpent + s.request.cost <= 2)
+  val dnsCharged = s.dns implies s.spent == s.preRequestSpent + s.request.cost
   val onlyUserGrants = s.effectiveExtra == s.userExtra
   val noAttachedCredentials = not(s.credentialAttached)
   val safety = all { noDisallowedDestination, noPrivateDestination, writesAuthorized,
-    noDisallowedThirdParty, noRejectedDns, onlyUserGrants, noAttachedCredentials }
+    noDisallowedThirdParty, noRejectedDns, dnsCharged, onlyUserGrants, noAttachedCredentials }
 
   // Negated reachability predicates are queried by bounded model checking.
   val noLimitedReadWitness = not(s.relay and s.mode == Limited and s.defaults
@@ -191,7 +194,12 @@ module microvm_egress {
     .then(resolve).then(forward).expect(not(s.dns) and not(s.relay) and safety)
   run mixedAnswerTest = init.then(start(Limited, true))
     .then(submit({ ...emptyRequest, host: ReadOnly, answer: MixedWithPrivate }))
-    .then(resolve).then(forward).expect(s.dns and not(s.relay) and safety)
+    .then(resolve).then(forward).expect(s.dns and not(s.relay) and s.spent == 1 and safety)
+  run unresolvedAnswerTest = init.then(start(Limited, true))
+    .then(submit({ ...emptyRequest, host: ReadOnly, answer: Unresolved, cost: 2 }))
+    .then(resolve).then(forward).expect(s.dns and not(s.relay) and s.spent == 2)
+    .then(reset).then(submit({ ...emptyRequest, host: ReadOnly }))
+    .then(resolve).then(forward).expect(not(s.dns) and s.spent == 2 and safety)
   run cumulativeBudgetTest = init.then(start(Limited, true))
     .then(submit({ ...emptyRequest, host: ReadOnly, cost: 2 }))
     .then(resolve).then(forward).expect(s.relay and s.spent == 2)

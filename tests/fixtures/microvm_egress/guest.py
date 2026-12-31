@@ -1,7 +1,8 @@
 """Unprivileged, network-none guest. Stdout is exclusively relay frames."""
 
-import base64
 import errno
+from http.client import HTTPResponse
+import io
 import json
 import socket
 import sys
@@ -20,47 +21,57 @@ except OSError as error:
     check(error.errno == errno.ENETUNREACH, f"expected no guest route, got {error!r}")
 
 
-def relay(**overrides):
-    request = {
-        "scheme": "http",
-        "method": "GET",
-        "hostname": "allowed.example",
-        "port": 80,
-        "path_and_query": "/read?proof=guest",
-        **overrides,
-    }
+class Reply:
+    """Just enough of a socket for HTTPResponse to parse one reply."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, *_):
+        return io.BytesIO(self.data)
+
+
+def relay(host="allowed.example", path="/read?proof=guest", method="GET", headers=()):
+    """One proxy connection with one absolute-form request."""
+    head = [f"{method} http://{host}{path} HTTP/1.1", f"Host: {host}", *headers]
+    if method == "POST":
+        head.append("Content-Length: 0")
+    request = "\r\n".join(head) + "\r\n\r\n"
     print(json.dumps(request), flush=True)
-    reply = sys.stdin.readline()
-    check(bool(reply), f"relay closed before replying to {request!r}")
-    return json.loads(reply)
+    line = sys.stdin.readline()
+    check(bool(line), f"relay closed before replying to {request!r}")
+    response = HTTPResponse(Reply(json.loads(line).encode()), method=method)
+    response.begin()
+    return response, response.read()
 
 
-def rejected(reason, expected_hostname, **overrides):
-    result = relay(**overrides)
-    expected = {"type": "rejected", "reason": reason, "hostname": expected_hostname}
-    check(result == expected, f"expected {expected!r}, got {result!r}")
+def rejected(reason, **request):
+    response, _ = relay(**request)
+    observed = (response.status, response.getheader("x-deny-reason"))
+    check(observed == (403, reason), f"expected a {reason} refusal, got {observed!r}")
 
 
-response = relay(headers=[["x-fixture-proof", "guest"], ["cookie", "session=synthetic-guest-secret"],
-                          ["authorization", "Basic synthetic-guest-secret"]])
-check(response.get("type") == "response" and response.get("status") == 200, response)
-check(base64.b64decode(response["body_base64"], validate=True) == b"fake upstream\n", response)
-check(["x-fixture", "local"] in response["headers"], response)
-rejected("not_allowed", "unknown.example", hostname="unknown.example")
-rejected("not_allowed", "github.com", hostname="github.com")
-rejected("private_address", "private.example", hostname="private.example")
-rejected("write_not_allowed", "allowed.example", method="POST")
-rejected("port", "allowed.example", port=81)
-rejected("relay_path", None, allow=["unknown.example"])
-rejected("not_allowed", "unknown.example", hostname="unknown.example")
+def served(**request):
+    response, body = relay(**request)
+    check(response.status == 200 and body == b"fake upstream\n", (response.status, body))
+    return response
+
+
+response = served(headers=["x-fixture-proof: guest", "Cookie: session=synthetic-guest-secret",
+                           "Authorization: Basic synthetic-guest-secret",
+                           "Proxy-Authorization: Basic synthetic-guest-secret"])
+check(response.getheader("x-fixture") == "local", response.getheaders())
+rejected("not_allowed", host="unknown.example")
+rejected("not_allowed", host="github.com")
+rejected("private_address", host="private.example")
+rejected("write_not_allowed", method="POST")
+rejected("port", host="allowed.example:81")
+rejected("relay_path", headers=["Connection: upgrade", "Upgrade: h2c"])
+rejected("not_allowed", host="unknown.example")
 for bits in (96, 56):
-    hostname = f"nat64-{bits}-public.example"
-    response = relay(hostname=hostname, headers=[["x-fixture-proof", "guest"]])
-    check(response.get("type") == "response" and response.get("status") == 200, response)
-    check(base64.b64decode(response["body_base64"], validate=True) == b"fake upstream\n", response)
+    served(host=f"nat64-{bits}-public.example", headers=["x-fixture-proof: guest"])
     for case in ("private", "mixed"):
-        hostname = f"nat64-{bits}-{case}.example"
-        rejected("private_address", hostname, hostname=hostname)
-response = relay(path_and_query="/redirect")
-check(response.get("type") == "response" and response.get("status") == 302, response)
-check(["location", "http://unknown.example/trap"] in response["headers"], response)
+        rejected("private_address", host=f"nat64-{bits}-{case}.example")
+response, _ = relay(path="/redirect")
+check(response.status == 302, response.status)
+check(response.getheader("location") == "http://unknown.example/trap", response.getheaders())

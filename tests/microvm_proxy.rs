@@ -778,6 +778,35 @@ async fn an_unlisted_name_is_refused_with_its_reason_and_never_looked_up() {
 }
 
 #[tokio::test]
+async fn a_refused_go_checksum_database_route_says_how_to_proceed() {
+    for case in ["plain", "tunnelled"] {
+        let task = Setup::default().start();
+        let reply = if case == "plain" {
+            task.plain(get(
+                "http://proxy.golang.org/sumdb/sum.golang.org/supported",
+            ))
+            .await
+        } else {
+            task.tunnelled(
+                &connect("proxy.golang.org:443"),
+                "proxy.golang.org",
+                "GET /sumdb/sum.golang.org/supported HTTP/1.1\r\nHost: proxy.golang.org\r\n\r\n",
+            )
+            .await
+        };
+        let reply = some(reply, case);
+        assert_eq!(reply.status(), 403, "{case}: {reply:?}");
+        assert_eq!(reply.headers("x-deny-reason"), ["go_checksum_db"], "{case}");
+        let body = String::from_utf8_lossy(&reply.body);
+        assert!(
+            reply.complete && body.contains("go mod tidy"),
+            "{case}: {body}"
+        );
+        task.assert_unresolved();
+    }
+}
+
+#[tokio::test]
 async fn ports_outside_the_policy_are_refused() {
     for case in ["plain", "CONNECT"] {
         let task = Setup::default().start();
