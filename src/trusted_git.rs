@@ -1,8 +1,9 @@
 //! Host-owned Git commands that ignore repository hooks, filters, and user config.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::error::{CruiseError, Result};
 
@@ -216,6 +217,24 @@ pub(crate) fn git_output_with_index(
 }
 
 fn git_command(cwd: &Path, args: &[&str], index_file: Option<&Path>) -> Result<Output> {
+    git_command_with_input(cwd, args, index_file, None)
+}
+
+/// Run a trusted Git command with `input` piped to its standard input.
+pub(crate) fn git_output_with_input(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
+    let output = git_command_with_input(cwd, args, None, Some(input))?;
+    if !output.status.success() {
+        return Err(git_failure(args, &output));
+    }
+    Ok(output)
+}
+
+fn git_command_with_input(
+    cwd: &Path,
+    args: &[&str],
+    index_file: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<Output> {
     let mut command = Command::new("git");
     command
         .args([
@@ -245,16 +264,36 @@ fn git_command(cwd: &Path, args: &[&str], index_file: Option<&Path>) -> Result<O
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_CONFIG_PARAMETERS");
     if let Some(index_file) = index_file {
-        command
-            .env("GIT_INDEX_FILE", index_file)
-            .env("GIT_AUTHOR_NAME", "Cruise snapshot")
-            .env("GIT_AUTHOR_EMAIL", "snapshot@cruise.invalid")
-            .env("GIT_COMMITTER_NAME", "Cruise snapshot")
-            .env("GIT_COMMITTER_EMAIL", "snapshot@cruise.invalid");
+        command.env("GIT_INDEX_FILE", index_file);
     }
     command
-        .output()
-        .map_err(|error| git_error(&format!("failed to run trusted Git command: {error}")))
+        .env("GIT_AUTHOR_NAME", "Cruise snapshot")
+        .env("GIT_AUTHOR_EMAIL", "snapshot@cruise.invalid")
+        .env("GIT_COMMITTER_NAME", "Cruise snapshot")
+        .env("GIT_COMMITTER_EMAIL", "snapshot@cruise.invalid");
+    let Some(input) = input else {
+        return command
+            .output()
+            .map_err(|error| git_error(&format!("failed to run trusted Git command: {error}")));
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| git_error(&format!("failed to run trusted Git command: {error}")))?;
+    std::thread::scope(|scope| {
+        if let Some(mut stdin) = child.stdin.take() {
+            // A child that exits early closes the pipe; its exit status reports the failure.
+            scope.spawn(move || {
+                let _ = stdin.write_all(input);
+            });
+        }
+        child
+            .wait_with_output()
+            .map_err(|error| git_error(&format!("failed to wait for Git command: {error}")))
+    })
 }
 
 fn git_failure(args: &[&str], output: &Output) -> CruiseError {
