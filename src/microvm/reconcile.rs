@@ -6,7 +6,7 @@
 
 use super::controller::{ProbeOutcome, VmId};
 use super::ledger::{LaunchState, Ledger, LedgerError};
-use super::lifecycle::{Env, Settled, confirm_terminated, recover};
+use super::lifecycle::{Env, Settled, confirm_terminated, list_vms, probe_vm, recover};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,10 +16,13 @@ pub enum ReconciledAction {
         launch_id: String,
         state: LaunchState,
     },
+    /// A record's VM is confirmed terminated, but local cleanup failed. The
+    /// record stays open and retries cleanup on every pass.
+    CleanupFailed { launch_id: String, detail: String },
     /// A live driver holds the launch's lock. It is left alone.
     Busy { launch_id: String },
-    /// A VM with no record claim proved the nonce of a closed-unconfirmed
-    /// launch and was confirmed terminated.
+    /// A VM with no record claim proved the nonce of a record whose identity
+    /// was never proven, and was confirmed terminated.
     OrphanTerminated { launch_id: String, vm_id: VmId },
     /// Such a VM was found, but its termination is not confirmed yet.
     OrphanPending { launch_id: String, vm_id: VmId },
@@ -64,10 +67,18 @@ pub async fn reconcile(env: &Env<'_>) -> Result<Report, LedgerError> {
     }
     for ledger in scan.ledgers.iter().filter(|ledger| ledger.state.is_open()) {
         match drive_one(env, &ledger.launch_id).await {
-            Ok(Some(state)) => report.actions.push(ReconciledAction::Settled {
-                launch_id: ledger.launch_id.clone(),
-                state,
-            }),
+            Ok(Some((state, blocked))) => {
+                if let Some(detail) = blocked {
+                    report.actions.push(ReconciledAction::CleanupFailed {
+                        launch_id: ledger.launch_id.clone(),
+                        detail,
+                    });
+                }
+                report.actions.push(ReconciledAction::Settled {
+                    launch_id: ledger.launch_id.clone(),
+                    state,
+                });
+            }
             Ok(None) => report.actions.push(ReconciledAction::Busy {
                 launch_id: ledger.launch_id.clone(),
             }),
@@ -81,20 +92,27 @@ pub async fn reconcile(env: &Env<'_>) -> Result<Report, LedgerError> {
     Ok(report)
 }
 
-/// Claim one launch and recover it. `None` means a live driver holds it.
-async fn drive_one(env: &Env<'_>, launch_id: &str) -> Result<Option<LaunchState>, LedgerError> {
+/// Claim one launch and recover it. `None` means a live driver holds it. The
+/// second element is the cleanup failure the pass ended with, if any.
+async fn drive_one(
+    env: &Env<'_>,
+    launch_id: &str,
+) -> Result<Option<(LaunchState, Option<String>)>, LedgerError> {
     let Some(mut launch) = env.store.claim(launch_id)? else {
         return Ok(None);
     };
     let settled = recover(env, &mut launch).await?;
-    Ok(Some(match settled {
+    let state = match settled {
         Settled::Closed(state) | Settled::Waiting(state) => state,
-    }))
+    };
+    Ok(Some((state, launch.blocked_by().map(str::to_owned))))
 }
 
-/// Match live VMs against the nonces of records that may own an unbound VM.
-/// `faulty` says some record could not be read, so an unmatched VM might
-/// belong to it.
+/// Match live VMs against the nonces of records whose identity was never
+/// proven. Those records may own a VM the record never saw proved, so they
+/// stay in the sweep even after they close. `faulty` says some record could not
+/// be read. Then every readable image is listed too, since the unreadable
+/// record may own a VM in any of them.
 async fn sweep(env: &Env<'_>, faulty: bool, report: &mut Report) -> Result<(), LedgerError> {
     let scan = env.store.scan()?;
     let claimed: BTreeSet<String> = scan
@@ -102,16 +120,20 @@ async fn sweep(env: &Env<'_>, faulty: bool, report: &mut Report) -> Result<(), L
         .iter()
         .filter_map(|ledger| ledger.vm_id.clone())
         .collect();
-    // A record that may have launched a VM it never recorded. Rejected records
-    // never launched one.
-    let unbound: Vec<&Ledger> = scan
+    let unproven: Vec<&Ledger> = scan
         .ledgers
         .iter()
-        .filter(|ledger| ledger.vm_id.is_none() && ledger.state != LaunchState::Rejected)
+        .filter(|ledger| !ledger.identity_proven && ledger.state != LaunchState::Rejected)
         .collect();
-    let images: BTreeSet<&str> = unbound.iter().map(|ledger| ledger.image.as_str()).collect();
+    let mut images: BTreeSet<&str> = unproven
+        .iter()
+        .map(|ledger| ledger.image.as_str())
+        .collect();
+    if faulty {
+        images.extend(scan.ledgers.iter().map(|ledger| ledger.image.as_str()));
+    }
     for image in images {
-        let Ok(candidates) = env.controller.list(image).await else {
+        let Ok(candidates) = list_vms(env.controller, image).await else {
             report.actions.push(ReconciledAction::SweepUnavailable {
                 image: image.to_owned(),
             });
@@ -123,8 +145,8 @@ async fn sweep(env: &Env<'_>, faulty: bool, report: &mut Report) -> Result<(), L
             }
             let mut owner: Option<&Ledger> = None;
             let mut unreachable = false;
-            for ledger in unbound.iter().filter(|ledger| ledger.image == image) {
-                match env.controller.probe_identity(&vm_id, &ledger.nonce).await {
+            for ledger in unproven.iter().filter(|ledger| ledger.image == image) {
+                match probe_vm(env.controller, &vm_id, &ledger.nonce).await {
                     ProbeOutcome::Match => {
                         owner = Some(ledger);
                         break;

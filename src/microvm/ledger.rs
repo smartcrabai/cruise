@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The format version written into every record. Other versions are refused.
 pub const SCHEMA: u32 = 1;
@@ -118,9 +120,16 @@ pub struct Ledger {
     pub launch_started_at: Option<u64>,
     pub vm_id: Option<String>,
     pub failure: Option<FailureReason>,
-    /// The deadline passed while the VM was still not confirmed terminated. The
-    /// launch stays open, holding its slot, until confirmation.
+    /// The identity or the termination is unresolved. An unproven launch is
+    /// flagged until its deadline. Past the deadline a flag means a VM that may
+    /// be ours could still run. A proven launch is flagged while its termination
+    /// is overdue, and it stays open until that termination is confirmed.
     pub unconfirmed: bool,
+    /// The VM answered with our nonce. Until this is set, the VM may not be ours.
+    pub identity_proven: bool,
+    /// The recorded VM's termination was confirmed by a `get`. Persisted before
+    /// local cleanup, so a later pass never depends on the controller still knowing the VM.
+    pub vm_terminated: bool,
     /// Placeholder for per-host egress refusal counts.
     pub egress_refusals: BTreeMap<String, u64>,
 }
@@ -191,6 +200,24 @@ impl Ledger {
         if self.unconfirmed && !matches!(self.state, LaunchState::Terminating | LaunchState::Failed)
         {
             return Err("unconfirmed flag outside terminating or failed");
+        }
+        if (self.identity_proven || self.vm_terminated) && self.vm_id.is_none() {
+            return Err("identity or termination is recorded without a VM id");
+        }
+        let past_proof = matches!(
+            self.state,
+            LaunchState::Verified
+                | LaunchState::InputOk
+                | LaunchState::Executing
+                | LaunchState::WorkflowDone
+                | LaunchState::Collected
+                | LaunchState::Terminated
+        );
+        if past_proof && !self.identity_proven {
+            return Err("a launch past verification has no proven identity");
+        }
+        if self.state == LaunchState::Terminated && !self.vm_terminated {
+            return Err("a launch closed as terminated has no recorded termination");
         }
         let failure_ok = match self.state {
             LaunchState::Rejected => matches!(self.failure, Some(FailureReason::Rejected { .. })),
@@ -271,6 +298,8 @@ pub struct Scan {
 #[derive(Debug, Clone)]
 pub struct LedgerStore {
     dir: PathBuf,
+    /// Test seam: the next directory sync fails after its rename has happened.
+    fail_sync: Arc<AtomicBool>,
 }
 
 /// A launch this process owns: its record and the exclusive lock on it. The
@@ -281,6 +310,8 @@ pub struct Launch {
     store: LedgerStore,
     _lock: File,
     ledger: Ledger,
+    /// A cleanup failure from the last pass. Not persisted: it is for the report.
+    blocked: Option<String>,
 }
 
 impl Launch {
@@ -289,11 +320,33 @@ impl Launch {
         &self.ledger
     }
 
-    /// Persist `next` as this launch's record. On error the record in memory
-    /// is unchanged, so a caller can retry from the last persisted state.
+    /// Why the last pass could not finish local cleanup, if it could not.
+    #[must_use]
+    pub fn blocked_by(&self) -> Option<&str> {
+        self.blocked.as_deref()
+    }
+
+    pub(crate) fn set_blocked(&mut self, detail: Option<String>) {
+        self.blocked = detail;
+    }
+
+    /// Persist `next` as this launch's record. A failed write can still have
+    /// reached the disk (the rename happens before the directory sync), so the
+    /// record is reloaded under the lock. Memory then matches what is stored, and
+    /// a retry runs against the current revision.
     pub(crate) fn commit(&mut self, next: Ledger) -> Result<(), LedgerError> {
-        self.ledger = self.store.persist(next)?;
-        Ok(())
+        match self.store.persist(next) {
+            Ok(stored) => {
+                self.ledger = stored;
+                Ok(())
+            }
+            Err(error) => {
+                if let Ok(current) = self.store.load(&self.ledger.launch_id) {
+                    self.ledger = current;
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -330,7 +383,10 @@ impl LedgerStore {
     pub fn open(state_root: &Path) -> io::Result<Self> {
         let dir = state_root.join("microvm");
         ensure_durable_dir(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            fail_sync: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// # Errors
@@ -352,6 +408,12 @@ impl LedgerStore {
     pub fn open_default() -> Result<Self, LedgerError> {
         let root = crate::paths::state_dir().map_err(io::Error::other)?;
         Ok(Self::open(&root)?)
+    }
+
+    /// Test seam: make the next commit fail at its directory sync, after the
+    /// rename has already replaced the record.
+    pub fn fail_next_directory_sync(&self) {
+        self.fail_sync.store(true, Ordering::SeqCst);
     }
 
     #[must_use]
@@ -446,6 +508,7 @@ impl LedgerStore {
             store: self.clone(),
             _lock: lock,
             ledger,
+            blocked: None,
         }))
     }
 
@@ -490,7 +553,7 @@ impl LedgerStore {
                 reason,
             })?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::other)?;
-        write_atomically(&self.dir, &path, &bytes)?;
+        write_atomically(&self.dir, &path, &bytes, &self.fail_sync)?;
         Ok(next)
     }
 
@@ -551,6 +614,8 @@ impl LedgerStore {
             vm_id: None,
             failure: None,
             unconfirmed: false,
+            identity_proven: false,
+            vm_terminated: false,
             egress_refusals: BTreeMap::new(),
         };
         let stored = self.persist(ledger)?;
@@ -559,6 +624,7 @@ impl LedgerStore {
             store: self.clone(),
             _lock: lock,
             ledger: stored,
+            blocked: None,
         })
     }
 
@@ -598,7 +664,12 @@ fn validate_intent(intent: &NewIntent) -> Result<(), IntentError> {
 
 /// Replace `dest` with `bytes` so that readers see either the old or the new
 /// record, and the rename is durable once this returns.
-fn write_atomically(dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_atomically(
+    dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    fail_sync: &AtomicBool,
+) -> io::Result<()> {
     let temp = dir.join(format!(".ledger-{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -609,6 +680,9 @@ fn write_atomically(dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temp, dest)?;
+        if fail_sync.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
         sync_directory(dir)
     })();
     if result.is_err() {

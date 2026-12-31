@@ -40,34 +40,50 @@ function checkReceipt(code, signal, log) {
   assert.equal(initial.creatorUp, true);
   assert.equal(initial.reconcilerUp, false);
   assert.equal(int(initial.holder), 1n);
-  assert.equal(int(initial.live), 0n);
+  assert.equal(int(initial.ours), 0n);
   assert.equal(int(initial.created), 0n);
-  assert.equal(initial.confirmed, false);
+  assert.equal(initial.proven, false);
+  assert.equal(initial.vmTerminated, false);
 
   const s = trace.states.at(-1).s;
   const ledger = s.ledger.tag;
   const reason = s.reason.tag;
-  const live = int(s.live);
+  const ours = int(s.ours);
   const created = int(s.created);
   const launches = int(s.launchCount);
   const starts = int(s.workloadStarts);
   const holder = int(s.holder);
+  const now = int(s.now);
   const open = ['Intent', 'Launching', 'Accepted', 'Unknown', 'Verified', 'InputOk', 'Executing',
     'WorkflowDone', 'Collected', 'Terminating'];
+  const isOpen = open.includes(ledger);
+  // Mirrors `sweepable` in the model: an unproven record, and the SweepSkipsClosed
+  // mutant stops the sweep at closed records.
+  const sweepable = !s.proven && (isOpen || s.fault.tag !== 'SweepSkipsClosed');
+  const deadline = 3n;
   const checks = {
-    noSuccessWitness: () => ledger === 'Terminated' && s.confirmed === true && live === 0n,
+    noSuccessWitness: () => ledger === 'Terminated',
     noRecoveredWitness: () => ledger === 'Failed' && reason === 'Recovered',
     noUnconfirmedWitness: () => ledger === 'ClosedUnconfirmed',
     noInterruptWitness: () => ledger === 'Interrupted',
-    noFlaggedWitness: () => ledger === 'Failed' && s.unconfirmed === true,
+    noFlaggedWitness: () => ledger === 'Failed' && s.unconfirmed === true && s.proven === true,
+    noUnprovenCloseWitness: () => ledger === 'Failed' && s.proven === false,
+    noUnreachableCloseWitness: () => ledger === 'Failed' && s.proven === false
+      && s.wrong === true && ours > 0n,
     noSweepWitness: () => s.swept === true,
     noTakeoverWitness: () => ledger === 'Interrupted' && holder === 2n,
     noRetryAfterUnknown: () => launches >= 2n,
-    atMostOneLiveVm: () => live >= 2n,
-    successNeedsTermination: () => ledger === 'Terminated' && (live !== 0n || s.confirmed !== true),
+    atMostOneLiveVm: () => ours >= 2n,
+    successNeedsTermination: () => ledger === 'Terminated' && (ours !== 0n || s.decoy === true
+      || s.vmTerminated !== true || s.proven !== true),
     callAfterWrite: () => created > 0n && ledger === 'Intent',
     workloadStartedOnce: () => starts >= 2n,
-    closedLiveVmSweepable: () => !open.includes(ledger) && live > 0n && s.bound === true,
+    closedLiveVmSweepable: () => !isOpen && ours > 0n && !sweepable,
+    unprovenClosesOnlyAtDeadline: () => !isOpen && s.proven === false && ledger !== 'Rejected'
+      && now < deadline,
+    unprovenCloseFlagsLiveVm: () => !isOpen && s.proven === false && ledger !== 'Rejected'
+      && ledger !== 'ClosedUnconfirmed' && ours > 0n && s.unconfirmed !== true,
+    hooksOnlyProven: () => s.hookedUnproven === true,
     exclusiveDriver: () => (s.reconciled === true && holder !== 2n)
       || (s.inflight.tag !== 'NoReply' && holder !== 1n),
   };

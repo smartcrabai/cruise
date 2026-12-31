@@ -159,6 +159,8 @@ struct Inner {
     terminate_default: Option<TerminateScript>,
     get_script: VecDeque<GetOutcome>,
     list_unavailable: bool,
+    /// Call kinds that take effect and then never answer.
+    hung: Vec<&'static str>,
     next_vm: u64,
 }
 
@@ -274,6 +276,17 @@ impl FakeWorld {
         self.lock().vms.get(vm_id).map(|vm| vm.max_lifetime_secs)
     }
 
+    /// Ids of the running VMs for an image, in creation order.
+    #[must_use]
+    pub fn running_vms(&self, image: &str) -> Vec<VmId> {
+        self.lock()
+            .vms
+            .iter()
+            .filter(|(_, vm)| vm.image == image && vm.run == Run::Running)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Number of running VMs for an image.
     #[must_use]
     pub fn running_count(&self, image: &str) -> usize {
@@ -301,6 +314,18 @@ impl FakeWorld {
         }
     }
 
+    /// Make every call of `kind` take effect and then never answer. Kinds are
+    /// `launch`, `get`, `terminate`, `list`, `probe`, and `hook`.
+    pub fn hang_controller(&self, kind: &'static str) {
+        self.lock().hung.push(kind);
+    }
+
+    /// The VM is forgotten by the controller, so `get` says `NotFound` for it
+    /// from now on, even though it has terminated.
+    pub fn forget_vm(&self, vm_id: &str) {
+        self.lock().vms.remove(vm_id);
+    }
+
     /// Apply one event. A scheduled crash suspends the caller forever, which
     /// drops the driver future in the test, as a killed process would.
     pub(crate) async fn event<T>(
@@ -308,6 +333,7 @@ impl FakeWorld {
         call: Call,
         effect: impl FnOnce(&mut FakeInner<'_>) -> T,
     ) -> T {
+        let kind = call_kind(&call);
         let crash = self.begin(call);
         if crash == Some(CrashPhase::Before) {
             self.hang().await;
@@ -319,12 +345,27 @@ impl FakeWorld {
         if crash == Some(CrashPhase::After) {
             self.hang().await;
         }
+        let hung = self.lock().hung.contains(&kind);
+        if hung {
+            std::future::pending::<()>().await;
+        }
         out
     }
 
     async fn hang(&self) {
         self.crashed.notify_one();
         std::future::pending::<()>().await;
+    }
+}
+
+fn call_kind(call: &Call) -> &'static str {
+    match call {
+        Call::Launch { .. } => "launch",
+        Call::Get { .. } => "get",
+        Call::Terminate { .. } => "terminate",
+        Call::List { .. } => "list",
+        Call::Probe { .. } => "probe",
+        Call::Hook { .. } => "hook",
     }
 }
 

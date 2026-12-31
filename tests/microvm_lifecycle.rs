@@ -163,7 +163,10 @@ fn assert_converged(harness: &Harness, launch_id: &str, context: &str) {
         "{context}: still {:?}",
         ledger.state
     );
-    assert!(!ledger.unconfirmed, "{context}: closed while flagged");
+    assert!(
+        !ledger.unconfirmed || ledger.state == LaunchState::Failed,
+        "{context}: closed while flagged"
+    );
     assert_eq!(launches(&harness.world), 1, "{context}: launch calls");
     assert_eq!(
         harness.world.running_count(IMAGE),
@@ -657,6 +660,15 @@ async fn an_identity_mismatch_hunts_our_own_vm_by_nonce_before_closing() {
     let settled = begin_and_drive(&harness.env(), &mut launch)
         .await
         .must("drive");
+    // The hunt terminates our own VM at once. The record stays open until the deadline.
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert_eq!(
+        harness.world.running_count(IMAGE),
+        0,
+        "our VM must not be left running"
+    );
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+    let settled = drive(&harness.env(), &mut launch).await.must("drive");
     assert_eq!(settled, Settled::Closed(LaunchState::Failed));
     assert_eq!(
         harness
@@ -665,11 +677,6 @@ async fn an_identity_mismatch_hunts_our_own_vm_by_nonce_before_closing() {
             .must("load")
             .failure,
         Some(FailureReason::IdentityMismatch)
-    );
-    assert_eq!(
-        harness.world.running_count(IMAGE),
-        0,
-        "our VM must not be left running"
     );
     assert_eq!(hooks(&harness.world, "start"), 0);
 }
@@ -684,6 +691,10 @@ async fn an_identity_mismatch_without_another_vm_fails_once_the_returned_vm_is_g
     let vm_id = launch.ledger().vm_id.clone().must("vm id");
     harness.world.tamper_nonce(&vm_id, "a-different-nonce");
 
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert_eq!(harness.world.running_count(IMAGE), 0);
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
     let settled = drive(&env, &mut launch).await.must("drive");
     assert_eq!(settled, Settled::Closed(LaunchState::Failed));
     assert_eq!(
@@ -865,11 +876,13 @@ async fn one_damaged_record_does_not_stop_the_others_from_being_cleaned_up() {
     std::fs::write(harness.store.dir().join("damaged.json"), b"{ not json").must("write");
     let report = reconcile(&harness.env()).await.must("reconcile");
     assert_eq!(report.errors.len(), 1, "{report:?}");
+    // The launch's probe never ran, so its identity is unproven. It stays open
+    // flagged until the deadline, but its VM is terminated and it is not left running.
     assert!(
         matches!(
             report.actions.as_slice(),
             [ReconciledAction::Settled {
-                state: LaunchState::Interrupted,
+                state: LaunchState::Terminating,
                 ..
             }]
         ),
@@ -1134,4 +1147,297 @@ fn intents_outside_the_allowed_lifetime_are_refused() {
         Err(IntentError::Invalid(_))
     ));
     assert_eq!(store.list().must("list").len(), 0);
+}
+
+fn gets(world: &FakeWorld) -> usize {
+    count(world, |call| matches!(call, Call::Get { .. }))
+}
+
+/// Regression for review 2, finding 1. The wrong VM is terminated, and our own
+/// VM runs but does not answer probes. The hunt must not count that as clear:
+/// the record stays open and flagged, and once our VM answers, the sweep still
+/// finds it by nonce and terminates it.
+#[tokio::test]
+async fn an_unreachable_vm_of_ours_keeps_the_mismatch_record_open_and_in_the_sweep() {
+    let harness = Harness::new();
+    harness.world.script_launch([LaunchScript::AcceptWithDecoy]);
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    let decoy = launch.ledger().vm_id.clone().must("decoy");
+    let ours = harness
+        .world
+        .running_vms(IMAGE)
+        .into_iter()
+        .find(|id| *id != decoy)
+        .must("our VM");
+    harness.world.set_reachable(&ours, false);
+
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert!(
+        harness.world.is_running(&ours),
+        "an unreachable VM is not clear"
+    );
+    assert!(harness.store.load(&launch_id).must("load").unconfirmed);
+
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Failed));
+    assert!(
+        harness.world.is_running(&ours),
+        "closing does not touch our VM"
+    );
+    // Our VM was never proven gone, so the close must stay flagged, not look clean.
+    assert!(harness.store.load(&launch_id).must("load").unconfirmed);
+    drop(launch);
+
+    harness.world.set_reachable(&ours, true);
+    let report = reconcile(&harness.env()).await.must("reconcile");
+    assert_eq!(
+        report.actions,
+        vec![ReconciledAction::OrphanTerminated {
+            launch_id,
+            vm_id: ours.clone(),
+        }]
+    );
+    assert!(!harness.world.is_running(&ours));
+}
+
+/// Regression for review 2, finding 2. The driver dies before its probe, and
+/// the returned VM is the decoy. The unproven launch must hunt our own VM even
+/// though it was interrupted, and it must not run the workload's stop or
+/// collect hooks against a VM that never proved its identity.
+#[tokio::test]
+async fn an_unproven_launch_is_hunted_and_gets_no_workload_hooks_when_interrupted() {
+    let harness = Harness::new();
+    harness.world.script_launch([LaunchScript::AcceptWithDecoy]);
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    begin(&harness.env(), &mut launch).await.must("begin");
+    drop(launch);
+
+    let report = reconcile(&harness.env()).await.must("reconcile");
+    assert_eq!(
+        report.actions,
+        vec![ReconciledAction::Settled {
+            launch_id: launch_id.clone(),
+            state: LaunchState::Terminating,
+        }]
+    );
+    assert_eq!(
+        hooks(&harness.world, "stop"),
+        0,
+        "no stop for an unproven VM"
+    );
+    assert_eq!(
+        hooks(&harness.world, "collect"),
+        0,
+        "no collect for an unproven VM"
+    );
+    assert_eq!(
+        harness.world.running_count(IMAGE),
+        0,
+        "the hunt must terminate our own VM"
+    );
+    let ledger = harness.store.load(&launch_id).must("load");
+    assert!(!ledger.identity_proven);
+    assert!(ledger.unconfirmed);
+
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+    let report = reconcile(&harness.env()).await.must("reconcile");
+    assert_eq!(
+        report.actions,
+        vec![ReconciledAction::Settled {
+            launch_id: launch_id.clone(),
+            state: LaunchState::Failed,
+        }]
+    );
+    assert_eq!(hooks(&harness.world, "stop"), 0);
+    assert_eq!(
+        harness.store.load(&launch_id).must("load").state,
+        LaunchState::Failed
+    );
+}
+
+/// Regression for review 2, finding 3. Once the termination is confirmed it is
+/// persisted, so a later pass does not depend on the controller still knowing
+/// the VM. Without that, a forgotten VM would hold the record open forever.
+#[tokio::test]
+async fn a_confirmed_termination_survives_failed_cleanup_and_a_forgotten_vm() {
+    let harness = Harness::new();
+    harness.workload.fail("delete_home");
+    let mut launch = harness.intent(SESSION);
+    let env = harness.env();
+    let settled = begin_and_drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    let ledger = harness.store.load(&launch.ledger().launch_id).must("load");
+    assert!(
+        ledger.vm_terminated,
+        "the confirmation must be on disk before cleanup"
+    );
+
+    harness
+        .world
+        .forget_vm(&launch.ledger().vm_id.clone().must("vm"));
+    let gets_before = gets(&harness.world);
+    harness.workload.clear_failures();
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Terminated));
+    assert_eq!(
+        gets(&harness.world),
+        gets_before,
+        "no get once termination is persisted"
+    );
+}
+
+/// Regression for review 2, finding 3. A VM the controller forgets before
+/// confirmation can never be confirmed. The record stays open and flagged, and
+/// it does not close after the deadline either.
+#[tokio::test]
+async fn a_vm_forgotten_before_confirmation_stays_open_and_flagged() {
+    let harness = Harness::new();
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    harness
+        .world
+        .forget_vm(&launch.ledger().vm_id.clone().must("vm"));
+
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert!(harness.store.load(&launch_id).must("load").unconfirmed);
+
+    harness.clock.advance(LIFETIME);
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+}
+
+/// Regression for review 2, finding 4. A cleanup failure is reported with its
+/// cause, not silently left as a waiting record.
+#[tokio::test]
+async fn a_failed_cleanup_is_reported_with_its_cause() {
+    let harness = Harness::new();
+    harness.workload.fail("reap_transport");
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    begin_and_drive(&harness.env(), &mut launch)
+        .await
+        .must("drive");
+    drop(launch);
+
+    let report = reconcile(&harness.env()).await.must("reconcile");
+    assert!(
+        report.actions.contains(&ReconciledAction::CleanupFailed {
+            launch_id: launch_id.clone(),
+            detail: "reap_transport: scripted reap_transport failure".into(),
+        }),
+        "{report:?}"
+    );
+    assert!(report.actions.contains(&ReconciledAction::Settled {
+        launch_id,
+        state: LaunchState::Terminating,
+    }));
+}
+
+/// Regression for review 2, finding 5. A probe that never answers is
+/// unreachable, so a live driver is never stuck holding the lock, and other
+/// records still settle. Paused time fires the 30-second bound without waiting.
+#[tokio::test(start_paused = true)]
+async fn a_hung_probe_is_unreachable_and_does_not_hold_up_other_records() {
+    let harness = Harness::new();
+    harness.world.script_launch([
+        LaunchScript::Accept,
+        LaunchScript::Unknown { vm_exists: false },
+    ]);
+    harness.world.hang_controller("probe");
+    let mut accepted = harness.intent(SESSION);
+    let accepted_id = accepted.ledger().launch_id.clone();
+    begin(&harness.env(), &mut accepted)
+        .await
+        .must("begin accepted");
+    drop(accepted);
+    let mut unknown = harness.intent("session-b");
+    let unknown_id = unknown.ledger().launch_id.clone();
+    begin(&harness.env(), &mut unknown)
+        .await
+        .must("begin unknown");
+    drop(unknown);
+    harness.world.inject_vm(IMAGE, "stranger");
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+
+    let report = tokio::time::timeout(Duration::from_secs(3600), reconcile(&harness.env()))
+        .await
+        .must("reconcile must not hang on a probe")
+        .must("reconcile");
+    assert!(
+        report.actions.contains(&ReconciledAction::Settled {
+            launch_id: unknown_id,
+            state: LaunchState::ClosedUnconfirmed,
+        }),
+        "{report:?}"
+    );
+    // Past the deadline a dirty hunt closes the record, flagged as a failure.
+    assert!(
+        report.actions.contains(&ReconciledAction::Settled {
+            launch_id: accepted_id,
+            state: LaunchState::Failed,
+        }),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .actions
+            .iter()
+            .any(|action| matches!(action, ReconciledAction::Unidentified { .. })),
+        "{report:?}"
+    );
+}
+
+/// Regression for review 2, finding 6. The rename lands, the directory sync
+/// fails, and the record on disk is already the new state. Memory must match
+/// that state, so the next pass continues instead of retrying a stale revision.
+#[tokio::test]
+async fn a_failed_directory_sync_after_the_rename_does_not_wedge_the_driver() {
+    let harness = Harness::new();
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    harness.store.fail_next_directory_sync();
+
+    assert!(drive(&env, &mut launch).await.is_err());
+    assert_eq!(launch.ledger().state, LaunchState::Verified);
+    assert_eq!(
+        harness.store.load(&launch_id).must("load").state,
+        LaunchState::Verified
+    );
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Terminated));
+}
+
+/// Regression for review 2, finding 7. A damaged record may own a VM in any
+/// image, so with a fault present every readable image is listed, and a stray
+/// VM is reported even when no unproven record names its image.
+#[tokio::test]
+async fn a_damaged_record_lists_every_readable_image_so_a_stray_vm_is_reported() {
+    let harness = Harness::new();
+    let mut launch = harness.intent(SESSION);
+    begin_and_drive(&harness.env(), &mut launch)
+        .await
+        .must("drive");
+    drop(launch);
+    std::fs::write(harness.store.dir().join("damaged.json"), b"{ not json").must("write");
+    let stray = harness.world.inject_vm(IMAGE, "stray-nonce");
+
+    let report = reconcile(&harness.env()).await.must("reconcile");
+    assert!(
+        report
+            .actions
+            .contains(&ReconciledAction::Unidentified { vm_id: stray }),
+        "{report:?}"
+    );
 }

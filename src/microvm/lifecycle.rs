@@ -7,10 +7,15 @@
 //! controller or workload call, so a crash between two effects leaves a record
 //! that [`recover`] resolves from disk alone. A killed driver is never resumed
 //! in memory: dropping the `Launch` releases the lock, and reconcile claims it.
+//!
+//! Identity is the rule that decides what may be touched. A VM is ours only
+//! once it has answered our nonce, and that proof is persisted. Until then the
+//! workload hooks never run against it, and the record keeps searching by nonce
+//! until its deadline.
 
 use super::controller::{
     Call, Controller, FakeWorld, GetOutcome, LaunchOutcome, LaunchRequest, ProbeOutcome,
-    TerminateOutcome, VmId,
+    TerminateOutcome, Unavailable, VmId,
 };
 use super::ledger::{FailureReason, Launch, LaunchState, Ledger, LedgerError, LedgerStore};
 use futures::future::BoxFuture;
@@ -22,6 +27,10 @@ use std::time::Duration;
 /// Longest any single workload hook may run before the driver gives up on it.
 /// A hung guest must never keep the VM from being terminated.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest any single controller call may run before the driver treats it as
+/// unanswered. A launch that times out is `unknown`, a probe is `unreachable`,
+/// a get or terminate is `unknown`, and a list is unavailable.
+pub const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Everything a launch needs from its environment.
 pub struct Env<'a> {
@@ -110,8 +119,8 @@ pub enum WorkloadEnd {
 struct WorkloadScript {
     running_polls: usize,
     end: Option<WorkloadEnd>,
-    start_fails: bool,
-    collect_fails: bool,
+    /// Hooks that return an error.
+    failing: Vec<&'static str>,
     /// Hooks that record their call and then never return.
     hung: Vec<&'static str>,
 }
@@ -143,11 +152,21 @@ impl FakeWorkload {
     }
 
     pub fn fail_start(&self) {
-        self.lock().start_fails = true;
+        self.fail("start");
     }
 
     pub fn fail_collect(&self) {
-        self.lock().collect_fails = true;
+        self.fail("collect");
+    }
+
+    /// Clear every scripted failure, as if the fault had been repaired.
+    pub fn clear_failures(&self) {
+        self.lock().failing.clear();
+    }
+
+    /// Make the named hook return an error.
+    pub fn fail(&self, hook: &'static str) {
+        self.lock().failing.push(hook);
     }
 
     /// Make the named hook record its call and then never return.
@@ -186,19 +205,24 @@ impl FakeWorkload {
     }
 }
 
+/// The scripted outcome of one plain hook: an error if the test asked for one.
+fn scripted(script: &WorkloadScript, name: &'static str) -> Result<(), HookError> {
+    if script.failing.contains(&name) {
+        Err(HookError(format!("scripted {name} failure")))
+    } else {
+        Ok(())
+    }
+}
+
 impl Workload for FakeWorkload {
     fn deliver_input<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("deliver_input", launch_id, |_| Ok(())))
+        Box::pin(self.hook("deliver_input", launch_id, |script| {
+            scripted(script, "deliver_input")
+        }))
     }
 
     fn start<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("start", launch_id, |script| {
-            if script.start_fails {
-                Err(HookError("scripted start failure".into()))
-            } else {
-                Ok(())
-            }
-        }))
+        Box::pin(self.hook("start", launch_id, |script| scripted(script, "start")))
     }
 
     fn poll<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<WorkloadPoll, HookError>> {
@@ -216,33 +240,35 @@ impl Workload for FakeWorkload {
     }
 
     fn stop<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("stop", launch_id, |_| Ok(())))
+        Box::pin(self.hook("stop", launch_id, |script| scripted(script, "stop")))
     }
 
     fn collect<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("collect", launch_id, |script| {
-            if script.collect_fails {
-                Err(HookError("scripted collect failure".into()))
-            } else {
-                Ok(())
-            }
-        }))
+        Box::pin(self.hook("collect", launch_id, |script| scripted(script, "collect")))
     }
 
     fn close_tunnel<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("close_tunnel", launch_id, |_| Ok(())))
+        Box::pin(self.hook("close_tunnel", launch_id, |script| {
+            scripted(script, "close_tunnel")
+        }))
     }
 
     fn wait_for_agent<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("wait_for_agent", launch_id, |_| Ok(())))
+        Box::pin(self.hook("wait_for_agent", launch_id, |script| {
+            scripted(script, "wait_for_agent")
+        }))
     }
 
     fn reap_transport<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("reap_transport", launch_id, |_| Ok(())))
+        Box::pin(self.hook("reap_transport", launch_id, |script| {
+            scripted(script, "reap_transport")
+        }))
     }
 
     fn delete_home<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("delete_home", launch_id, |_| Ok(())))
+        Box::pin(self.hook("delete_home", launch_id, |script| {
+            scripted(script, "delete_home")
+        }))
     }
 }
 
@@ -263,7 +289,7 @@ pub enum Settled {
 }
 
 /// Build the next record from the current one, commit it, and only then let
-/// the in-memory record change. A failed commit leaves both at the last
+/// the in-memory record change. A failed commit leaves the record at the last
 /// persisted state.
 fn advance(
     env: &Env<'_>,
@@ -289,6 +315,48 @@ async fn bounded<T>(work: impl Future<Output = Result<T, HookError>>) -> Result<
         Ok(result) => result,
         Err(_) => Err(HookError(format!("hook timed out after {HOOK_TIMEOUT:?}"))),
     }
+}
+
+async fn within<T>(work: impl Future<Output = T>, unanswered: T) -> T {
+    tokio::time::timeout(CONTROLLER_TIMEOUT, work)
+        .await
+        .unwrap_or(unanswered)
+}
+
+/// Controller calls, each bounded. A call that does not answer in time is the
+/// same as an answer the driver cannot trust, so it never blocks the driver.
+pub(crate) async fn launch_vm(
+    controller: &dyn Controller,
+    request: LaunchRequest,
+) -> LaunchOutcome {
+    within(controller.launch(request), LaunchOutcome::Unknown).await
+}
+
+pub(crate) async fn get_vm(controller: &dyn Controller, vm_id: &str) -> GetOutcome {
+    within(controller.get(vm_id), GetOutcome::Unknown).await
+}
+
+async fn terminate_vm(controller: &dyn Controller, vm_id: &str) -> TerminateOutcome {
+    within(controller.terminate(vm_id), TerminateOutcome::Unknown).await
+}
+
+pub(crate) async fn list_vms(
+    controller: &dyn Controller,
+    image: &str,
+) -> Result<Vec<VmId>, Unavailable> {
+    within(controller.list(image), Err(Unavailable)).await
+}
+
+pub(crate) async fn probe_vm(
+    controller: &dyn Controller,
+    vm_id: &str,
+    nonce: &str,
+) -> ProbeOutcome {
+    within(
+        controller.probe_identity(vm_id, nonce),
+        ProbeOutcome::Unreachable,
+    )
+    .await
 }
 
 /// Start a fresh intent: persist `launching`, call the controller once, and
@@ -318,7 +386,7 @@ pub async fn begin(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError
         next.launch_started_at = Some(now);
         next.state = LaunchState::Launching;
     })?;
-    match env.controller.launch(request).await {
+    match launch_vm(env.controller, request).await {
         LaunchOutcome::Accepted { vm_id } => advance(env, launch, move |next| {
             next.vm_id = Some(vm_id);
             next.state = LaunchState::Accepted;
@@ -420,9 +488,12 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
                 let ledger = launch.ledger();
                 (vm_of(ledger)?, ledger.nonce.clone())
             };
-            match env.controller.probe_identity(&vm_id, &nonce).await {
+            match probe_vm(env.controller, &vm_id, &nonce).await {
                 ProbeOutcome::Match => {
-                    advance(env, launch, |next| next.state = LaunchState::Verified)?;
+                    advance(env, launch, |next| {
+                        next.identity_proven = true;
+                        next.state = LaunchState::Verified;
+                    })?;
                     Ok(Step::Moved)
                 }
                 ProbeOutcome::Mismatch => {
@@ -486,14 +557,19 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
     }
 }
 
-/// Stop the workload, keep its partial results, and move to teardown with an
-/// interruption failure. Stop and collect are best effort: a hung guest does
-/// not delay termination.
+/// Stop the workload and keep its partial results, then move to teardown with
+/// an interruption failure. A VM whose identity was never proven gets no
+/// workload hooks at all: it is not known to be ours.
 async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
-    let launch_id = launch.ledger().launch_id.clone();
-    // Results are best effort. The VM is terminated next either way.
-    let _ = bounded(env.workload.stop(&launch_id)).await;
-    let _ = bounded(env.workload.collect(&launch_id)).await;
+    let (launch_id, proven) = {
+        let ledger = launch.ledger();
+        (ledger.launch_id.clone(), ledger.identity_proven)
+    };
+    if proven {
+        // Results are best effort. The VM is terminated next either way.
+        let _ = bounded(env.workload.stop(&launch_id)).await;
+        let _ = bounded(env.workload.collect(&launch_id)).await;
+    }
     advance(env, launch, |next| {
         next.failure = Some(FailureReason::Interrupted);
         next.state = LaunchState::Terminating;
@@ -512,7 +588,7 @@ async fn unknown_step(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<St
             ledger.deadline(),
         )
     };
-    let Ok(candidates) = env.controller.list(&image).await else {
+    let Ok(candidates) = list_vms(env.controller, &image).await else {
         return Ok(Step::Waiting);
     };
     // A VM bound to another record has a different nonce, so this is only a
@@ -528,9 +604,10 @@ async fn unknown_step(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<St
         if claimed.contains(&candidate) {
             continue;
         }
-        if env.controller.probe_identity(&candidate, &nonce).await == ProbeOutcome::Match {
+        if probe_vm(env.controller, &candidate, &nonce).await == ProbeOutcome::Match {
             advance(env, launch, move |next| {
                 next.vm_id = Some(candidate);
+                next.identity_proven = true;
                 next.failure = Some(FailureReason::LaunchUnknownRecovered);
                 next.state = LaunchState::Terminating;
             })?;
@@ -547,16 +624,20 @@ async fn unknown_step(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<St
     Ok(Step::Waiting)
 }
 
-/// Close the tunnel and let the agent wind down, then terminate and confirm
-/// the VM, then reap the transport and delete the home directory. The record
-/// closes only after all of that. If the VM is still not confirmed at the
-/// deadline, the record is flagged and stays open, holding its slot.
+/// Terminate and confirm, then clean up locally, then close.
+///
+/// The recorded VM's termination is persisted before anything else, so a later
+/// pass never depends on the controller still knowing the VM. A VM whose
+/// identity was never proven is not closed until the deadline: until then it
+/// stays open and flagged, and each pass hunts by nonce. Local cleanup happens
+/// only after confirmation. If it fails, the failure is kept for the report
+/// and the record stays open.
 async fn terminating_step(
     env: &Env<'_>,
     launch: &mut Launch,
     now: u64,
 ) -> Result<Step, LedgerError> {
-    let (launch_id, vm_id, failure, nonce, image) = {
+    let (launch_id, vm_id, failure, nonce, image, deadline, proven, terminated) = {
         let ledger = launch.ledger();
         (
             ledger.launch_id.clone(),
@@ -564,52 +645,81 @@ async fn terminating_step(
             ledger.failure.clone(),
             ledger.nonce.clone(),
             ledger.image.clone(),
+            ledger.deadline(),
+            ledger.identity_proven,
+            ledger.vm_terminated,
         )
     };
-    // No tunnel or agent exists for a VM we never reached, so there is nothing
-    // to wait for and a hung hook must not hold up its termination.
-    let reached_agent = !matches!(
-        failure,
-        Some(FailureReason::LaunchUnknownRecovered | FailureReason::IdentityMismatch)
-    );
-    if reached_agent {
+    // The tunnel and agent hooks run only for a VM proven to be ours, and only
+    // where a workload could have run.
+    if proven && !matches!(failure, Some(FailureReason::LaunchUnknownRecovered)) {
         let _ = bounded(env.workload.close_tunnel(&launch_id)).await;
         let _ = bounded(env.workload.wait_for_agent(&launch_id)).await;
     }
-    if !confirm_terminated(env.controller, &vm_id).await {
-        return flag_if_overdue(env, launch, now);
+    if !terminated {
+        if !confirm_terminated(env.controller, &vm_id).await {
+            return flag_if_overdue(env, launch, now);
+        }
+        advance(env, launch, |next| next.vm_terminated = true)?;
+        return Ok(Step::Moved);
     }
-    if matches!(failure, Some(FailureReason::IdentityMismatch))
-        && !hunt_clear(env.controller, &vm_id, &nonce, &image).await
-    {
-        return flag_if_overdue(env, launch, now);
+    if !proven {
+        // Before the deadline an unproven record only hunts, and stays open and
+        // flagged: its identity is unresolved. The hunt terminates any VM that
+        // proves our nonce.
+        let overdue = deadline.is_some_and(|deadline| now >= deadline);
+        let clear = hunt_clear(env.controller, &nonce, &image).await;
+        if !overdue {
+            if !launch.ledger().unconfirmed {
+                advance(env, launch, |next| next.unconfirmed = true)?;
+                return Ok(Step::Moved);
+            }
+            return Ok(Step::Waiting);
+        }
+        // At the deadline the flag says what the hunt found. Flagged means a VM
+        // that may be ours could still run, so the record closes flagged and
+        // stays in the sweep. A clear hunt closes unflagged.
+        let flagged = !clear;
+        if launch.ledger().unconfirmed != flagged {
+            advance(env, launch, move |next| next.unconfirmed = flagged)?;
+            return Ok(Step::Moved);
+        }
     }
-    // Local cleanup runs only after termination is confirmed. If it fails,
-    // the record stays open, and the next pass retries it.
-    if bounded(env.workload.reap_transport(&launch_id))
-        .await
-        .is_err()
-    {
+    if let Err(detail) = cleanup(env.workload, &launch_id).await {
+        launch.set_blocked(Some(detail));
         return Ok(Step::Waiting);
     }
-    if bounded(env.workload.delete_home(&launch_id)).await.is_err() {
-        return Ok(Step::Waiting);
-    }
+    launch.set_blocked(None);
     let closed = closing_state(launch.ledger());
     advance(env, launch, |next| next.state = closed)?;
     Ok(Step::Moved)
 }
 
-/// The state a confirmed termination closes with.
+/// Reap the transport, then delete the home directory. Both are idempotent.
+async fn cleanup(workload: &dyn Workload, launch_id: &str) -> Result<(), String> {
+    bounded(workload.reap_transport(launch_id))
+        .await
+        .map_err(|HookError(detail)| format!("reap_transport: {detail}"))?;
+    bounded(workload.delete_home(launch_id))
+        .await
+        .map_err(|HookError(detail)| format!("delete_home: {detail}"))
+}
+
+/// The state a closed record ends in. A record whose identity was never proven
+/// never closes as success, and nor does one flagged unconfirmed.
 fn closing_state(ledger: &Ledger) -> LaunchState {
-    match (&ledger.failure, ledger.unconfirmed) {
-        (None, false) => LaunchState::Terminated,
-        (Some(FailureReason::Interrupted), false) => LaunchState::Interrupted,
-        _ => LaunchState::Failed,
+    if !ledger.identity_proven || ledger.unconfirmed {
+        return LaunchState::Failed;
+    }
+    match ledger.failure {
+        None => LaunchState::Terminated,
+        Some(FailureReason::Interrupted) => LaunchState::Interrupted,
+        Some(_) => LaunchState::Failed,
     }
 }
 
-/// Past the deadline the record is flagged once, and then keeps trying.
+/// Past the deadline a confirmed-but-unconfirmable record is flagged once, and
+/// then keeps trying.
 fn flag_if_overdue(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<Step, LedgerError> {
     let overdue = launch
         .ledger()
@@ -622,38 +732,36 @@ fn flag_if_overdue(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<Step,
     Ok(Step::Waiting)
 }
 
-/// Before closing an identity mismatch, find any other VM that proves our
-/// nonce and terminate it too. Returns `true` only once no such VM is left
-/// running. A list failure or an unconfirmed termination returns `false`.
-async fn hunt_clear(
-    controller: &dyn Controller,
-    returned_vm: &str,
-    nonce: &str,
-    image: &str,
-) -> bool {
-    let Ok(candidates) = controller.list(image).await else {
+/// Look for any VM that proves `nonce`, and terminate it. Clear only when the
+/// listing worked and every listed VM answered with a different nonce. A failed
+/// listing, an unreachable VM, and a termination not yet confirmed are all not
+/// clear. A lagging listing can hide a live VM, so the record stays open until
+/// the deadline, when the controller's lifetime limit has ended any such VM.
+async fn hunt_clear(controller: &dyn Controller, nonce: &str, image: &str) -> bool {
+    let Ok(candidates) = list_vms(controller, image).await else {
         return false;
     };
+    let mut clear = true;
     for candidate in candidates {
-        if candidate == returned_vm {
-            continue;
-        }
-        if controller.probe_identity(&candidate, nonce).await == ProbeOutcome::Match
-            && !confirm_terminated(controller, &candidate).await
-        {
-            return false;
+        match probe_vm(controller, &candidate, nonce).await {
+            ProbeOutcome::Mismatch => {}
+            ProbeOutcome::Unreachable => clear = false,
+            ProbeOutcome::Match => {
+                confirm_terminated(controller, &candidate).await;
+                clear = false;
+            }
         }
     }
-    true
+    clear
 }
 
 /// Terminate only when a fresh `get` does not already report termination.
 /// The terminate response is ignored: it is never evidence, and a lost
 /// response is retried by the next pass.
 pub async fn confirm_terminated(controller: &dyn Controller, vm_id: &str) -> bool {
-    if controller.get(vm_id).await == GetOutcome::Terminated {
+    if get_vm(controller, vm_id).await == GetOutcome::Terminated {
         return true;
     }
-    let _: TerminateOutcome = controller.terminate(vm_id).await;
-    controller.get(vm_id).await == GetOutcome::Terminated
+    let _: TerminateOutcome = terminate_vm(controller, vm_id).await;
+    get_vm(controller, vm_id).await == GetOutcome::Terminated
 }
