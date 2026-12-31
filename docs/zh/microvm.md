@@ -52,6 +52,8 @@ docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 - endpoint 不检查 auth token。检查由平台的 ingress 完成，因此 endpoint 不得能从其他途径访问。
 
 每个 session 的 guest agent 都作为新的 PID、network 和 mount namespace 中的 PID 1 运行。network 只有 loopback，无法访问 endpoint 的 listener 和 secret。之后 agent 降权为 uid 10001（无 capability）。
+agent 和 worker 被标记为 non-dumpable，整个 namespace 的 seccomp 过滤器拒绝 `ptrace`、`process_vm_readv`、`process_vm_writev` 和 `pidfd_getfd`，因此 model 的命令无法读取这两个进程。worker 二进制文件为 mode 0711，使其启动的命令在 exec 之后仍保持 non-dumpable。session 结束时，namespace 的 PID 1 会先按 pid 被 kill，然后再处理 launcher 的进程组，因此通过 `setsid` 离开进程组的子进程也无法存活。
+
 
 host 端是 `cruise internal microvm-connect --config <file>`。它以 `X-aws-proxy-auth` header 携带 token 连接 endpoint 的 `wss://` URL，并通过 WebSocket 转发自身的 stdin 与 stdout。bridge 将其作为 guest command 启动。command file 的 argv 使用绝对路径：`["<cruise 的绝对路径>", "internal", "microvm-connect", "--config", "<config 的绝对路径>"]`。config 为 JSON 对象 `{"url": "...", "token": "..."}`，权限为 0600，属于运行 bridge 的用户。token 不会出现在 argv 中。
 

@@ -29,7 +29,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
-use url::Url;
+use url::{Host, Url};
 
 /// The header that carries the auth token from `CreateMicrovmAuthToken`. HTTP
 /// header names are case-insensitive. The lowercase form is what `http` needs
@@ -41,6 +41,7 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONFIG: u64 = 16 * 1024;
 const CONFIG_REFUSED: &str =
     "the connect config must be a regular file owned by this user with mode 0600";
+const PLAINTEXT_REFUSED: &str = "a plaintext tunnel URL is allowed only to loopback";
 
 #[derive(clap::Args, Debug)]
 pub struct ConnectArgs {
@@ -105,7 +106,8 @@ async fn connect(args: &ConnectArgs) -> io::Result<()> {
     let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
     match url.scheme() {
-        "ws" => session(handshake(request, tcp).await?).await,
+        "ws" if plaintext_allowed(&url) => session(handshake(request, tcp).await?).await,
+        "ws" => Err(io::Error::other(PLAINTEXT_REFUSED)),
         "wss" => {
             let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
             let tls = tls_connector()?.connect(name, tcp).await?;
@@ -136,6 +138,18 @@ fn read_config(path: &Path) -> io::Result<Config> {
     }
     serde_json::from_slice(&text)
         .map_err(|_| io::Error::other("the connect config is not a valid object"))
+}
+
+/// Plaintext carries the token in the clear, so it is allowed only to loopback.
+/// A config that names any other host with `ws` or `http` is refused.
+#[must_use]
+pub fn plaintext_allowed(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 fn tls_connector() -> io::Result<TlsConnector> {
@@ -237,9 +251,22 @@ pub fn probe_identity<'a>(
     nonce: &'a str,
 ) -> BoxFuture<'a, ProbeOutcome> {
     Box::pin(async move {
-        let Ok(client) = reqwest::Client::builder().timeout(PROBE_DEADLINE).build() else {
+        // Redirects are refused: the token header would otherwise follow them.
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(PROBE_DEADLINE)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
             return ProbeOutcome::Unreachable;
         };
+        let Ok(url) = Url::parse(endpoint) else {
+            return ProbeOutcome::Unreachable;
+        };
+        match url.scheme() {
+            "https" => {}
+            "http" if plaintext_allowed(&url) => {}
+            _ => return ProbeOutcome::Unreachable,
+        }
         let url = format!("{}{IDENTITY_PATH}", endpoint.trim_end_matches('/'));
         let Ok(response) = client.get(url).header(AUTH_HEADER, token).send().await else {
             return ProbeOutcome::Unreachable;
@@ -253,4 +280,29 @@ pub fn probe_identity<'a>(
             Err(_) => ProbeOutcome::Unreachable,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_reaches_only_loopback() {
+        for loopback in [
+            "ws://127.0.0.1:8080/tunnel",
+            "http://[::1]:8080/identity",
+            "ws://localhost/tunnel",
+        ] {
+            let url = Url::parse(loopback).unwrap_or_else(|error| panic!("{error:?}"));
+            assert!(plaintext_allowed(&url), "{loopback}");
+        }
+        for remote in [
+            "ws://10.0.0.1/tunnel",
+            "http://example.com/identity",
+            "ws://localhost.example.com/tunnel",
+        ] {
+            let url = Url::parse(remote).unwrap_or_else(|error| panic!("{error:?}"));
+            assert!(!plaintext_allowed(&url), "{remote}");
+        }
+    }
 }

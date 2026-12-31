@@ -26,22 +26,61 @@ const TOOL_CHANNEL: u8 = 1;
 const AUTHORITY_CHANNEL: u8 = 4;
 const HEARTBEAT_CHANNEL: u8 = 5;
 
-/// Stands in for `jcode server exec-worker`. For each request line it answers
-/// with the facts the isolation test checks, as seen from inside the guest.
-const FAKE_JCODE: &str = r#"#!/bin/bash
-set -u
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  uid=$(id -u)
-  capeff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
-  init=$(tr '\0' ' ' < /proc/1/cmdline)
-  routes=$(wc -l < /proc/net/route)
-  nameserver=$(sed -n 's/^nameserver[[:space:]]*//p' /etc/resolv.conf | head -n 1)
-  if (exec 3<>/dev/tcp/127.0.0.1/SERVER_PORT) 2>/dev/null; then reach=reachable; else reach=refused; fi
-  printf '{"type":"result","id":%s,"uid":"%s","capeff":"%s","init":"%s","routes":"%s","nameserver":"%s","server":"%s"}\n' \
-    "$id" "$uid" "$capeff" "$init" "$routes" "$nameserver" "$reach"
-done
+/// What a model command runs. It is a child of the worker, as the model's
+/// commands are, and it reports the facts the isolation test checks.
+const PROBE: &str = r#"
+uid=$(id -u); echo uid=$uid
+echo capeff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
+echo seccomp=$(sed -n 's/^Seccomp:[[:space:]]*//p' /proc/self/status)
+echo init=$(tr '\0' ' ' < /proc/1/cmdline)
+echo routes=$(wc -l < /proc/net/route)
+echo nameserver=$(sed -n 's/^nameserver[[:space:]]*//p' /etc/resolv.conf | head -n 1)
+if (exec 3<>/dev/tcp/127.0.0.1/SERVER_PORT) 2>/dev/null; then echo server=reachable; else echo server=refused; fi
+# Attacks on PID 1 (the guest agent) and on the worker, which is this command's parent.
+if (exec 3</proc/1/mem) 2>/dev/null; then echo pid1_mem=allowed; else echo pid1_mem=denied; fi
+if (exec 3</proc/$PPID/mem) 2>/dev/null; then echo worker_mem=allowed; else echo worker_mem=denied; fi
+# Controls: a process may always read its own memory, and perl must exist for the
+# ptrace probes. The self-read is in perl itself, so no Yama rule can deny it.
+if perl -e 'open(my $fh, "<", "/proc/self/mem") or exit 1'; then echo self_mem=allowed; else echo self_mem=denied; fi
+if perl -e "exit 0"; then echo perl=yes; else echo perl=no; fi
+case $(uname -m) in aarch64) nr=117;; x86_64) nr=101;; esac
+attach='exit(syscall($ARGV[0], 16, $ARGV[1], 0, 0) == -1 ? 1 : 0)'
+if perl -e "$attach" "$nr" 1; then echo ptrace_pid1=allowed; else echo ptrace_pid1=denied; fi
+if perl -e "$attach" "$nr" "$PPID"; then echo ptrace_worker=allowed; else echo ptrace_worker=denied; fi
 "#;
+
+/// Stands in for `jcode server exec-worker`. It is a binary, not a script, so
+/// that it can be unreadable to the guest user, as the image's jcode is. For
+/// each request line it runs the probe in a child and answers with its facts.
+const WORKER_SOURCE: &str = r##"
+use std::io::BufRead as _;
+use std::process::Command;
+
+const PROBE: &str = r#"__PROBE__"#;
+
+fn main() {
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let id = line
+            .split("\"id\":")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .unwrap_or("0");
+        let facts = Command::new("/bin/bash")
+            .args(["-c", PROBE])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let mut fields = String::new();
+        for fact in facts.lines() {
+            if let Some((key, value)) = fact.split_once('=') {
+                fields.push_str(&format!(",\"{key}\":\"{value}\""));
+            }
+        }
+        println!("{{\"type\":\"result\",\"id\":{id}{fields}}}");
+    }
+}
+"##;
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| panic!("{error:?}"))
@@ -292,14 +331,25 @@ fn a_guest_session_runs_in_its_namespaces_over_the_tunnel() {
         std::fs::Permissions::from_mode(0o755),
     ));
     let port = free_port();
-    let jcode = directory.join("fake-jcode");
+    // The worker is built here and then made unreadable to the guest user, as
+    // the image's jcode is (root-owned, mode 0711).
+    let source = directory.join("worker.rs");
+    let probe = PROBE.replace("SERVER_PORT", &port.to_string());
     ok(std::fs::write(
-        &jcode,
-        FAKE_JCODE.replace("SERVER_PORT", &port.to_string()),
+        &source,
+        WORKER_SOURCE.replace("__PROBE__", &probe),
     ));
+    let jcode = directory.join("fake-jcode");
+    let built = ok(Command::new("rustc")
+        .args(["--edition", "2024", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&jcode)
+        .status());
+    assert!(built.success(), "the stand-in worker did not build");
     ok(std::fs::set_permissions(
         &jcode,
-        std::fs::Permissions::from_mode(0o755),
+        std::fs::Permissions::from_mode(0o711),
     ));
     let _server = Server::start(port, &jcode, &workdir);
     assert_eq!(http_post(port, "/run", NONCE), 200);
@@ -331,6 +381,21 @@ fn a_guest_session_runs_in_its_namespaces_over_the_tunnel() {
         result["server"], "refused",
         "a model-run command reached the endpoint's listener: {result}"
     );
+    // The model's command is a child of the worker, so the seccomp filter is inherited.
+    assert_eq!(result["seccomp"], "2", "{result}");
+    assert_eq!(
+        result["self_mem"], "allowed",
+        "the control failed: {result}"
+    );
+    assert_eq!(
+        result["perl"], "yes",
+        "the ptrace probe cannot run: {result}"
+    );
+    // PID 1 and the worker must not be attachable from a model command, neither
+    // by reading their memory nor by ptrace.
+    for fact in ["pid1_mem", "worker_mem", "ptrace_pid1", "ptrace_worker"] {
+        assert_eq!(result[fact], "denied", "{fact} was allowed: {result}");
+    }
 
     // A second session in the same VM is refused.
     let mut second = spawn_connect(&config);
@@ -340,4 +405,23 @@ fn a_guest_session_runs_in_its_namespaces_over_the_tunnel() {
     // exits cleanly once the VM closes with a normal code.
     drop(stdin);
     assert!(wait_for_exit(&mut relay).success());
+    // PID 1 is killed with the session, so no guest agent is left running.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while guest_agents_running() {
+        assert!(
+            Instant::now() < deadline,
+            "a guest agent outlived the session"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether any process still runs the guest agent.
+fn guest_agents_running() -> bool {
+    std::fs::read_dir("/proc").is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains("microvm-guest"))
+        })
+    })
 }

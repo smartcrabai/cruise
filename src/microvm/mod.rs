@@ -12,6 +12,8 @@ pub mod egress;
 #[cfg(unix)]
 pub(crate) mod guest;
 #[cfg(unix)]
+pub mod hardening;
+#[cfg(unix)]
 mod http1;
 pub(crate) mod isolation;
 #[cfg(unix)]

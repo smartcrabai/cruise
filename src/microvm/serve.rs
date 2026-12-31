@@ -199,19 +199,43 @@ fn spawn_guest(launch: &GuestLaunch) -> io::Result<Child> {
         .spawn()
 }
 
-/// Waits for the guest to exit, and kills its process group if it does not
-/// within [`EXIT_GRACE`].
+/// Waits for the guest to exit. If it does not within [`EXIT_GRACE`], its
+/// namespace is killed.
 async fn stop_guest(guest: &mut Child) -> io::Result<ExitStatus> {
     if let Ok(status) = timeout(EXIT_GRACE, guest.wait()).await {
         return status;
     }
-    if let Some(pid) = guest.id() {
-        let group = i32::try_from(pid).map_err(io::Error::other)?;
-        // SAFETY: kill takes integers. A negative pid signals the process group.
-        // The group is this guest's, because the child led it.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
+    kill_namespace(guest)?;
     guest.wait().await
+}
+
+/// Kills the guest's PID 1 by pid, then the launcher's process group. PID 1 is
+/// the launcher's only child, and it may have left the group with `setsid`, so
+/// the group alone would miss it. Killing PID 1 takes its whole PID namespace.
+/// The group is killed even when the children cannot be read, and then the
+/// error is returned.
+fn kill_namespace(launcher: &Child) -> io::Result<()> {
+    let Some(pid) = launcher.id() else {
+        return Ok(());
+    };
+    let children = child_pids(pid);
+    for child in children.as_deref().unwrap_or_default() {
+        // SAFETY: kill takes integers. The child is a pid this launcher owns.
+        unsafe { libc::kill(*child, libc::SIGKILL) };
+    }
+    let group = i32::try_from(pid).map_err(io::Error::other)?;
+    // SAFETY: kill takes integers. A negative pid signals the process group,
+    // which this launcher leads.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    children.map(|_| ())
+}
+
+/// The pids of a process's children, from the kernel's own list.
+fn child_pids(pid: u32) -> io::Result<Vec<libc::pid_t>> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?
+        .split_whitespace()
+        .map(|field| field.parse().map_err(io::Error::other))
+        .collect()
 }
 
 /// Writes the host's binary messages to the guest's stdin. Returns when the
@@ -250,6 +274,45 @@ async fn pump_outbound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant as StdInstant;
+
+    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+        result.unwrap_or_else(|error| panic!("{error:?}"))
+    }
+
+    /// The state letter of a process from `/proc/<pid>/stat`, if it exists.
+    fn state(pid: libc::pid_t) -> Option<char> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        text.rsplit_once(") ")?.1.chars().next()
+    }
+
+    /// A process that left its group with `setsid`, as a PID 1 may, must still
+    /// be killed through its launcher.
+    #[tokio::test]
+    async fn a_child_that_left_the_launcher_group_is_killed_with_it() {
+        // The `:` keeps the shell from replacing itself with `setsid`.
+        let mut launcher = ok(Command::new("sh")
+            .args(["-c", "setsid sleep 1000; :"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn());
+        let deadline = StdInstant::now() + Duration::from_secs(10);
+        let launcher_pid = ok(launcher.id().ok_or("the launcher has no pid"));
+        let sleeper = loop {
+            if let Some(&pid) = ok(child_pids(launcher_pid)).first() {
+                break pid;
+            }
+            assert!(StdInstant::now() < deadline, "the child never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        ok(kill_namespace(&launcher));
+        ok(launcher.wait().await);
+        // Once the sleeper is reparented it is reaped, or left as a zombie 'Z'.
+        while state(sleeper).is_some_and(|letter| letter != 'Z') {
+            assert!(StdInstant::now() < deadline, "the setsid child survived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     fn slot() -> Mutex<Option<String>> {
         Mutex::new(None)

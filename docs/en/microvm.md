@@ -53,6 +53,8 @@ The entrypoint is the in-VM endpoint, `cruise-runtime internal microvm-serve`, o
 
 Each session's guest agent runs as PID 1 of new PID, network and mount namespaces. Its network has only loopback, with a loopback resolver, and it reaches neither the endpoint's listener nor the endpoint's secrets. The agent then drops to uid 10001 with no capabilities.
 
+The agent and the worker are marked non-dumpable, and a seccomp filter denies `ptrace`, `process_vm_readv`, `process_vm_writev` and `pidfd_getfd` in the whole namespace, so the model's commands cannot read either process. The worker binary is mode 0711, which keeps it non-dumpable across the execs of the commands it starts. When a session ends, the namespace's PID 1 is killed by pid before the launcher's process group, so a child that left the group with `setsid` cannot survive.
+
 The host side is `cruise internal microvm-connect --config <file>`. It dials the endpoint's `wss://` URL with the token in the `X-aws-proxy-auth` header, then relays its own stdin and stdout over the WebSocket. The bridge runs it as its guest command. Its command file names it by absolute path: `argv` is `["<absolute path to cruise>", "internal", "microvm-connect", "--config", "<absolute path to the config>"]`. The config is a JSON object `{"url": "...", "token": "..."}`, mode 0600, owned by the user that runs the bridge. The token never appears in `argv`.
 
 Limits:

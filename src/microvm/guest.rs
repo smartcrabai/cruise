@@ -106,6 +106,11 @@ pub struct GuestArgs {
 /// Serve the bridge on stdin and stdout until it disconnects. Returns the exit
 /// code, which is 0 only when every process is confirmed stopped.
 pub(crate) fn run(args: &GuestArgs) -> i32 {
+    // Before anything else runs: the worker and every command inherit this.
+    if let Err(error) = super::hardening::harden_agent() {
+        eprintln!("cruise: microVM guest agent could not harden itself: {error}");
+        return 1;
+    }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

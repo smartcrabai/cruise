@@ -52,6 +52,8 @@ image の entrypoint は in-VM endpoint `cruise-runtime internal microvm-serve`�
 - endpoint は auth token を検査しません。検査は platform の ingress が行うため、endpoint には他の経路から届かないようにします。
 
 各 session の guest agent は、新しい PID・network・mount namespace の PID 1 として動きます。network は loopback だけで、endpoint の listener と secret には届きません。その後 agent は uid 10001（capability なし）に落とします。
+agent と worker は non-dumpable に設定され、namespace 全体の seccomp filter が `ptrace`・`process_vm_readv`・`process_vm_writev`・`pidfd_getfd` を拒否するので、model のコマンドはどちらの process も読めません。worker の binary は mode 0711 で、起動するコマンドの exec を越えても non-dumpable のままです。session が終わるとき、namespace の PID 1 は launcher の process group より先に pid で kill されるので、`setsid` で group を離れた子も生き残れません。
+
 
 host 側は `cruise internal microvm-connect --config <file>` です。endpoint の `wss://` URL に `X-aws-proxy-auth` header で token を付けて接続し、自分の stdin と stdout を WebSocket で中継します。bridge はこれを guest command として起動します。command file の argv は絶対パスで、`["<cruise の絶対パス>", "internal", "microvm-connect", "--config", "<config の絶対パス>"]` です。config は JSON object `{"url": "...", "token": "..."}` で、mode 0600、bridge を実行するユーザーの所有にします。token は argv に現れません。
 

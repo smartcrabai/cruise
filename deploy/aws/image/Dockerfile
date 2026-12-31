@@ -43,6 +43,9 @@ RUN apt-get update \
 COPY tests/fixtures/microvm_isolation/jcode.sha256 /pins/jcode.sha256
 # The archive and the binary are each checked against their pinned SHA-256
 # before use. The launcher needs no sibling file on arm64.
+# Mode 0711 keeps the binary unreadable to the guest user while leaving it
+# executable. The kernel then marks the worker non-dumpable at exec, so the
+# model's commands cannot attach to it (see src/microvm/hardening.rs).
 RUN set -eu; \
     pin() { awk -v name="$1" '$2 == name { print $1 }' /pins/jcode.sha256; }; \
     asset=jcode-linux-aarch64; \
@@ -51,7 +54,7 @@ RUN set -eu; \
     printf '%s  %s\n' "$(pin "${asset}.tar.gz")" "${asset}.tar.gz" | sha256sum -c -; \
     tar -xzf "${asset}.tar.gz" "${asset}"; \
     printf '%s  %s\n' "$(pin "${asset}")" "${asset}" | sha256sum -c -; \
-    install -D -m 0755 "${asset}" /opt/jcode/jcode
+    install -D -m 0711 "${asset}" /opt/jcode/jcode
 
 FROM ${BASE_IMAGE}
 RUN apt-get update \
