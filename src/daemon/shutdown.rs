@@ -19,7 +19,7 @@ pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 #[cfg(feature = "microvm-experimental")]
 pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(300);
 
-#[cfg(all(test, feature = "microvm-experimental"))]
+#[cfg(all(test, unix, feature = "microvm-experimental"))]
 mod tests {
     use super::SHUTDOWN_GRACE_PERIOD;
     use crate::microvm::lifecycle::{CONTROLLER_TIMEOUT, HOOK_TIMEOUT};
