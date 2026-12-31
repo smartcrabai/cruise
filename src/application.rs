@@ -5331,7 +5331,9 @@ fn prepare_create_pr(
         }
         // After-PR steps would otherwise run on the host.
         #[cfg(feature = "microvm-experimental")]
-        ensure_runner_admits(&state, &compiled, WorkspaceMode::Worktree)?;
+        if runner_is_microvm()? {
+            ensure_runner_admits(&state, &compiled, WorkspaceMode::Worktree)?;
+        }
         let ctx = state.worktree_context().ok_or_else(|| {
             CruiseError::Other(format!(
                 "worktree for {id} is missing; use Reset to Planned and Run to recreate it"
@@ -5375,6 +5377,42 @@ struct RunSetup {
     dag: crate::graph::ExecutionGraph,
     exec_resume: Option<crate::graph::persistence::ExecResume>,
     config_context: Option<crate::request_context::RequestContext>,
+    /// The runner, decided once when the run is set up.
+    microvm: bool,
+}
+
+/// The live config reloader of a run. A microVM run gets none: a reloaded
+/// workflow would bring steps the admission matrix never saw, and a prompt
+/// step would run on the host.
+fn run_config_reloader(
+    microvm: bool,
+    reference: &crate::session_config::SessionConfigRef,
+    defaults_dir: Option<PathBuf>,
+    max_retries: usize,
+    config_env: Option<std::collections::BTreeMap<String, String>>,
+) -> Option<Box<dyn Fn() -> Result<Option<crate::engine::ReloadedWorkflow>> + Send + Sync>> {
+    if microvm {
+        return None;
+    }
+    crate::session_config::config_reloader_for_reference(
+        reference,
+        defaults_dir,
+        max_retries,
+        config_env,
+    )
+}
+
+/// Whether the configured runner is the microVM. Read once per run, at setup.
+fn runner_is_microvm() -> Result<bool> {
+    #[cfg(feature = "microvm-experimental")]
+    {
+        Ok(crate::app_config::AppConfig::load_runtime()?.runner
+            == crate::microvm::config::Runner::Microvm)
+    }
+    #[cfg(not(feature = "microvm-experimental"))]
+    {
+        Ok(false)
+    }
 }
 
 fn prepare_run_workspace(
@@ -5574,6 +5612,7 @@ fn setup_run_blocking(
     let workspace_mode = execution_workspace_mode(&state, options.requested_mode);
     quint::ensure_written_code(&state, workspace_mode)?;
     ensure_run_agent_auth(manager, &state, &config, workspace_mode, &state.flags)?;
+    let microvm = runner_is_microvm()?;
     let graph = prepare_run_graph(
         manager,
         id,
@@ -5581,9 +5620,12 @@ fn setup_run_blocking(
         config,
         after_pr,
         options.max_retries_override,
+        microvm,
     )?;
     #[cfg(feature = "microvm-experimental")]
-    ensure_runner_admits(&state, &graph.compiled, workspace_mode)?;
+    if microvm {
+        ensure_runner_admits(&state, &graph.compiled, workspace_mode)?;
+    }
     crate::base_ci::ensure_base_ci_not_failing(&state)?;
     if !after_pr && (state.repo.is_some() || state.pr_target.is_some()) {
         crate::forge::ensure_forge_available(crate::forge::session_forge(&state))?;
@@ -5609,32 +5651,44 @@ fn setup_run_blocking(
         dag: graph.dag,
         exec_resume: graph.exec_resume,
         config_context: options.config_context,
+        microvm,
     })
 }
 
 /// Admission for `runner: microvm` (DESIGN §6), before any workspace exists.
-/// Every unsupported feature is listed at once. A run that passes the matrix
-/// is still refused: the `MicroVM` launch path is complete as a library, but the
-/// session runtime is not connected to it yet, and a half-run must not start.
+/// Every unsupported feature is listed at once. Off unix the launch path does
+/// not exist, so a run that passes the matrix is still refused there.
 #[cfg(feature = "microvm-experimental")]
 fn ensure_runner_admits(
     state: &SessionState,
     compiled: &crate::workflow::CompiledWorkflow,
     workspace_mode: WorkspaceMode,
 ) -> Result<()> {
-    use crate::microvm::{admission, config::Runner};
-    if crate::app_config::AppConfig::load_runtime()?.runner == Runner::Local {
-        return Ok(());
-    }
+    use crate::microvm::admission;
     let feature_evidence = state.flags.get("evidence") == Some(&true);
-    let shape = admission::shape_of(compiled, workspace_mode, state.exec, feature_evidence);
+    let quint_review = state
+        .quint_run
+        .as_ref()
+        .is_some_and(crate::quint_workflow::Run::enabled);
+    let shape = admission::shape_of(
+        compiled,
+        workspace_mode,
+        state.exec,
+        feature_evidence,
+        quint_review,
+    );
     let refused = admission::refusals(&shape);
     if !refused.is_empty() {
         return Err(CruiseError::Other(admission::refusal_message(&refused)));
     }
-    Err(CruiseError::Other(
-        "runner: microvm is not connected to session runs yet, so this run cannot start; set runner: local in the app configuration".into(),
-    ))
+    #[cfg(not(unix))]
+    {
+        return Err(CruiseError::Other(
+            "runner: microvm is not available on this platform; set runner: local in the app configuration".into(),
+        ));
+    }
+    #[cfg(unix)]
+    Ok(())
 }
 
 fn prepare_run_graph(
@@ -5644,6 +5698,7 @@ fn prepare_run_graph(
     config: crate::config::WorkflowConfig,
     after_pr: bool,
     max_retries_override: Option<usize>,
+    fresh_graph: bool,
 ) -> Result<PreparedRunGraph> {
     let max_retries = crate::config::resolve_effective_max_retries(
         state.exec_retry_budget(max_retries_override),
@@ -5682,6 +5737,12 @@ fn prepare_run_graph(
             exec_resume = Some(selection);
         }
         entry
+    } else if fresh_graph {
+        // A microVM run starts a fresh VM seeded from the host worktree,
+        // which never receives the guest-side effects of earlier steps.
+        // Resuming mid-graph would skip steps whose work is not in the VM,
+        // so the workflow restarts from its first step.
+        dag.start.clone()
     } else {
         crate::graph::persistence::prepare_resume(
             &mut dag,
@@ -6155,6 +6216,7 @@ async fn execute_run(
     logging: (Option<Arc<dyn LogSink>>, bool),
     instructions: Option<&crate::instruction_inbox::RunInbox>,
 ) -> Result<usize> {
+    let microvm = setup.microvm;
     let (log_sink, batch_started) = logging;
     let id = claim.session_id();
     let handlers = runtime_run_handlers(claim, &sink, id);
@@ -6185,7 +6247,8 @@ async fn execute_run(
     .await?;
     let on_node_start =
         node_checkpoint_callback(manager.clone(), id.to_string(), manager.dag_path(id));
-    let config_reloader = crate::session_config::config_reloader_for_reference(
+    let config_reloader = run_config_reloader(
+        microvm,
         &setup.state.config,
         setup.state.workflow_defaults_dir().map(Path::to_path_buf),
         setup.max_retries,
@@ -6195,6 +6258,14 @@ async fn execute_run(
             .map(|context| context.config_env.clone()),
     );
     let workflow = crate::telemetry::Operation::phase("workflow");
+    // A microVM run starts its launch before the engine borrows the session.
+    // Its command steps then cross the tunnel through the guest workspace.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    let guest_launch = if microvm {
+        Some(start_guest_launch(manager, id, claim, setup, inputs).await?)
+    } else {
+        None
+    };
     let mut execution = {
         let ctx = crate::engine::ExecutionContext {
             usage_session_id: Some(id),
@@ -6241,6 +6312,10 @@ async fn execute_run(
         }
         _ => workflow.finish_result(&execution),
     }
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    if let Some(launch) = guest_launch {
+        finish_guest_launch(manager, launch, &execution, setup, &on_log).await?;
+    }
     refresh_run_after_execution(manager, id, setup, inputs, &mut execution);
     if let Ok(result) = &execution {
         quint::finish_review(
@@ -6259,6 +6334,9 @@ async fn execute_run(
         Err(error) => Err(error),
         Ok(_) if claim.token().is_cancelled() => Err(CruiseError::Interrupted),
         Ok(result) if setup.state.exec => Ok(result.failed),
+        // A microVM run's results are the imported reference; the local
+        // worktree was only the launch's base and has nothing to publish.
+        Ok(result) if microvm => Ok(result.failed),
         Ok(result) => {
             let failed = result.failed;
             let worktree = match &setup.workspace {
@@ -6279,6 +6357,107 @@ async fn execute_run(
         }
     }
 }
+/// Start a microVM run's launch and install its guest workspace as the
+/// tracker's workspace. The launch's driver task runs in the background; this
+/// task waits only until the VM is ready to run the workflow's command steps.
+/// A launch that cannot start fails the run before any step runs.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+async fn start_guest_launch(
+    manager: &SessionManager,
+    id: &str,
+    claim: &OperationClaim,
+    setup: &mut RunSetup,
+    inputs: &mut RunInputs,
+) -> Result<crate::microvm::session::GuestRun> {
+    // A re-run must not keep the previous attempt's reference: the field is
+    // cleared before anything starts, and only this run's own import sets it.
+    if setup.state.microvm_imported_ref.is_some()
+        && let Ok(mut state) = manager.load(id)
+    {
+        state.microvm_imported_ref = None;
+        manager.save(&state)?;
+        setup.state.microvm_imported_ref = None;
+    }
+    let resolved = crate::app_config::AppConfig::load_runtime()?
+        .microvm
+        .resolve()?;
+    let parts = crate::microvm::session::launch_parts(resolved).await?;
+    let base = crate::microvm::pack::pin_base(setup.workspace.path())?;
+    let plan = crate::microvm::run::LaunchPlan {
+        session: id.to_owned(),
+        repo: setup.workspace.path().to_path_buf(),
+        base,
+        // One reference per launch: a re-run never collides with the partial
+        // import of its failed or cancelled previous attempt.
+        reference: format!("refs/microvm/{id}/{}", uuid::Uuid::new_v4().simple()),
+        // The image's entrypoint serves its workspace here.
+        guest_workdir: "/workspace".into(),
+    };
+    let (launch, workspace) =
+        crate::microvm::session::connect_guest(parts, plan, claim.token()).await?;
+    inputs.tracker = crate::file_tracker::FileTracker::with_workspace(
+        setup.workspace.path().to_path_buf(),
+        workspace,
+    );
+    Ok(launch)
+}
+
+/// Report the workflow's outcome to the launch and record its import. A step
+/// failure is the workflow's outcome, not the launch's: the launch settles
+/// either way and its partial results are collected. The run's own result is
+/// decided by the caller.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+async fn finish_guest_launch(
+    manager: &SessionManager,
+    launch: crate::microvm::session::GuestRun,
+    execution: &Result<crate::engine::ExecutionResult>,
+    setup: &mut RunSetup,
+    on_log: &(dyn Fn(&str, &str) + Send + Sync),
+) -> Result<()> {
+    let outcome = match execution {
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("the workflow failed: {error}")),
+    };
+    let finished = launch.finish(outcome).await?;
+    let imported = match &finished.imported {
+        Some(crate::microvm::pack::ImportOutcome::Imported { reference, commit }) => {
+            on_log(
+                "info",
+                &format!("microVM results imported as {reference} ({commit})"),
+            );
+            // Load, set the one field and save: the checkpoint callbacks keep
+            // writing the record during the run, and saving the pre-run copy
+            // here would clobber them. The in-memory copy follows so the
+            // run's own reload keeps the reference.
+            let mut state = manager.load(&setup.state.id)?;
+            state.microvm_imported_ref = Some(reference.clone());
+            manager.save(&state)?;
+            setup.state.microvm_imported_ref = Some(reference.clone());
+            true
+        }
+        _ => false,
+    };
+    // A finished workflow only counts when its results actually came back:
+    // the launch must be settled and terminated, and the import must have
+    // landed. Anything else reports success for work nobody can see.
+    if execution.is_ok() {
+        let terminated = matches!(
+            finished.settled,
+            crate::microvm::lifecycle::Settled::Closed(
+                crate::microvm::ledger::LaunchState::Terminated
+            )
+        );
+        if !terminated || !imported {
+            return Err(CruiseError::Other(format!(
+                "microVM launch did not return the workflow's results (settled as {:?}, import {}); the run cannot complete",
+                finished.settled,
+                if imported { "landed" } else { "missing" }
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn refresh_run_after_execution(
     manager: &SessionManager,
     id: &str,
@@ -9105,6 +9284,38 @@ steps:
         clear_app_config_save_failure();
         fail_next_app_config_save();
         clear_app_config_save_failure();
+    }
+
+    #[test]
+    fn a_microvm_run_never_reloads_a_workflow_with_a_host_prompt_step() {
+        let _lock = crate::test_support::lock_process();
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+        let _home = isolate_application_config(dir.path());
+        let _sdk = crate::test_support::EnvGuard::remove("CRUISE_SDK");
+        let path = dir.path().join("workflow.yaml");
+        std::fs::write(
+            &path,
+            "command: [echo]\nsteps:\n  first:\n    command: 'true'\n",
+        )
+        .unwrap_or_else(|e| panic!("write initial config failed: {e}"));
+        let reference = crate::session_config::SessionConfigRef::File { path: path.clone() };
+        let local = run_config_reloader(false, &reference, None, 3, None)
+            .unwrap_or_else(|| panic!("a local run reloads"));
+        assert!(
+            run_config_reloader(true, &reference, None, 3, None).is_none(),
+            "a microVM run gets no reloader"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &path,
+            "command: [echo]\nsteps:\n  first:\n    command: 'true'\n  second:\n    prompt: 'runs on the host'\n",
+        )
+        .unwrap_or_else(|e| panic!("write updated config failed: {e}"));
+        let reloaded = local()
+            .unwrap_or_else(|e| panic!("reload failed: {e}"))
+            .unwrap_or_else(|| panic!("a local run sees the edited step"));
+        assert!(reloaded.compiled.steps.contains_key("second"));
     }
 
     #[test]

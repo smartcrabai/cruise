@@ -55,7 +55,7 @@ pub(super) fn all_running(home: &Path, processes: &[Identity]) -> bool {
 /// The commands running now, to be found again once their parents are gone.
 pub(super) fn commands(home: &Path, runtime: &[Identity]) -> Vec<Identity> {
     platform::list(&marker(home))
-        .map(|processes| targets(&processes, runtime, &[]))
+        .map(|processes| targets(&processes, runtime, &[], &std::collections::HashSet::new()))
         .unwrap_or_default()
 }
 
@@ -78,7 +78,11 @@ pub(super) fn stop_commands(
 /// its descendant. Elsewhere an orphan is only found in the worker's process
 /// group. That is enough to test the guest agent, but only Linux can be a guest.
 #[cfg(all(unix, feature = "microvm-experimental"))]
-pub(crate) fn stop_descendants(worker: u32, spare_worker: bool) -> Result<(), String> {
+pub(crate) fn stop_descendants(
+    worker: u32,
+    spare_worker: bool,
+    spared_pids: &HashSet<u32>,
+) -> Result<(), String> {
     let this = std::process::id();
     let list = || {
         let mut processes = platform::list_unmarked()?;
@@ -97,7 +101,7 @@ pub(crate) fn stop_descendants(worker: u32, spare_worker: bool) -> Result<(), St
         if spare_worker && runtime.is_empty() {
             return Err(std::io::Error::other("the worker already exited"));
         }
-        unix::stop(&runtime, &[], list, platform::signal)
+        unix::stop(&runtime, &[], spared_pids, list, platform::signal)
     };
     stop().map_err(|error| format!("could not confirm that guest processes stopped: {error}"))
 }
@@ -128,12 +132,18 @@ fn excluded(processes: &[Process]) -> HashSet<u32> {
 
 /// The processes to stop: the marked and known ones and the descendants of
 /// those and of the runtime, without the runtime itself.
-fn targets(processes: &[Process], runtime: &[Identity], known: &[Identity]) -> Vec<Identity> {
+fn targets(
+    processes: &[Process],
+    runtime: &[Identity],
+    known: &[Identity],
+    spared_pids: &HashSet<u32>,
+) -> Vec<Identity> {
     let excluded = excluded(processes);
     let spared: HashSet<Identity> = runtime.iter().copied().collect();
     let mut selected: HashSet<u32> = processes
         .iter()
         .filter(|process| !excluded.contains(&process.identity.pid))
+        .filter(|process| !spared_pids.contains(&process.identity.pid))
         .filter(|process| {
             process.marked
                 || spared.contains(&process.identity)
@@ -156,6 +166,7 @@ fn targets(processes: &[Process], runtime: &[Identity], known: &[Identity]) -> V
         .iter()
         .map(|process| process.identity)
         .filter(|identity| selected.contains(&identity.pid) && !spared.contains(identity))
+        .filter(|identity| !spared_pids.contains(&identity.pid))
         .collect()
 }
 
@@ -175,13 +186,14 @@ mod unix {
     pub(super) fn stop(
         runtime: &[Identity],
         known: &[Identity],
+        spared_pids: &HashSet<u32>,
         list: impl Fn() -> io::Result<Vec<Process>>,
         signal: impl Fn(Identity, i32) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut result = runtime
             .iter()
             .try_for_each(|identity| signal(*identity, libc::SIGSTOP))
-            .and_then(|()| kill_targets(runtime, known, list, &signal));
+            .and_then(|()| kill_targets(runtime, known, spared_pids, list, &signal));
         for identity in runtime {
             result = result.and(signal(*identity, libc::SIGCONT));
         }
@@ -191,6 +203,7 @@ mod unix {
     fn kill_targets(
         runtime: &[Identity],
         known: &[Identity],
+        spared_pids: &HashSet<u32>,
         list: impl Fn() -> io::Result<Vec<Process>>,
         signal: &impl Fn(Identity, i32) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -198,7 +211,15 @@ mod unix {
         // Killed processes stay targets: their children are reparented and would
         // otherwise drop out of the tree.
         let mut frozen = HashSet::new();
-        let froze = freeze(&mut frozen, deadline, runtime, known, &list, signal);
+        let froze = freeze(
+            &mut frozen,
+            deadline,
+            runtime,
+            known,
+            spared_pids,
+            &list,
+            signal,
+        );
         // Even when freezing failed: nothing may stay stopped.
         let mut killed = Ok(());
         for identity in &frozen {
@@ -207,7 +228,7 @@ mod unix {
         froze.and(killed)?;
         loop {
             let processes = list()?;
-            let mut survivors = targets(&processes, runtime, known);
+            let mut survivors = targets(&processes, runtime, known, spared_pids);
             survivors.extend(
                 processes
                     .iter()
@@ -234,11 +255,12 @@ mod unix {
         deadline: Instant,
         runtime: &[Identity],
         known: &[Identity],
+        spared_pids: &HashSet<u32>,
         list: &impl Fn() -> io::Result<Vec<Process>>,
         signal: &impl Fn(Identity, i32) -> io::Result<()>,
     ) -> io::Result<()> {
         loop {
-            let mut found = targets(&list()?, runtime, known);
+            let mut found = targets(&list()?, runtime, known, spared_pids);
             found.retain(|identity| !frozen.contains(identity));
             if found.is_empty() {
                 return Ok(());
@@ -257,6 +279,7 @@ mod unix {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{Identity, Process};
+    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::fs;
     use std::io::{self, Read as _};
@@ -382,7 +405,7 @@ mod platform {
     }
 
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
-        super::unix::stop(runtime, known, || list(marker), signal)
+        super::unix::stop(runtime, known, &HashSet::new(), || list(marker), signal)
     }
 
     /// The subreaper's process tree is complete without groups.
@@ -491,7 +514,7 @@ mod platform {
 
     #[cfg(unix)]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
-        super::unix::stop(runtime, known, || list(marker), signal)
+        super::unix::stop(runtime, known, &HashSet::new(), || list(marker), signal)
     }
 
     #[cfg(unix)]
@@ -531,7 +554,8 @@ mod platform {
     #[cfg(not(unix))]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
         let system = system()?;
-        for identity in super::targets(&processes(&system, marker), runtime, known) {
+        for identity in super::targets(&processes(&system, marker), runtime, known, &HashSet::new())
+        {
             if let Some(process) = system.process(Pid::from_u32(identity.pid))
                 && process.start_time() == identity.start
             {

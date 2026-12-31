@@ -31,6 +31,9 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// unanswered. A launch that times out is `unknown`, a probe is `unreachable`,
 /// a get or terminate is `unknown`, and a list is unavailable.
 pub const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest an interrupted launch collects partial results before it is
+/// terminated regardless.
+pub const INTERRUPT_COLLECT_LIMIT: Duration = Duration::from_secs(90);
 
 /// Everything a launch needs from its environment.
 pub struct Env<'a> {
@@ -502,6 +505,16 @@ fn abandons_workflow(state: LaunchState) -> bool {
     )
 }
 
+/// Whether an abandoned launch has done everything a host can do before it may
+/// be left open: its bound VM is confirmed gone. A launch with no bound VM is
+/// not done; its nonce hunt continues until a VM is found and terminated, or
+/// its deadline passes. A launch whose identity was never proven stays open
+/// and flagged until that deadline, by design.
+#[must_use]
+pub fn wound_down(ledger: &Ledger) -> bool {
+    ledger.state == LaunchState::Terminating && !ledger.identity_proven && ledger.vm_terminated
+}
+
 /// Make one persisted transition, or report that the environment must settle first.
 ///
 /// # Errors
@@ -637,22 +650,34 @@ async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, Ledg
     }
 }
 
+/// Abandon the workflow of a launch whose workflow has not finished, for a
+/// cancellation the host learned outside the workload. Does nothing once the
+/// workflow is over: collection then runs to completion either way.
+///
+/// # Errors
+///
+/// Returns an error if a write fails.
+pub async fn abandon(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError> {
+    if abandons_workflow(launch.ledger().state) {
+        interrupt(env, launch).await?;
+    }
+    Ok(())
+}
+
 /// Stop the workload and keep its partial results, then move to teardown with
 /// an interruption failure. A VM whose identity was never proven gets no
 /// workload hooks at all: it is not known to be ours.
 async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
-    let (launch_id, proven, max_lifetime_secs) = {
+    let (launch_id, proven) = {
         let ledger = launch.ledger();
-        (
-            ledger.launch_id.clone(),
-            ledger.identity_proven,
-            ledger.max_lifetime_secs,
-        )
+        (ledger.launch_id.clone(), ledger.identity_proven)
     };
     if proven {
-        // Results are best effort. The VM is terminated next either way.
+        // Results are best effort, and a guest may stall any of them. The
+        // collect is capped well below the lifetime, so the VM is terminated
+        // next either way.
         let _ = bounded(env.workload.stop(&launch_id)).await;
-        let _ = collect(env, &launch_id, max_lifetime_secs).await;
+        let _ = bounded_for(INTERRUPT_COLLECT_LIMIT, env.workload.collect(&launch_id)).await;
     }
     advance(env, launch, |next| {
         next.failure = Some(FailureReason::Interrupted);

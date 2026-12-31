@@ -36,6 +36,9 @@ pub struct RunShape {
     pub host_file_conditions: bool,
     /// The workflow has an `option` step, which waits for a host user's choice.
     pub interactive_steps: bool,
+    /// Quint review is on: it verifies the host's tree and may run a
+    /// write-capable fix agent there.
+    pub quint_review: bool,
 }
 
 /// One refused feature with the reason shown to the user.
@@ -78,6 +81,12 @@ pub fn refusals(shape: &RunShape) -> Vec<Refusal> {
         refuse(
             "after-pr steps and pull requests",
             "after-pr steps need the local worktree and CI waits that a MicroVM run cannot keep alive",
+        );
+    }
+    if shape.quint_review {
+        refuse(
+            "quint review",
+            "quint review verifies the host's worktree and may run a write-capable fix agent there, which a MicroVM run does not use",
         );
     }
     if shape.feature_evidence {
@@ -127,6 +136,7 @@ pub fn shape_of(
     workspace: WorkspaceMode,
     exec: bool,
     feature_evidence: bool,
+    quint_review: bool,
 ) -> RunShape {
     let backend = if !compiled.command.is_empty() {
         Backend::Command
@@ -152,6 +162,7 @@ pub fn shape_of(
         prompt_steps: found.prompt_steps,
         host_file_conditions: found.host_file_conditions,
         interactive_steps: found.interactive_steps,
+        quint_review,
     }
 }
 
@@ -226,6 +237,7 @@ mod tests {
             prompt_steps: false,
             host_file_conditions: false,
             interactive_steps: false,
+            quint_review: false,
         }
     }
 
@@ -348,27 +360,34 @@ mod tests {
     }
 
     #[test]
+    fn quint_review_is_refused_because_it_writes_to_the_host_tree() {
+        let command_only = compiled_from("name: t\nsteps:\n  build:\n    command: cargo build\n");
+        let shape = shape_of(&command_only, WorkspaceMode::Worktree, false, false, true);
+        assert_eq!(features(&shape), ["quint review"]);
+    }
+
+    #[test]
     fn shape_reads_the_compiled_workflow() {
         let command_only = compiled_from("name: t\nsteps:\n  build:\n    command: cargo build\n");
-        let shape = shape_of(&command_only, WorkspaceMode::Worktree, false, false);
+        let shape = shape_of(&command_only, WorkspaceMode::Worktree, false, false, false);
         assert_eq!(shape.backend, Backend::Jcode);
         assert!(refusals(&shape).is_empty(), "{shape:?}");
 
         let prompt = compiled_from("name: t\nsteps:\n  plan:\n    prompt: hello\n");
-        let shape = shape_of(&prompt, WorkspaceMode::Worktree, false, false);
+        let shape = shape_of(&prompt, WorkspaceMode::Worktree, false, false, false);
         assert!(shape.prompt_steps);
         assert_eq!(features(&shape), ["prompt steps"]);
 
         let guarded = compiled_from(
             "name: t\nsteps:\n  build:\n    command: cargo build\n    when:\n      exists: Cargo.toml\n",
         );
-        let shape = shape_of(&guarded, WorkspaceMode::Worktree, false, false);
+        let shape = shape_of(&guarded, WorkspaceMode::Worktree, false, false, false);
         assert_eq!(features(&shape), ["when.exists"]);
 
         let with_env = compiled_from(
             "name: t\nenv:\n  TOKEN: x\nsteps:\n  build:\n    command: cargo build\n",
         );
-        let shape = shape_of(&with_env, WorkspaceMode::Worktree, false, false);
+        let shape = shape_of(&with_env, WorkspaceMode::Worktree, false, false, false);
         assert_eq!(features(&shape), ["workflow env"]);
     }
 

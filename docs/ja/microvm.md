@@ -4,7 +4,7 @@ MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成�
 
 ## 状態
 
-`runner: microvm` はアプリ設定で受け付けますが、これを選んだ run は何も始める前に拒否されます。session runtime はまだ MicroVM の launch 経路に接続されていないため、拒否理由は `runner: local` に設定するよう案内します。launch driver、ledger、operator command、guest agent は存在し、library としてテストされています。session run を driver に接続することと 600 秒の command 上限の撤廃は次の段階です。
+`runner: microvm` は session の command step を MicroVM 内で実行します。run ごとに launch を 1 つ起動し、driver が決着させ、結果は `refs/microvm/<session>/<launch>` として取り込まれます (launch ごとに 1 つの reference。re-run が前回の attempt と衝突しません)。VM で動くのは command step だけです。command step には 1 command あたりの時間上限がなく、終了するか VM の残り寿命が尽きるまで動きます。host に依存する step (prompt step、`when.exists`、after-pr step、`option`、workflow の `env`、`mcp_servers`) は run の開始前に拒否されます。
 
 ## 設定
 

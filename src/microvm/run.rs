@@ -2,8 +2,9 @@
 //! controller and the workload into one launch, and enforces the host-side
 //! limits of DESIGN §5.3 before anything reaches AWS.
 //!
-//! The session runtime is not connected yet; this module is the seam it will
-//! call. Tests drive it with a fake controller and a fake transport.
+//! A session run reaches this module through [`super::session`], which starts
+//! the launch's driver task. Tests drive it with a fake controller and a fake
+//! transport.
 
 use super::config::ResolvedMicrovm;
 use super::controller::Controller;
@@ -147,6 +148,7 @@ pub struct Ports {
 /// Returns an error when the budget or the ledger refuse the intent, or when a
 /// ledger write fails mid-flight. Workflow failure is not an error here: it is
 /// part of the settlement.
+#[expect(clippy::too_many_arguments)]
 pub async fn run_launch(
     store: &LedgerStore,
     controller: &dyn Controller,
@@ -155,6 +157,7 @@ pub async fn run_launch(
     plan: &LaunchPlan,
     executor: Option<Execution>,
     clock: &dyn Clock,
+    cancel: Option<&crate::cancellation::CancellationToken>,
 ) -> Result<Finished> {
     let Ports {
         endpoints,
@@ -214,10 +217,37 @@ pub async fn run_launch(
         lifecycle::begin(&env, &mut launch).await?;
         // Each pass makes at most one transition or one poll. Between passes the
         // runner waits, so a long workflow is polled, not spun on.
+        let mut abandoned = false;
         loop {
+            // A cancelled run abandons its workflow even before it starts:
+            // waiting it out would bill the VM for nothing.
+            if !abandoned
+                && cancel.is_some_and(crate::cancellation::CancellationToken::is_cancelled)
+            {
+                lifecycle::abandon(&env, &mut launch).await?;
+                abandoned = true;
+            }
             match lifecycle::drive(&env, &mut launch).await? {
                 Settled::Closed(state) => return Ok(Settled::Closed(state)),
-                Settled::Waiting(_) => tokio::time::sleep(POLL_INTERVAL).await,
+                Settled::Waiting(state) => {
+                    // An abandoned launch the host can wind down returns here, so
+                    // its caller can exit; the record stays open by design.
+                    if abandoned && lifecycle::wound_down(launch.ledger()) {
+                        return Ok(Settled::Waiting(state));
+                    }
+                    let wait = tokio::time::sleep(POLL_INTERVAL);
+                    match cancel {
+                        // Once abandoned the token has already fired: racing it
+                        // again would return at once and spin.
+                        Some(token) if !abandoned => {
+                            tokio::select! {
+                                () = wait => {}
+                                () = token.cancelled() => {}
+                            }
+                        }
+                        _ => wait.await,
+                    }
+                }
             }
         }
     }

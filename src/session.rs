@@ -171,6 +171,10 @@ pub struct SessionState {
     /// PR URL created after workflow completion.
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// The reference a `MicroVM` run's results were imported as, for example
+    /// `refs/microvm/<session>/<launch>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microvm_imported_ref: Option<String>,
     /// Manifest of workspace evidence copied into the session record on completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_manifest: Option<PathBuf>,
@@ -361,6 +365,7 @@ impl SessionState {
         Self {
             id,
             managed_child: None,
+            microvm_imported_ref: None,
             base_dir,
             phase: SessionPhase::AwaitingApproval,
             config,

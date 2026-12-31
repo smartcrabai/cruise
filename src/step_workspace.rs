@@ -67,15 +67,8 @@ pub(crate) struct CommandRun<'a> {
 pub(crate) enum Workspace {
     #[default]
     Local,
-    /// Built by the `MicroVM` session runner, which is not connected to session
-    /// runs yet; until it is, a run can never reach this variant.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by the MicroVM session runner once it is connected to session runs"
-        )
-    )]
+    /// Built by a `MicroVM` run once its VM is ready; its command steps run in
+    /// the guest.
     Guest(Arc<dyn GuestWorkspace>),
 }
 

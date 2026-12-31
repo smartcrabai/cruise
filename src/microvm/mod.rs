@@ -45,6 +45,8 @@ pub mod run;
 #[cfg(unix)]
 pub mod serve;
 #[cfg(unix)]
+pub mod session;
+#[cfg(unix)]
 mod streams;
 #[cfg(unix)]
 mod tunnel;

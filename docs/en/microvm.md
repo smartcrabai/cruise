@@ -4,7 +4,7 @@ MicroVM isolation is an experimental, unfinished feature behind the `microvm-exp
 
 ## Status
 
-`runner: microvm` is accepted in the app configuration, but a run that selects it is refused before anything starts. The session runtime is not connected to the MicroVM launch path yet, so the refusal says to set `runner: local`. The launch driver, the ledger, the operator commands and the guest agent exist and are tested as a library. Connecting session runs to the driver, and lifting the 600-second command cap, are the next slice.
+`runner: microvm` runs a session's command steps in a MicroVM. Each run starts one launch, which the driver settles and whose results are imported as `refs/microvm/<session>/<launch>` (one reference per launch, so a re-run never collides with a previous attempt). Only command steps run in the VM. Command steps run without a per-command time limit, so a step runs until it exits or the VM's remaining lifetime ends. Steps that need the host (prompt steps, `when.exists`, after-pr steps, `option`, workflow `env`, `mcp_servers`) are refused before the run starts.
 
 ## Configuration
 
