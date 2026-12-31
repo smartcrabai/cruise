@@ -140,8 +140,35 @@ pub enum CruiseError {
     #[error("{0}")]
     Other(String),
 
+    /// A guest export that the microVM pack import refuses. Names the offending paths.
+    #[error(transparent)]
+    PackRefusal(#[from] PackRefusal),
+
     #[error("step paused by user interrupt")]
     StepPaused,
+}
+
+/// Why a guest export is refused on import. Each variant names what to fix.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum PackRefusal {
+    #[error("symbolic links differ from the base: {}", .0.join(", "))]
+    SymlinkSet(Vec<String>),
+    #[error("gitlinks differ from the base: {}", .0.join(", "))]
+    GitlinkSet(Vec<String>),
+    #[error("entry {0} collides with a base symbolic link")]
+    CollidesWithLink(String),
+    #[error("entry {0} has a component that folds to an empty name")]
+    EmptyName(String),
+    #[error(
+        "entry {0} has a non-ASCII name, which is refused while the base has links or submodules"
+    )]
+    NonAsciiName(String),
+    #[error(
+        "entry {0} has a short-name (~N) form, which is refused while the base has links or submodules"
+    )]
+    ShortNameAlias(String),
+    #[error("root .gitmodules differs from the base: {}", .0.join(", "))]
+    GitmodulesChanged(Vec<String>),
 }
 
 pub type Result<T> = std::result::Result<T, CruiseError>;
@@ -199,6 +226,7 @@ impl CruiseError {
             Self::ReadOnlyVerificationFailed(_) => "read_only_verification_failed",
             Self::Untrusted(_) => "untrusted_directory",
             Self::Other(_) => "other",
+            Self::PackRefusal(_) => "pack_refusal",
             Self::StepPaused => "paused",
         }
     }

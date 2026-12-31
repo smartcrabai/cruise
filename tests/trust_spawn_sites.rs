@@ -68,7 +68,7 @@ const GIT_AND_FORGE: &[Site] = &[
         "run_process_output_cancelled_with_env",
         1,
     ),
-    ("src/trusted_git.rs", "git_command", 1),
+    ("src/trusted_git.rs", "trusted_command", 1),
     ("src/workflow_call.rs", "fetch_github_file_once", 1),
     ("src/workflow_packages.rs", "gh_jq", 1),
     ("src/workspace.rs", "git_stdout", 1),

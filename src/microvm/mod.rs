@@ -17,6 +17,8 @@ pub mod lifecycle;
 #[cfg(unix)]
 pub(crate) mod messages;
 #[cfg(unix)]
+pub mod pack;
+#[cfg(unix)]
 pub mod proxy;
 #[cfg(unix)]
 pub mod reconcile;
