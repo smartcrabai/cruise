@@ -5,6 +5,8 @@ pub mod aws;
 #[cfg(unix)]
 pub(crate) mod bridge;
 #[cfg(unix)]
+pub mod connect;
+#[cfg(unix)]
 pub mod controller;
 pub mod egress;
 #[cfg(unix)]
@@ -19,6 +21,8 @@ pub mod lifecycle;
 #[cfg(unix)]
 pub(crate) mod messages;
 #[cfg(unix)]
+pub mod namespace;
+#[cfg(unix)]
 pub mod pack;
 #[cfg(unix)]
 pub mod proxy;
@@ -28,6 +32,8 @@ pub mod reconcile;
 pub(crate) mod records;
 #[cfg(unix)]
 mod relay;
+#[cfg(unix)]
+pub mod serve;
 #[cfg(unix)]
 mod streams;
 #[cfg(unix)]

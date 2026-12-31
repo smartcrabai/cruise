@@ -1,9 +1,15 @@
 # Guest image for one Cruise MicroVM task. Experimental.
 #
 # Limits, stated here and in docs/*/microvm.md:
-# - This image has NO MicroVM transport yet. The guest agent speaks only framed
-#   messages on stdin and stdout, so this image works only over stdio (for
-#   example `docker run -i`). Nothing connects the MicroVM ingress to it.
+# - The entrypoint is the in-VM endpoint (`microvm-serve`) on port 8080. It
+#   serves `/identity`, takes the launch nonce from the `/run` hook and runs one
+#   tunnel session. The platform's ingress checks the auth token before a
+#   request reaches it. The endpoint does not check tokens itself.
+# - The endpoint runs as root, because it needs namespaces. It starts each
+#   session's guest agent as PID 1 of new PID, network and mount namespaces,
+#   then drops to uid 10001 with no capabilities for the agent and the model's
+#   processes. Running this image needs CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_SETUID,
+#   CAP_SETGID and CAP_SETPCAP, so it cannot run as a non-root USER.
 # - The agent runs as a non-root user, so it does not install the proxy CA into
 #   the system trust store. Tools that ignore the CA environment variables will
 #   reject the proxy certificates.
@@ -13,7 +19,8 @@
 # jcode pin file. Dockerfile.dockerignore next to this file limits the context:
 #   docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 #
-# The guest agent is PID 1. There is no service manager and no init wrapper.
+# There is no service manager and no init wrapper. The guest agent is PID 1 of
+# its own PID namespace, not of the VM.
 
 # Digests were read from the Docker Hub registry for the tags shown.
 ARG RUST_IMAGE=rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be
@@ -60,6 +67,9 @@ COPY --from=jcode /opt/jcode/jcode /opt/jcode/jcode
 ENV HOME=/home/cruise \
     JCODE_HOME=/home/cruise/.local/state/jcode \
     JCODE_NO_TELEMETRY=1
-USER cruise
+# Root for the endpoint. The session's agent and the model's processes run as
+# `cruise` (uid 10001), see the header above.
+USER root
 WORKDIR /workspace
-ENTRYPOINT ["/usr/local/bin/cruise-runtime", "internal", "microvm-guest", "--jcode", "/opt/jcode/jcode", "--workdir", "/workspace"]
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/cruise-runtime", "internal", "microvm-serve", "--jcode", "/opt/jcode/jcode", "--workdir", "/workspace"]

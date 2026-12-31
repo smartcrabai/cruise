@@ -22,10 +22,10 @@ locals {
   image_arns = [local.image_arn, "${local.image_arn}:*"]
 
   connector_arn = aws_lambdacore_network_connector.egress.arn
-  # Only NO_INGRESS is granted. The guest has no inbound endpoint. HTTP_INGRESS
-  # is not granted because nothing consumes it. Whether a run request must name
-  # NO_INGRESS at all is unverified on AWS.
+  # HTTP_INGRESS carries the host's tunnel to the VM's endpoint (DESIGN §3.2).
+  # NO_INGRESS stays granted until R1 shows whether a run must name it at all.
   ingress_connector_arns = [
+    "arn:${local.partition}:lambda:${var.region}:aws:network-connector:aws-network-connector:HTTP_INGRESS",
     "arn:${local.partition}:lambda:${var.region}:aws:network-connector:aws-network-connector:NO_INGRESS",
   ]
   # The image build uses this AWS-managed connector when it is not given one.

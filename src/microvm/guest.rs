@@ -5,9 +5,9 @@
 //! It also offers the host's egress relay to guest programs as an HTTP proxy on
 //! the loopback address.
 //!
-//! Requirement, not yet implemented here: a later in-VM launcher must start this
-//! agent as PID 1 in fresh PID, network and mount namespaces. The checks in
-//! `verify_isolation` refuse to run otherwise; they catch misconfiguration only.
+//! `namespace` starts this agent as PID 1 in fresh PID, network and mount
+//! namespaces. The checks in `verify_isolation` refuse to run otherwise; they
+//! catch misconfiguration only.
 
 use super::streams::Streams;
 use super::tunnel::{

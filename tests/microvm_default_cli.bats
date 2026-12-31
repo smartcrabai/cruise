@@ -64,7 +64,8 @@ assert_commands() {
     evidence-prepare evidence-validate evidence-refresh-check evidence-republish help \
     ${optional_commands[@]+"${optional_commands[@]}"}
 
-  for command in microvm-egress microvm-isolation microvm-bridge microvm-guest; do
+  for command in microvm-egress microvm-isolation microvm-bridge microvm-guest \
+    microvm-serve microvm-connect microvm-namespace; do
     run "$cruise_bin" internal "$command"
     [ "$status" -eq 2 ]
     [[ "$output" == *"unrecognized subcommand '$command'"* ]]

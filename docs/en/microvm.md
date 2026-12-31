@@ -43,11 +43,21 @@ Build the guest image from the repository root:
 docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 ```
 
-The image has the `cruise-runtime` guest agent, built with `microvm-experimental`, and jcode v1.11.7 for arm64. The jcode archive and its binary are checked against `tests/fixtures/microvm_isolation/jcode.sha256`. The builder image is pinned by digest. The guest agent is PID 1.
+The image has the `cruise-runtime` guest agent, built with `microvm-experimental`, and jcode v1.11.7 for arm64. The jcode archive and its binary are checked against `tests/fixtures/microvm_isolation/jcode.sha256`. The builder image is pinned by digest.
+
+The entrypoint is the in-VM endpoint, `cruise-runtime internal microvm-serve`, on port 8080. It serves three things:
+
+- `GET /identity` answers with the launch nonce. The nonce is the body of the `POST /run` lifecycle hook.
+- `GET /tunnel` upgrades to one WebSocket session. Its binary messages are the guest agent's stdin and stdout. A VM serves one session, and a second one gets HTTP 409.
+- The endpoint does not check auth tokens. The platform checks them at the ingress, so the endpoint must not be reachable any other way.
+
+Each session's guest agent runs as PID 1 of new PID, network and mount namespaces. Its network has only loopback, with a loopback resolver, and it reaches neither the endpoint's listener nor the endpoint's secrets. The agent then drops to uid 10001 with no capabilities.
+
+The host side is `cruise internal microvm-connect --config <file>`. It dials the endpoint's `wss://` URL with the token in the `X-aws-proxy-auth` header, then relays its own stdin and stdout over the WebSocket. The bridge runs it as its guest command. Its command file names it by absolute path: `argv` is `["<absolute path to cruise>", "internal", "microvm-connect", "--config", "<absolute path to the config>"]`. The config is a JSON object `{"url": "...", "token": "..."}`, mode 0600, owned by the user that runs the bridge. The token never appears in `argv`.
 
 Limits:
 
-- **No MicroVM transport yet.** The guest agent speaks only framed messages on stdin and stdout, so the image works only over stdio, for example with `docker run -i`. Nothing connects the MicroVM ingress to it.
+- The endpoint runs as root, because it needs namespaces. The image therefore cannot run as a non-root `USER`. Running it needs `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SETUID`, `CAP_SETGID` and `CAP_SETPCAP`.
 - The agent runs as a non-root user and does not install the proxy CA into the system trust store. Tools that ignore the CA environment variables will reject the proxy's certificates.
 - Arm64 only.
 
@@ -55,9 +65,11 @@ Open items, unverified on AWS. They MUST be checked on AWS before any isolation 
 
 - Whether `RunMicrovm` without a connector defaults to `INTERNET_EGRESS`, and whether `lambda:PassNetworkConnector` is checked on that default. If it defaults to `INTERNET_EGRESS` and the permission is not checked, the run policy does not stop a run that omits the isolated connector. No condition key is assumed.
 - Whether `GetMicrovm`, `TerminateMicrovm` and `CreateMicrovmAuthToken` are authorized on the image ARN or on a VM ARN. The policy uses the image ARN.
-- Whether a run must name `NO_INGRESS`, and whether the build writes to `/aws/lambda-microvms/<image name>`.
+- Whether a run must name `NO_INGRESS`, and whether the build writes to `/aws/lambda-microvms/<image name>`. The run policy grants `HTTP_INGRESS` for the tunnel and keeps `NO_INGRESS` until this is known.
+- Whether the platform delivers the `/run` hook to port 8080 at `/run` with the nonce as its body, as the AWS SDK documents for `run_hook_payload`. The endpoint refuses a different nonce for a VM that already has one.
+- The WebSocket's lifetime, the token's expiry, and whether a session survives them.
 - The connector operator role's trust policy, and the IAM actions as a whole.
 
 Not available yet: the `cruise microvm build-image` and `cruise microvm doctor` commands, and running a task in a MicroVM. Until they exist, nothing in this section starts a task.
 
-Checks run for this change: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The Dockerfile was never built. Nothing was applied to real AWS.
+Checks run for this change: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The endpoint and the host relay were run as the real binaries in a privileged Linux container, with a stand-in for the worker, and the guest's isolation checks passed inside the namespaces. The Dockerfile was never built. Nothing was started on AWS.
