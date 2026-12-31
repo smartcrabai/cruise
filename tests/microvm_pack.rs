@@ -1003,8 +1003,17 @@ fn case_alias_climb_is_refused_by_the_exact_link_set() {
 }
 
 #[test]
-fn github_aliases_stop_the_import_like_github_would() {
+fn ci_configuration_and_its_aliases_stop_the_import() {
     for path in [
+        ".gitlab-ci.yml",
+        ".GitLab-CI.yml",
+        "GITLAB~1.YML",
+        ".gitlab/ci/build.yml",
+        ".circleci/config.yml",
+        ".circleci./config.yml",
+        ".buildkite/pipeline.yml",
+        "Jenkinsfile",
+        "services/api/jenkinsfile",
         "GITHUB~1/ci.yml",
         ".github./ci.yml",
         ".github /ci.yml",
@@ -1026,7 +1035,7 @@ fn github_aliases_stop_the_import_like_github_would() {
             ImportOutcome::WorkflowChangesStopped {
                 paths: vec![path.to_string()],
             },
-            "{path} was not treated as .github"
+            "{path} was not treated as CI configuration"
         );
         assert!(!ref_exists(&repo), "{path} created a ref");
     }

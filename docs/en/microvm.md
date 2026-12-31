@@ -49,7 +49,7 @@ After a successful run Cruise pushes the imported result and creates a draft pul
 
 - The commit has your Git identity and the run's base commit as its parent. It is kept as `refs/microvm/<session>/<launch>.pr`, and a retry pushes it again.
 - The workflow's model writes the title and the description from the plan and the changes, without any tools. The session's title is used when the workflow has no jcode model, the pinned release is missing, or the model gives no description.
-- A run that changes anything below `.github/` is stopped. Nothing is pushed. Make such changes yourself.
+- A run that changes CI configuration is stopped. That is anything below `.github/`, and the files of other CI services in any directory, such as `.gitlab-ci.yml`, `.gitlab/ci/`, `.circleci/`, `.buildkite/` and `Jenkinsfile`. Nothing is pushed. Make such changes yourself.
 - A run without changes creates no pull request.
 
 ## Operator commands
@@ -79,6 +79,7 @@ Admission checks a run's shape before the workspace exists. Every unsupported fe
 - workflow `mcp_servers`. They run on the host.
 - `advisor` steps and `computer_use`. They act on the host.
 - shell rules in `disallowed_tools`. The VM does not enforce them.
+- a prompt step in a `parallel` block. One tool call of the model can run for 10 minutes, and the VM answers no step beside it until that call ends. `parallel` blocks of command steps work.
 - `when.exists`. It reads the host's files.
 - `option` steps. They wait for a choice from a user on the host.
 

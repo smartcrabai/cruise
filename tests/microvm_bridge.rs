@@ -516,6 +516,34 @@ fn bash_succeeds_once_no_guest_work_is_left() {
     assert_eq!(bridge.result(2)["output"], "finished");
 }
 
+/// The agent cannot tell the processes of open calls apart, so a finished call is
+/// answered only once a sibling's call is over too. A step's status poll has 60
+/// seconds, and a model's Bash up to ten minutes. This is why admission refuses a
+/// prompt in a parallel block. When it no longer holds, that refusal can go.
+#[test]
+fn a_finished_call_waits_for_a_siblings_open_bash() {
+    let fixture = Fixture::new();
+    ok(fs::write(
+        fixture.guest("hook-2"),
+        "(until [ -f \"$dir/release\" ]; do sleep 0.05; done\n\
+         printf '{\"type\":\"result\",\"id\":%s,\"output\":\"sibling\"}\\n' \"$id\") &\n",
+    ));
+    fixture.reply(3, &[result(json!({"output": "polled"}))]);
+    let mut bridge = fixture.ready();
+    bridge.send(&fixture.call(2, "bash", json!({"command": "a long build"})));
+    fixture.wait_for_requests(2);
+    bridge.send(&fixture.call(3, "bash", json!({"command": "poll"})));
+    fixture.wait_for_requests(3);
+    assert_eq!(
+        bridge.frames.recv_timeout(Duration::from_secs(2)),
+        Err(RecvTimeoutError::Timeout),
+        "the poll was answered beside an open call"
+    );
+    ok(fs::write(fixture.guest("release"), ""));
+    assert_eq!(bridge.result(3)["output"], "polled");
+    assert_eq!(bridge.result(2)["output"], "sibling");
+}
+
 /// A worker reply says nothing about processes that outlived it. The guest agent
 /// must stop them before it passes the success on.
 #[test]

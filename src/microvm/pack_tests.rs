@@ -55,6 +55,46 @@ fn github_aliases_are_matched_in_every_form() {
 }
 
 #[test]
+fn ci_configuration_is_matched_in_every_form() {
+    for prefix in crate::e2e_guard::CI_PREFIXES {
+        let path = format!("{prefix}deploy.yml");
+        assert!(names::is_ci_config(&path), "{path:?}");
+        assert!(names::is_ci_config(&path.to_uppercase()), "{path:?}");
+    }
+    for path in crate::e2e_guard::CI_FILES {
+        assert!(names::is_ci_config(path), "{path:?}");
+        assert!(names::is_ci_config(&path.to_uppercase()), "{path:?}");
+    }
+    for path in [
+        ".gitlab-ci.yml.",
+        ".gitlab-ci.yml ",
+        ".git\u{200c}lab-ci.yml",
+        "GITLAB~1.YML",
+        "JENKIN~1",
+        "services/api/.gitlab-ci.yml",
+        ".gitlab./ci /build.yml",
+        "GITLAB~2/ci/build.yml",
+        "CIRCLE~1/config.yml",
+        "BUILDK~1/pipeline.yml",
+    ] {
+        assert!(names::is_ci_config(path), "{path:?}");
+    }
+    for path in [
+        "gitlab-ci.yml",
+        ".gitlab-ci.yml.md",
+        ".gitlab/issue_templates/bug.md",
+        ".gitlab/ci",
+        ".circleci",
+        "circleci/config.yml",
+        "docs/Jenkinsfile.md",
+        "jenkin~a",
+        "gitlab~.yml",
+    ] {
+        assert!(!names::is_ci_config(path), "{path:?}");
+    }
+}
+
+#[test]
 fn check_path_refuses_names_that_hide_or_spoof_text() {
     assert!(message(names::check_path("a\u{1b}[2Kb.txt")).contains("control or bidirectional"));
     assert!(message(names::check_path("a\u{202e}txt.exe")).contains("control or bidirectional"));

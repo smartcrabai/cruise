@@ -49,7 +49,7 @@ run が成功すると、Cruise は取り込んだ結果を push し、draft の
 
 - commit は利用者の Git identity を使い、run の base commit を親に持ちます。`refs/microvm/<session>/<launch>.pr` として残り、再試行では同じ commit を push します。
 - title と説明は、workflow の model が plan と変更内容から tool なしで書きます。workflow に jcode の model がない場合、固定版がない場合、model が説明を返さない場合は、session の title を使います。
-- `.github/` 以下を変更した run は停止します。何も push しません。その変更は自分で行ってください。
+- CI 設定を変更した run は停止します。対象は `.github/` 以下と、`.gitlab-ci.yml`、`.gitlab/ci/`、`.circleci/`、`.buildkite/`、`Jenkinsfile` など他の CI service のファイル (どの directory にあっても) です。何も push しません。その変更は自分で行ってください。
 - 変更がない run は pull request を作りません。
 
 ## operator command
@@ -79,6 +79,7 @@ admission は workspace を作る前に run の形を検査します。対応で
 - workflow の `mcp_servers`。host 上で動くため。
 - `advisor` step と `computer_use`。host 上で動作するため。
 - `disallowed_tools` の shell rule。VM では適用されないため。
+- `parallel` block 内の prompt step。model の tool 呼び出しは 1 回で最長 10 分動き、VM はそれが終わるまで並行する step に応答しないため。command step だけの `parallel` block は使えます。
 - `when.exists`。host のファイルを読むため。
 - `option` step。host 上の user の選択を待つため。
 

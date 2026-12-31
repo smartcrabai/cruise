@@ -2,6 +2,7 @@
 //! `.github` and their 8.3 short names are matched the same way everywhere. Symbolic links are not
 //! analysed here: they must equal the base set exactly (see `walk`).
 
+use crate::e2e_guard::{CI_FILES, CI_PREFIXES};
 use crate::error::{CruiseError, PackRefusal, Result};
 use std::collections::BTreeSet;
 
@@ -61,6 +62,43 @@ pub(super) fn is_dot_git(component: &str) -> bool {
 
 pub(super) fn is_github(component: &str) -> bool {
     is_name(&fold(component), ".github")
+}
+
+/// Whether `folded` is the CI name `stem` or its 8.3 short name: up to six characters of the name
+/// without its leading dot, `~N`, and up to three characters of the extension.
+fn is_ci_name(folded: &str, stem: &str) -> bool {
+    if folded.eq_ignore_ascii_case(stem) {
+        return true;
+    }
+    let visible = stem.trim_start_matches('.');
+    let (base, extension) = visible.rsplit_once('.').unwrap_or((visible, ""));
+    let base = &base[..base.len().min(6)];
+    let extension = &extension[..extension.len().min(3)];
+    let (name, folded_extension) = folded.rsplit_once('.').unwrap_or((folded, ""));
+    folded_extension == extension
+        && name.rsplit_once('~').is_some_and(|(prefix, digits)| {
+            prefix.eq_ignore_ascii_case(base)
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// Whether a path is CI configuration that its forge or CI service may run. Like `.github`, it
+/// counts in every directory, because a root configuration can include one from a subdirectory.
+pub(super) fn is_ci_config(path: &str) -> bool {
+    let folded: Vec<String> = path.split('/').map(fold).collect();
+    (0..folded.len()).any(|start| {
+        let tail = &folded[start..];
+        let is_file = matches!(tail, [name] if CI_FILES.iter().any(|file| is_ci_name(name, file)));
+        is_file
+            || CI_PREFIXES.iter().any(|prefix| {
+                let mut names = tail.iter();
+                prefix
+                    .split_terminator('/')
+                    .all(|stem| names.next().is_some_and(|name| is_ci_name(name, stem)))
+                    && names.next().is_some()
+            })
+    })
 }
 
 /// Path of a new tree entry. Rejects names that a checkout could resolve to `.git`, names that

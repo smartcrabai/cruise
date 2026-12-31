@@ -15,7 +15,7 @@ mod common;
 
 use common::microvm_fakes::{Frames, Must, git};
 use common::microvm_run::{IMAGE, Quiet, install_fakes_at, write_microvm_config};
-use cruise::application::{ApplicationEventSink, CruiseApplication, RunRequest};
+use cruise::application::{ApplicationEvent, ApplicationEventSink, CruiseApplication, RunRequest};
 use cruise::microvm::controller::FakeWorld;
 use cruise::microvm::host_release::HostRelease;
 use cruise::microvm::session::override_slot;
@@ -428,17 +428,88 @@ async fn a_prompt_step_without_the_pinned_release_starts_no_vm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_below_dot_github_is_never_pushed() {
-    let workflow = "steps:
-  build:
-    command: mkdir -p .github/workflows && echo x > .github/workflows/ci.yml
+async fn a_prompt_in_a_parallel_block_starts_no_vm() {
+    let workflow = "create_pr: false
+sdk: jcode
+model: fixture/writer
+steps:
+  fan:
+    parallel:
+      write:
+        prompt: write it
+      build:
+        command: sleep 1
 ";
-    let fixture = Fixture::new(workflow, &json!([]));
+    let fixture = Fixture::new(workflow, &json!([{}]));
     let error = fixture.run().await.err().must("the run fails").to_string();
-    assert!(error.contains(".github/workflows/ci.yml"), "{error}");
+    assert!(
+        error.contains("prompt steps in a parallel block"),
+        "{error}"
+    );
+    assert_eq!(fixture.frames(), Vec::<String>::new(), "a VM was used");
+    assert_eq!(fixture.model_turns(), Vec::<Value>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_ci_configuration_is_never_pushed() {
+    for path in [".github/workflows/ci.yml", ".gitlab-ci.yml"] {
+        let workflow = format!(
+            "steps:\n  build:\n    command: mkdir -p .github/workflows && echo x > {path}\n"
+        );
+        let fixture = Fixture::new(&workflow, &json!([]));
+        let error = fixture.run().await.err().must("the run fails").to_string();
+        assert!(error.contains(path), "{error}");
+        assert_eq!(fixture.pushed(), Vec::<String>::new());
+        assert!(!fixture.gh_log().contains(&"create".to_owned()));
+        fixture.assert_host_untouched();
+    }
+}
+
+/// The rule holds at the push too, whatever the import let through.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_ci_configuration_is_not_pushed_later() {
+    let fixture = Fixture::new(
+        "steps:\n  build:\n    command: echo built > built.txt\n",
+        &json!([]),
+    );
+    fs::write(fixture.path("gh-fails"), "").must("break gh");
+    assert!(fixture.run().await.is_err());
+    fs::remove_file(fixture.path("gh-fails")).must("repair gh");
+    let [branch] = fixture.pushed().try_into().must("one pushed branch");
+    let origin = fixture.path("origin.git");
+    git(
+        &origin,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+
+    let state = fixture.manager.load(ID).must("session loads");
+    let reference = state.microvm_imported_ref.must("an imported result");
+    let repo = fixture.path("repo");
+    let edited = fixture.path("edited");
+    let checkout = edited.to_str().must("checkout path");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", checkout, &reference],
+    );
+    fs::write(edited.join(".gitlab-ci.yml"), "x: {script: id}\n").must("CI configuration");
+    git(&edited, &["add", "."]);
+    let no_hooks = "core.hooksPath=/dev/null";
+    git(
+        &edited,
+        &["-c", no_hooks, "commit", "-q", "--amend", "--no-edit"],
+    );
+    git(&edited, &["update-ref", &reference, "HEAD"]);
+
+    let sink: Arc<dyn ApplicationEventSink> = Arc::new(Quiet);
+    let error = fixture
+        .app
+        .create_pr(ID, None, sink, None)
+        .await
+        .err()
+        .must("the publication stops")
+        .to_string();
+    assert!(error.contains(".gitlab-ci.yml"), "{error}");
     assert_eq!(fixture.pushed(), Vec::<String>::new());
-    assert!(!fixture.gh_log().contains(&"create".to_owned()));
-    fixture.assert_host_untouched();
 }
 
 /// The forge fails after the push. `Create PR` then publishes the same imported
@@ -519,6 +590,67 @@ steps:
     )
     .must("config");
     fs::write(worktree.join("repaired"), "").must("repair");
+    fixture.run_ok().await;
+    assert!(worktree.join("first.txt").exists(), "{}", fixture.logs());
+}
+
+/// Loses the client as the run starts, before the first step has a checkpoint.
+struct LostClient;
+
+impl ApplicationEventSink for LostClient {
+    fn send(&self, event: ApplicationEvent) -> cruise::error::Result<()> {
+        if matches!(event, ApplicationEvent::RunStarted { .. }) {
+            return Err(cruise::error::CruiseError::Other("the client left".into()));
+        }
+        Ok(())
+    }
+}
+
+/// A local run that ends before its first checkpoint must not leave the guest's
+/// one behind for the next run, which no longer knows that it is the guest's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_run_that_ends_early_leaves_no_guest_checkpoint() {
+    let workflow = "create_pr: false
+steps:
+  first:
+    command: echo first > first.txt
+  second:
+    command: if [ -f repaired ]; then touch second.txt; fi
+    if:
+      no-file-changes: failed
+";
+    let fixture = Fixture::new(workflow, &json!([]));
+    assert!(fixture.run().await.is_err());
+    let state = fixture.manager.load(ID).must("session loads");
+    assert!(state.microvm_run && state.has_dag, "{state:?}");
+    let dag = fixture.manager.dag_path(ID);
+    let guest: Value =
+        serde_json::from_slice(&fs::read(&dag).must("guest checkpoint")).must("checkpoint");
+    assert_eq!(
+        guest["state"]["execution_id"].as_str(),
+        state.execution_id.as_deref(),
+        "{guest}"
+    );
+    assert!(state.execution_id.is_some());
+    let worktree = state.worktree_path.must("the worktree is kept");
+    fs::write(
+        fixture.path(".config/cruise/config.yaml"),
+        "runner: local\n",
+    )
+    .must("config");
+    fs::write(worktree.join("repaired"), "").must("repair");
+
+    let sink: Arc<dyn ApplicationEventSink> = Arc::new(LostClient);
+    let lost = fixture
+        .app
+        .run_with_log_sink(ID, RunRequest::default(), sink, None)
+        .await;
+    assert!(lost.is_err());
+    let state = fixture.manager.load(ID).must("session loads");
+    assert!(!state.microvm_run && !state.has_dag, "{state:?}");
+    assert_eq!(state.current_step, None);
+    assert!(!dag.exists(), "the guest's checkpoint is left");
+
     fixture.run_ok().await;
     assert!(worktree.join("first.txt").exists(), "{}", fixture.logs());
 }

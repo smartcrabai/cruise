@@ -317,7 +317,7 @@ fn release_for(compiled: &CompiledWorkflow) -> std::result::Result<HostRelease, 
 /// The error for a result that must not be pushed.
 pub(crate) fn workflow_changes_error(paths: &[String]) -> CruiseError {
     CruiseError::Other(format!(
-        "the microVM run changed .github/ files, which could run with the repository's secrets once pushed, so nothing was published: {}",
+        "the microVM run changed CI configuration, which could run with the repository's secrets once pushed, so nothing was published: {}",
         paths.join(", ")
     ))
 }

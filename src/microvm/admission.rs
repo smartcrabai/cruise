@@ -61,6 +61,8 @@ pub struct PromptShape {
     pub computer_use: bool,
     /// `disallowed_tools: [shell:...]` while the step may use a shell.
     pub shell_rules: bool,
+    /// A prompt inside a parallel block.
+    pub parallel: bool,
 }
 
 /// One refused feature with the reason shown to the user.
@@ -194,6 +196,14 @@ fn refuse_prompts(prompts: PromptShape, refuse: &mut impl FnMut(&'static str, &'
             "shell rules are enforced by a hook on this host, which does not see commands that run in the VM",
         );
     }
+    // The guest agent cannot tell the processes of open calls apart, so it answers
+    // none of them before all are over. No deadline of the sibling's calls fits that.
+    if prompts.parallel {
+        refuse(
+            "prompt steps in a parallel block",
+            "one tool call of a model can run for 10 minutes, and the VM answers no step beside it until that call ends; run the steps one after another",
+        );
+    }
 }
 
 /// Derive the shape of a compiled workflow run. `feature_evidence` comes from
@@ -274,6 +284,7 @@ impl StepScan {
                 }
                 // The children inherit the block's own env.
                 self.prompts.env |= self.has_prompts && !config.env.is_empty();
+                self.prompts.parallel |= self.has_prompts;
                 self.has_prompts |= before;
             }
             crate::step::StepKind::Option(_) => self.interactive_steps = true,
@@ -535,11 +546,6 @@ mod tests {
                 step("    disallowed_tools: ['shell:git push']\n"),
                 "shell rules in disallowed_tools",
             ),
-            (
-                "steps:\n  fan:\n    env:\n      A: b\n    parallel:\n      one:\n        prompt: hi\n      two:\n        command: 'true'\n"
-                    .to_owned(),
-                "env of prompt steps",
-            ),
         ] {
             let shape = shape_of(
                 &compiled_from(&yaml),
@@ -556,6 +562,31 @@ mod tests {
         ));
         let shape = shape_of(&edit_only, WorkspaceMode::Worktree, false, false, false);
         assert_eq!(refusals(&shape), []);
+    }
+
+    /// The guest agent holds a command's status answers while a sibling model's
+    /// tool call runs, for longer than any deadline of those answers.
+    #[test]
+    fn a_prompt_in_a_parallel_block_is_refused() {
+        let fan = |block: &str, step: &str| {
+            let yaml = format!(
+                "steps:\n  fan:\n{block}    parallel:\n      one:\n        {step}\n      two:\n        command: 'true'\n"
+            );
+            let compiled = compiled_from(&yaml);
+            features(&shape_of(
+                &compiled,
+                WorkspaceMode::Worktree,
+                false,
+                false,
+                false,
+            ))
+        };
+        assert_eq!(fan("", "prompt: hi"), ["prompt steps in a parallel block"]);
+        assert_eq!(
+            fan("    env:\n      A: b\n", "prompt: hi"),
+            ["env of prompt steps", "prompt steps in a parallel block"]
+        );
+        assert_eq!(fan("", "command: 'true'"), [] as [&str; 0]);
     }
 
     fn compiled_from(yaml: &str) -> CompiledWorkflow {

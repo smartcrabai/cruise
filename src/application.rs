@@ -5749,6 +5749,7 @@ fn prepare_run_graph(
         // Resuming mid-graph would skip steps whose work is not in the VM,
         // so the workflow restarts from its first step. A local run after a
         // microVM run does too, and so gets no guest text from its checkpoint.
+        dag.state.execution_id.clone_from(&state.execution_id);
         dag.start.clone()
     } else {
         crate::graph::persistence::prepare_resume(
@@ -5843,6 +5844,21 @@ fn prepare_run_inputs(
             setup.state.current_step = Some(selection.node.clone());
             setup.state.current_step_is_node_id = true;
             setup.state.has_dag = true;
+        }
+        if setup.state.microvm_run
+            && setup.state.execution_stage == crate::session::SessionExecutionStage::Main
+        {
+            // Once the flag below is cleared, nothing else keeps a run from
+            // continuing at the guest's position. So the position goes first.
+            match std::fs::remove_file(manager.dag_path(&setup.state.id)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+            setup.state.current_step = None;
+            setup.state.current_step_is_node_id = false;
+            setup.state.has_dag = false;
         }
         setup.state.pr_skipped_reason = None;
         // Only this run's own import may be published after it.

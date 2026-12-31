@@ -64,7 +64,7 @@ pub struct Payload<'a> {
 pub enum ImportOutcome {
     /// `reference` now points at a commit whose parent is the base commit. Nothing was checked out.
     Imported { reference: String, commit: String },
-    /// The export changes `.github/`. No ref was created, so nothing is eligible for push.
+    /// The export changes CI configuration. No ref was created, so nothing is eligible for push.
     WorkflowChangesStopped { paths: Vec<String> },
 }
 
@@ -181,7 +181,7 @@ pub fn export_workspace(workspace: &Path, base: &BaseSnapshot) -> Result<Export>
 /// of `base`. Every check runs in a quarantine repository that cannot see host objects. Only the
 /// accepted tree's objects reach `repo`, and nothing is checked out.
 ///
-/// `allow_workflow_changes` is the user's explicit override for a `.github/` change.
+/// `allow_workflow_changes` is the user's explicit override for a CI configuration change.
 ///
 /// Symbolic links and gitlinks must equal the base set exactly, so the guest cannot add, change,
 /// remove or move a link. Link targets are never analysed. This is a deliberate limitation: a
@@ -305,12 +305,12 @@ pub(crate) fn changed_paths(dir: &Path, before: &str, after: &str) -> Result<Vec
         .collect())
 }
 
-/// The paths below a `.github/` directory. A pushed branch runs its workflows
-/// with the repository's secrets, so these stop a publication.
+/// The paths below a `.github/` directory and those of other CI services. A pushed
+/// branch runs them with the repository's secrets, so these stop a publication.
 pub(crate) fn workflow_paths(paths: &[String]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| path.split('/').any(names::is_github))
+        .filter(|path| path.split('/').any(names::is_github) || names::is_ci_config(path))
         .cloned()
         .collect()
 }

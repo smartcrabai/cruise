@@ -21,8 +21,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long the guest may take to confirm that an abandoned attempt's commands
-/// stopped. It answers once no other call is open, and a sibling prompt's own
-/// call can run for the longest time a tool call may.
+/// stopped. It answers once no other call is open, and a tool call can run this
+/// long.
 const SETTLE_TIMEOUT_MS: u64 = 600_000;
 
 /// One attempt's bridge socket. Dropping it ends the attempt without waiting.
