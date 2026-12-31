@@ -1,25 +1,34 @@
 //! Moves a repository's base commit into a VM and brings the guest's work back.
 //!
 //! Host-side Git runs only through `trusted_git`, so hooks and filters stay disabled.
-//! Data from the guest is hostile: pack sizes and tree entries are capped, the pack digest is
-//! checked before Git reads the pack, and paths and symlinks are checked before a commit is made.
-//! Nothing here checks anything out. The guest stops its processes before it calls `export_workspace`.
+//! Data from the guest is hostile. The pack's header and inflated sizes are scanned before Git
+//! reads it, every guest-facing Git child has a deadline and resource limits, and guest objects
+//! land in a quarantine repository that cannot see host objects. Only an accepted tree's objects
+//! move into the host repository, and nothing is checked out.
+//! The guest stops its processes before it calls `export_workspace`.
+
+mod names;
+mod scan;
+mod walk;
 
 use crate::error::{CruiseError, Result};
 use crate::trusted_git::{
-    diff_paths, git_output, git_output_with_input, parse_oid, valid_oid, worktree_tree,
+    GUEST_LIMITS, create_private_tempdir, ensure_no_repository_hook_config, git_output,
+    git_output_with_input, limited_output, parse_oid, valid_oid, worktree_tree,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+#[path = "pack_tests.rs"]
+#[expect(clippy::unwrap_used, reason = "isolated contract fixtures")]
+mod tests;
 
 /// Largest pack accepted in either direction.
 pub const MAX_PACK_BYTES: usize = 512 * 1024 * 1024;
-const MAX_TREE_ENTRIES: usize = 200_000;
-const MAX_PATH_BYTES: usize = 4096;
-const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
-const WORKFLOW_DIRECTORY: &str = ".github";
+const MAX_CHILD_OUTPUT: usize = 1 << 20;
+const MAX_LISTING_BYTES: usize = 64 << 20;
 const EXPORT_MESSAGE: &str = "cruise microVM export";
 const GUEST_BRANCH: &str = "refs/heads/cruise-base";
 
@@ -163,12 +172,13 @@ pub fn export_workspace(workspace: &Path, base: &BaseSnapshot) -> Result<Export>
 }
 
 /// Host side: verify the guest's export and, if it is clean, create `reference` as a commit on top
-/// of `base`. The working tree and index are never touched.
+/// of `base`. Every check runs in a quarantine repository that cannot see host objects. Only the
+/// accepted tree's objects reach `repo`, and nothing is checked out.
 ///
 /// `allow_workflow_changes` is the user's explicit override for a `.github/` change.
 ///
 /// # Errors
-/// Returns an error when the payload fails any check. Nothing is referenced in that case.
+/// Returns an error when any check fails. Nothing is referenced in that case.
 pub fn import_export(
     repo: &Path,
     base: &BaseSnapshot,
@@ -183,25 +193,78 @@ pub fn import_export(
     if sha256_hex(payload.pack) != payload.sha256 {
         return Err(invalid("pack digest does not match"));
     }
-    git_output_with_input(repo, &["index-pack", "--stdin", "--strict"], payload.pack)?;
-    let kind = git_output(repo, &["cat-file", "-t", payload.tree])?;
-    if kind.stdout != b"tree\n" {
-        return Err(invalid("guest tree id does not name a tree"));
-    }
-    check_tree_paths(repo, payload.tree)?;
+    ensure_no_repository_hook_config(repo)?;
+    scan::scan(payload.pack, base.commit.len() / 2)?;
 
-    let changed = diff_paths(repo, &base.tree, payload.tree)?;
-    let workflow: Vec<String> = changed
-        .into_iter()
-        .filter(|path| {
-            path.split('/')
-                .any(|part| part.eq_ignore_ascii_case(WORKFLOW_DIRECTORY))
-        })
+    let quarantine = Quarantine::create()?;
+    let dir = quarantine.path.as_path();
+    // The base pack is host data. It is not indexed with `--strict` because the base commit names
+    // a parent that the quarantine does not hold.
+    let base_pack = build_base_pack(repo, base)?;
+    limited(
+        dir,
+        &["index-pack", "--stdin"],
+        &base_pack,
+        MAX_CHILD_OUTPUT,
+    )?;
+    connectivity(dir, &base.commit)?;
+
+    limited(
+        dir,
+        &["index-pack", "--stdin", "--strict"],
+        payload.pack,
+        MAX_CHILD_OUTPUT,
+    )
+    .map_err(|error| {
+        invalid(&format!(
+            "guest pack is not self-contained or is corrupt: {error}"
+        ))
+    })?;
+    walk::check_tree(dir, payload.tree)?;
+
+    let listing = limited(
+        dir,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            &base.tree,
+            payload.tree,
+        ],
+        b"",
+        MAX_LISTING_BYTES,
+    )?;
+    let workflow: Vec<String> = listing
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .filter(|path| path.split('/').any(names::is_github))
         .collect();
     if !workflow.is_empty() && !allow_workflow_changes {
         return Ok(ImportOutcome::WorkflowChangesStopped { paths: workflow });
     }
 
+    connectivity(dir, payload.tree)?;
+    let input = format!("{}\n^{}\n", payload.tree, base.tree);
+    let pack = limited(
+        dir,
+        &[
+            "pack-objects",
+            "--revs",
+            "--stdout",
+            "--quiet",
+            "--no-reuse-delta",
+        ],
+        input.as_bytes(),
+        MAX_PACK_BYTES,
+    )?;
+    check_pack_size(&pack)?;
+
+    // Accepted: only now do the tree's objects enter the host repository.
+    git_output_with_input(repo, &["index-pack", "--stdin", "--strict"], &pack)?;
     let commit = parse_oid(
         "git commit-tree",
         &git_output(
@@ -218,16 +281,7 @@ pub fn import_export(
         )?
         .stdout,
     )?;
-    git_output(
-        repo,
-        &[
-            "rev-list",
-            "--objects",
-            "--no-walk",
-            "--missing=error",
-            &commit,
-        ],
-    )?;
+    connectivity_in(repo, &commit)?;
     let zeros = zero_oid(&base.commit);
     git_output(repo, &["update-ref", reference, &commit, &zeros])?;
     Ok(ImportOutcome::Imported {
@@ -236,143 +290,65 @@ pub fn import_export(
     })
 }
 
-struct Entry<'a> {
-    mode: &'a [u8],
-    kind: &'a [u8],
-    oid: &'a [u8],
-    path: &'a str,
+/// A bare repository in a private temporary directory, removed when dropped.
+struct Quarantine {
+    path: PathBuf,
 }
 
-fn check_tree_paths(repo: &Path, tree: &str) -> Result<()> {
-    let listing = git_output(repo, &["ls-tree", "-r", "-z", "--full-tree", tree])?;
-    let mut entries = Vec::new();
-    for record in listing.stdout.split(|byte| *byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        if entries.len() == MAX_TREE_ENTRIES {
-            return Err(invalid("guest tree has too many entries"));
-        }
-        let tab = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .ok_or_else(|| invalid("malformed tree listing"))?;
-        let (meta, path) = record.split_at(tab);
-        let path = std::str::from_utf8(&path[1..]).map_err(|_| invalid("path is not UTF-8"))?;
-        let mut fields = meta.split(|byte| *byte == b' ');
-        let (Some(mode), Some(kind), Some(oid)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(invalid("malformed tree listing"));
+impl Quarantine {
+    fn create() -> Result<Self> {
+        let quarantine = Self {
+            path: create_private_tempdir()?,
         };
-        entries.push(Entry {
-            mode,
-            kind,
-            oid,
-            path,
-        });
+        git_output(
+            &quarantine.path,
+            &["init", "--bare", "--quiet", "--template="],
+        )?;
+        Ok(quarantine)
     }
-
-    let symlinks: BTreeSet<&str> = entries
-        .iter()
-        .filter(|entry| entry.mode == b"120000")
-        .map(|entry| entry.path)
-        .collect();
-    for entry in &entries {
-        check_path(entry.path)?;
-        match entry.mode {
-            b"100644" | b"100664" | b"100755" if entry.kind == b"blob" => {}
-            b"120000" if entry.kind == b"blob" => {
-                if last_component(entry.path).eq_ignore_ascii_case(".gitmodules") {
-                    return Err(invalid(".gitmodules must not be a symbolic link"));
-                }
-                let target = symlink_target(repo, entry)?;
-                check_symlink(entry.path, &target, &symlinks)?;
-            }
-            b"160000" => return Err(invalid("submodules are not supported")),
-            _ => return Err(invalid("tree contains an unsupported entry type")),
-        }
-    }
-    Ok(())
 }
 
-fn check_path(path: &str) -> Result<()> {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES || path.contains('\\') {
-        return Err(invalid("path is not allowed"));
+impl Drop for Quarantine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
-    for component in path.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err(invalid("path is not allowed"));
-        }
-        if is_dot_git(component) {
-            return Err(invalid(".git paths are not allowed"));
-        }
-    }
-    Ok(())
 }
 
-/// Matches `.git` as Git protects it: any case, trailing dots or spaces (NTFS), ignorable code
-/// points (HFS+), and the 8.3 short name `GIT~1` (NTFS).
-fn is_dot_git(component: &str) -> bool {
-    let visible: String = component
-        .chars()
-        .filter(|character| {
-            !matches!(
-                character,
-                '\u{00ad}' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
-            )
-        })
-        .collect();
-    let folded = visible.trim_end_matches(['.', ' ']).to_lowercase();
-    folded == ".git" || folded == "git~1"
+fn limited(dir: &Path, args: &[&str], input: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    limited_output(dir, args, input, max_output, GUEST_LIMITS)
 }
 
-fn last_component(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+/// Every object reachable from `revision` is present, and none is missing.
+fn connectivity(dir: &Path, revision: &str) -> Result<()> {
+    limited(
+        dir,
+        &[
+            "rev-list",
+            "--count",
+            "--objects",
+            "--no-walk",
+            "--missing=error",
+            revision,
+        ],
+        b"",
+        MAX_CHILD_OUTPUT,
+    )
+    .map(|_| ())
 }
 
-fn symlink_target(repo: &Path, entry: &Entry<'_>) -> Result<Vec<u8>> {
-    let oid = std::str::from_utf8(entry.oid).map_err(|_| invalid("malformed blob id"))?;
-    let size = git_output(repo, &["cat-file", "-s", oid])?;
-    let size: u64 = std::str::from_utf8(&size.stdout)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .ok_or_else(|| invalid("malformed blob size"))?;
-    if size > MAX_SYMLINK_TARGET_BYTES {
-        return Err(invalid("symbolic link target is too long"));
-    }
-    Ok(git_output(repo, &["cat-file", "blob", oid])?.stdout)
-}
-
-/// Resolve a symbolic link lexically from its own directory. The target must stay inside the
-/// tree, must not reach `.git`, and must not pass through another symbolic link.
-fn check_symlink(path: &str, target: &[u8], symlinks: &BTreeSet<&str>) -> Result<()> {
-    let outside = || invalid("symbolic link points outside the repository");
-    let target = std::str::from_utf8(target).map_err(|_| outside())?;
-    if target.is_empty() || target.starts_with('/') || target.contains(['\\', '\0']) {
-        return Err(outside());
-    }
-    let mut resolved: Vec<&str> = path.split('/').collect();
-    resolved.pop();
-    for component in target.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                if resolved.pop().is_none() {
-                    return Err(outside());
-                }
-            }
-            name => {
-                if is_dot_git(name) {
-                    return Err(invalid(".git paths are not allowed"));
-                }
-                resolved.push(name);
-                if symlinks.contains(resolved.join("/").as_str()) {
-                    return Err(outside());
-                }
-            }
-        }
-    }
-    Ok(())
+fn connectivity_in(repo: &Path, revision: &str) -> Result<()> {
+    git_output(
+        repo,
+        &[
+            "rev-list",
+            "--count",
+            "--objects",
+            "--no-walk",
+            "--missing=error",
+            revision,
+        ],
+    )
+    .map(|_| ())
 }
 
 fn check_pack_size(pack: &[u8]) -> Result<()> {

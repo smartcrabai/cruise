@@ -264,7 +264,11 @@ fn import_malicious(
     path: &str,
     mode: &str,
     content: Option<&[u8]>,
-) -> (PathBuf, Result<ImportOutcome, cruise::error::CruiseError>) {
+) -> (
+    PathBuf,
+    String,
+    Result<ImportOutcome, cruise::error::CruiseError>,
+) {
     let repo = source_repo(root);
     let base = pin_base(&repo).unwrap();
     let scratch = root.join("scratch");
@@ -290,29 +294,81 @@ fn import_malicious(
         REF,
         false,
     );
-    (repo, result)
+    (repo, tree_hex, result)
 }
 
+/// Messages that a rejection may carry. Git's own fsck rejects some `.git` spellings before the
+/// path rules run, so those cases accept either message.
+const FSCK_OR_PATH: &[&str] = &["not self-contained", ".git paths are not allowed"];
+
 #[test]
-fn malicious_trees_are_rejected() {
-    let cases: &[(&str, &str, Option<&[u8]>)] = &[
-        ("sub", "160000", None),
-        (".git/config", "100644", Some(b"x")),
-        ("hooks/.GIT/post-checkout", "100644", Some(b"x")),
-        ("x/.Git./config", "100644", Some(b"x")),
-        ("GIT~1/config", "100644", Some(b"x")),
-        (".git\u{200c}/config", "100644", Some(b"x")),
-        ("ln", "120000", Some(b"/etc/passwd")),
-        ("dir/ln", "120000", Some(b"../../outside")),
-        ("ln", "120000", Some(b"..")),
-        ("ln", "120000", Some(b".git/config")),
-        ("ln", "120000", Some(b"dir/../../escape")),
-        (".gitmodules", "120000", Some(b"a.txt")),
+fn malicious_trees_are_rejected_with_the_specific_rule() {
+    type Case = (
+        &'static str,
+        &'static str,
+        Option<&'static [u8]>,
+        &'static [&'static str],
+    );
+    let cases: &[Case] = &[
+        ("sub", "160000", None, &["submodules are not supported"]),
+        (".git/config", "100644", Some(b"x"), FSCK_OR_PATH),
+        (
+            "hooks/.GIT/post-checkout",
+            "100644",
+            Some(b"x"),
+            FSCK_OR_PATH,
+        ),
+        ("x/.Git./config", "100644", Some(b"x"), FSCK_OR_PATH),
+        ("GIT~1/config", "100644", Some(b"x"), FSCK_OR_PATH),
+        (".git\u{200c}/config", "100644", Some(b"x"), FSCK_OR_PATH),
+        (
+            "ln",
+            "120000",
+            Some(b"/etc/passwd"),
+            &["points outside the repository"],
+        ),
+        (
+            "dir/ln",
+            "120000",
+            Some(b"../../outside"),
+            &["points outside the repository"],
+        ),
+        (
+            "ln",
+            "120000",
+            Some(b".."),
+            &["points outside the repository"],
+        ),
+        (
+            "ln",
+            "120000",
+            Some(b".git/config"),
+            &[".git paths are not allowed"],
+        ),
+        (
+            "ln",
+            "120000",
+            Some(b"dir/../../escape"),
+            &["must lead its target"],
+        ),
+        (
+            ".gitmodules",
+            "120000",
+            Some(b"a.txt"),
+            &["symbolic link .gitmodules", "not self-contained"],
+        ),
     ];
-    for (path, mode, content) in cases {
+    for (path, mode, content, expected) in cases {
         let root = TempDir::new().unwrap();
-        let (repo, result) = import_malicious(root.path(), path, mode, *content);
-        assert!(result.is_err(), "{path} ({mode}) was accepted: {result:?}");
+        let (repo, _, result) = import_malicious(root.path(), path, mode, *content);
+        let error = match result {
+            Ok(outcome) => panic!("{path} ({mode}) was accepted: {outcome:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            expected.iter().any(|message| error.contains(message)),
+            "{path} ({mode}) rejected with the wrong rule: {error}"
+        );
         assert!(!ref_exists(&repo), "{path} created a ref");
     }
 }
@@ -465,6 +521,421 @@ fn export_with_a_missing_blob_is_rejected() {
         false,
     );
     assert!(result.is_err());
+}
+
+/// Write one tree holding `entries` (mode, name, raw object id), sorted the way Git sorts trees.
+fn tree_of(scratch: &Path, entries: &[(&str, &str, Vec<u8>)]) -> Vec<u8> {
+    let mut sorted: Vec<&(&str, &str, Vec<u8>)> = entries.iter().collect();
+    sorted.sort_by_key(|(mode, name, _)| {
+        let mut key = name.as_bytes().to_vec();
+        if *mode == "40000" {
+            key.push(b'/');
+        }
+        key
+    });
+    let mut raw = Vec::new();
+    for (mode, name, oid) in sorted {
+        raw.extend(format!("{mode} {name}\0").into_bytes());
+        raw.extend(oid);
+    }
+    let output = git_raw(
+        scratch,
+        &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        Some(&raw),
+    );
+    assert!(output.status.success());
+    hex_to_bytes(String::from_utf8(output.stdout).unwrap().trim())
+}
+
+/// Pack holding exactly `objects`, with no closure. A tree that names an absent blob stays broken.
+fn pack_of_objects(scratch: &Path, objects: &[String]) -> Vec<u8> {
+    let mut input = String::new();
+    for oid in objects {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let output = git_raw(
+        scratch,
+        &["pack-objects", "--stdout", "--quiet"],
+        Some(input.as_bytes()),
+    );
+    assert!(output.status.success());
+    output.stdout
+}
+
+fn scratch_repo(root: &Path) -> PathBuf {
+    let scratch = root.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    git(&scratch, &["init", "-q", "--template="]);
+    scratch
+}
+
+fn object_exists(repo: &Path, oid: &str) -> bool {
+    git_raw(repo, &["cat-file", "-e", oid], None)
+        .status
+        .success()
+}
+
+fn import_tree(
+    repo: &Path,
+    base: &cruise::microvm::pack::BaseSnapshot,
+    tree_hex: &str,
+    pack: &[u8],
+) -> Result<ImportOutcome, cruise::error::CruiseError> {
+    let sha = sha256_hex(pack);
+    import_export(
+        repo,
+        base,
+        Payload {
+            tree: tree_hex,
+            pack,
+            sha256: &sha,
+        },
+        REF,
+        false,
+    )
+}
+
+fn error_text(result: Result<ImportOutcome, cruise::error::CruiseError>) -> String {
+    match result {
+        Ok(outcome) => panic!("import was accepted: {outcome:?}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Pack entry header for an object of `kind` declaring `size` bytes.
+fn object_header(kind: u8, size: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut byte = (kind << 4) | (size & 0x0f) as u8;
+    let mut rest = size >> 4;
+    while rest != 0 {
+        out.push(byte | 0x80);
+        byte = (rest & 0x7f) as u8;
+        rest >>= 7;
+    }
+    out.push(byte);
+    out
+}
+
+fn zlib(content: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, content).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Pack entry whose header declares `size` bytes while the stream holds `content`.
+fn object_with_size(kind: u8, size: u64, content: &[u8]) -> Vec<u8> {
+    let mut out = object_header(kind, size);
+    out.extend(zlib(content));
+    out
+}
+
+fn pack_of(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"PACK".to_vec();
+    out.extend(2u32.to_be_bytes());
+    out.extend(u32::try_from(objects.len()).unwrap().to_be_bytes());
+    for object in objects {
+        out.extend(object);
+    }
+    out.extend([0u8; 20]);
+    out
+}
+
+/// A `REF_DELTA` object whose delta declares `result` bytes and carries no instructions.
+fn ref_delta_declaring(result: u64) -> Vec<u8> {
+    let mut delta = vec![0u8];
+    let mut value = result;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        delta.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    let mut out = object_header(7, delta.len() as u64);
+    out.extend([0u8; 20]);
+    out.extend(zlib(&delta));
+    out
+}
+
+#[test]
+fn empty_subtree_flood_hits_the_entry_limit() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let empty = tree_of(&scratch, &[]);
+    let names: Vec<String> = (0..200_001).map(|index| format!("d{index}")).collect();
+    let entries: Vec<(&str, &str, Vec<u8>)> = names
+        .iter()
+        .map(|name| ("40000", name.as_str(), empty.clone()))
+        .collect();
+    let tree = tree_of(&scratch, &entries);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("exceeds the entry limit"), "{error}");
+}
+
+#[test]
+fn deep_nesting_hits_the_depth_limit() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let blob_oid = blob(&scratch, b"deep\n");
+    let components = vec!["a"; 200];
+    let tree = tree_holding(&scratch, &components, "100644", &blob_oid);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("exceeds the depth limit"), "{error}");
+}
+
+#[test]
+fn delta_result_bomb_is_refused_before_index_pack() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let pack = pack_of(&[ref_delta_declaring(1 << 31)]);
+    let sha = sha256_hex(&pack);
+    let error = error_text(import_export(
+        &repo,
+        &base,
+        Payload {
+            tree: &base.tree,
+            pack: &pack,
+            sha256: &sha,
+        },
+        REF,
+        false,
+    ));
+    assert!(
+        error.contains("delta result size exceeds the limit"),
+        "{error}"
+    );
+}
+
+#[test]
+fn declared_object_size_above_the_limit_is_refused_before_inflation() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let pack = pack_of(&[object_with_size(3, 1 << 33, b"x")]);
+    let sha = sha256_hex(&pack);
+    let error = error_text(import_export(
+        &repo,
+        &base,
+        Payload {
+            tree: &base.tree,
+            pack: &pack,
+            sha256: &sha,
+        },
+        REF,
+        false,
+    ));
+    assert!(error.contains("declares a size above the limit"), "{error}");
+}
+
+#[test]
+fn objects_only_the_host_holds_cannot_satisfy_a_guest_tree() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let secret = String::from_utf8(
+        git_raw(
+            &repo,
+            &["hash-object", "-w", "--stdin"],
+            Some(b"host only\n"),
+        )
+        .stdout,
+    )
+    .unwrap();
+    let scratch = scratch_repo(root.path());
+    let tree = tree_holding(
+        &scratch,
+        &["leak.txt"],
+        "100644",
+        &hex_to_bytes(secret.trim()),
+    );
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_objects(&scratch, std::slice::from_ref(&tree_hex));
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("not self-contained"), "{error}");
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn rejected_import_leaves_no_guest_objects_in_the_host() {
+    let root = TempDir::new().unwrap();
+    let (repo, tree_hex, result) = import_malicious(root.path(), "ln", "120000", Some(b".."));
+    assert!(result.is_err());
+    assert!(
+        !object_exists(&repo, &tree_hex),
+        "rejected tree reached the host"
+    );
+}
+
+#[test]
+fn symlink_reaching_through_a_case_alias_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let climb = blob(&scratch, b"../..");
+    let escape = blob(&scratch, b"l/../outside");
+    let dir_b = tree_of(
+        &scratch,
+        &[("120000", "L", climb), ("120000", "evil", escape)],
+    );
+    let dir_a = tree_of(&scratch, &[("40000", "b", dir_b)]);
+    let tree = tree_of(&scratch, &[("40000", "a", dir_a)]);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(
+        error.contains("passes through another symbolic link"),
+        "{error}"
+    );
+}
+
+#[test]
+fn dot_git_spelled_through_an_ignorable_code_point_in_a_link_is_refused() {
+    let root = TempDir::new().unwrap();
+    let (_, _, result) = import_malicious(
+        root.path(),
+        "ln",
+        "120000",
+        Some(".g\u{200c}it/config".as_bytes()),
+    );
+    let error = error_text(result);
+    assert!(error.contains(".git paths are not allowed"), "{error}");
+}
+
+#[test]
+fn github_aliases_stop_the_import_like_github_would() {
+    for path in [
+        "GITHUB~1/ci.yml",
+        ".github./ci.yml",
+        ".github /ci.yml",
+        ".github\u{200c}/ci.yml",
+        "github~2/x.yml",
+    ] {
+        let root = TempDir::new().unwrap();
+        let repo = source_repo(root.path());
+        let base = pin_base(&repo).unwrap();
+        let scratch = scratch_repo(root.path());
+        let content = blob(&scratch, b"on: push\n");
+        let components: Vec<&str> = path.split('/').collect();
+        let tree = tree_holding(&scratch, &components, "100644", &content);
+        let tree_hex = to_hex(&tree);
+        let pack = pack_of_tree(&scratch, &tree);
+        let outcome = import_tree(&repo, &base, &tree_hex, &pack).unwrap();
+        assert_eq!(
+            outcome,
+            ImportOutcome::WorkflowChangesStopped {
+                paths: vec![path.to_string()],
+            },
+            "{path} was not treated as .github"
+        );
+        assert!(!ref_exists(&repo), "{path} created a ref");
+    }
+}
+
+#[test]
+fn workflow_gate_is_not_hidden_by_repository_diff_config() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    git(&repo, &["config", "diff.relative", "true"]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join(".github/workflows/ci.yml"), "on: push\n");
+    let export = export_workspace(&guest, &base).unwrap();
+    let outcome = import_export(&repo.join("dir"), &base, payload_of(&export), REF, false).unwrap();
+    assert_eq!(
+        outcome,
+        ImportOutcome::WorkflowChangesStopped {
+            paths: vec![".github/workflows/ci.yml".to_string()],
+        }
+    );
+}
+
+#[test]
+fn repository_hook_config_is_refused_before_the_host_is_touched() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let marker = root.path().join("hook-fired");
+    let command = format!("touch {}", marker.display());
+    git(
+        &repo,
+        &["config", "hook.reference-transaction.command", &command],
+    );
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join("new.txt"), "new\n");
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(error.contains("hook configuration"), "{error}");
+    assert!(!marker.exists(), "a configured hook ran");
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn symbolic_link_flood_is_capped() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let target = blob(&scratch, b"x");
+    let names: Vec<String> = (0..50_001).map(|index| format!("s{index}")).collect();
+    let entries: Vec<(&str, &str, Vec<u8>)> = names
+        .iter()
+        .map(|name| ("120000", name.as_str(), target.clone()))
+        .collect();
+    let tree = tree_of(&scratch, &entries);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("too many symbolic links"), "{error}");
+}
+
+#[test]
+fn control_and_bidi_characters_in_paths_are_refused() {
+    for path in ["a\u{1b}[2Kb.txt", "innocent\u{202e}txt.exe"] {
+        let root = TempDir::new().unwrap();
+        let (_, _, result) = import_malicious(root.path(), path, "100644", Some(b"x"));
+        let error = error_text(result);
+        assert!(
+            error.contains("control or bidirectional characters"),
+            "{path:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn colliding_case_variants_are_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let content = blob(&scratch, b"x");
+    let tree = tree_of(
+        &scratch,
+        &[
+            ("100644", "README", content.clone()),
+            ("100644", "readme", content),
+        ],
+    );
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("collide case-insensitively"), "{error}");
 }
 
 fn to_hex(bytes: &[u8]) -> String {
