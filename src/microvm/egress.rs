@@ -465,8 +465,9 @@ impl Policy {
     }
 
     /// Whether this guest header must not go upstream. Outside full mode this
-    /// removes `Cookie` and Basic `Authorization`. Other credentials, including
-    /// the Bearer tokens that registries need, are not removed here for any host.
+    /// removes `Cookie`, Basic `Authorization` and the method-override headers.
+    /// Other credentials, including the Bearer tokens that registries need,
+    /// are not removed here for any host.
     #[cfg(unix)]
     pub(super) fn removes_header(&self, name: &str, value: &str) -> bool {
         let basic = || {
@@ -475,7 +476,12 @@ impl Policy {
         };
         !self.full()
             && (name.eq_ignore_ascii_case("cookie")
-                || (name.eq_ignore_ascii_case("authorization") && basic()))
+                || (name.eq_ignore_ascii_case("authorization") && basic())
+                // A method-override header can turn a read-only GET into a
+                // write on origins that honour it.
+                || name.eq_ignore_ascii_case("x-http-method-override")
+                || name.eq_ignore_ascii_case("x-http-method")
+                || name.eq_ignore_ascii_case("x-method-override"))
     }
 }
 
@@ -706,6 +712,9 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         ip.octets(),
         [0 | 10 | 127 | 224..=255, ..]
             | [100, 64..=127, ..]
+            // Azure's WireServer is a platform endpoint on a public-looking
+            // address; it must not be reachable through the proxy.
+            | [168, 63, 129, 16]
             | [169, 254, ..]
             | [172, 16..=31, ..]
             | [192, 0, 0 | 2, _]

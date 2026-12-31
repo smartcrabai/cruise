@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 const LATER_MS: i64 = 1_900_000_000_000;
 const EARLIER_MS: i64 = 1_800_000_000_000;
@@ -132,8 +133,10 @@ printf '{"openai_accounts":[{"label":"otter","refresh_token":"rotated","expires_
         ..Default::default()
     };
 
-    refresh_ahead(&config, &source).unwrap_or_else(|error| panic!("{error}"));
-    refresh_ahead(&config, &source).unwrap_or_else(|error| panic!("{error}"));
+    refresh_ahead(&config, &source, config.binary.as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
+    refresh_ahead(&config, &source, config.binary.as_deref())
+        .unwrap_or_else(|error| panic!("{error}"));
 
     assert_eq!(
         fs::read_to_string(&calls).unwrap_or_else(|error| panic!("{error}")),
@@ -181,14 +184,14 @@ exit 1
         &source.join("openai-auth.json"),
         &openai_store(now_ms() + 60 * 60 * 1000),
     );
-    refresh_ahead(&config, &source)
+    refresh_ahead(&config, &source, config.binary.as_deref())
         .unwrap_or_else(|error| panic!("a still-valid login must not block: {error}"));
 
     write_json(
         &source.join("openai-auth.json"),
         &openai_store(now_ms() - 1000),
     );
-    let error = refresh_ahead(&config, &source)
+    let error = refresh_ahead(&config, &source, config.binary.as_deref())
         .err()
         .unwrap_or_else(|| panic!("an expired login must fail before launch"));
     assert_eq!(

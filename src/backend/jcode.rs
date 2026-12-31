@@ -568,9 +568,13 @@ fn start_attempt_runtime(
     sandbox_attempt: bool,
 ) -> std::result::Result<Runtime, String> {
     // Reclaiming a resumed home may restore the only valid login.
-    credential_sync::refresh_ahead(config, &home.source_home).inspect_err(|_| {
-        record_failure(failure_recorded, "session", "credential_refresh_failed");
-    })?;
+    // MicroVM mode refreshes in `launch_client`, with the staged release.
+    if matches!(mode, LaunchMode::Default) {
+        credential_sync::refresh_ahead(config, &home.source_home, config.binary.as_deref())
+            .inspect_err(|_| {
+                record_failure(failure_recorded, "session", "credential_refresh_failed");
+            })?;
+    }
     launch_client(
         config,
         home,
@@ -715,6 +719,10 @@ fn launch_client(
                 .as_deref()
                 .ok_or("missing verified MicroVM host jcode path")?,
             &home.storage_root,
+        )?;
+        // Only the verified private copy may touch the user's credential store.
+        credential_sync::refresh_ahead(config, &home.source_home, Some(&binary)).inspect_err(
+            |_| record_failure(failure_recorded, "session", "credential_refresh_failed"),
         )?;
         (Some(staged), Some(binary))
     } else {
@@ -2209,6 +2217,11 @@ fn stop_private_daemons(sockets: &[PathBuf]) -> std::io::Result<()> {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
+            if private_daemon_matches(pid, socket) {
+                return Err(std::io::Error::other(format!(
+                    "private jcode daemon {pid} survived SIGKILL"
+                )));
+            }
         }
     }
     Ok(())
@@ -2387,10 +2400,21 @@ fn private_daemon_identity_matches(command: &str, environment: &str, socket: &Pa
 fn jcode_server_command(command: &str) -> bool {
     let mut arguments = command.split_whitespace();
     arguments.next().is_some_and(|executable| {
-        Path::new(executable)
-            .file_name()
-            .and_then(|name| name.to_str())
-            == Some("jcode")
+        // The staged MicroVM host release keeps its pinned asset filename, so
+        // its daemon never appears as plain `jcode`.
+        matches!(
+            Path::new(executable)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some(
+                "jcode"
+                    | "jcode-macos-aarch64"
+                    | "jcode-macos-x86_64"
+                    | "jcode-linux-aarch64"
+                    | "jcode-linux-x86_64"
+                    | "jcode-linux-x86_64.bin"
+            )
+        )
     }) && arguments.any(|argument| argument == "serve")
 }
 
