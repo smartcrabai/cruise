@@ -40,6 +40,12 @@ variable "name_prefix" {
   }
 }
 
+variable "availability_zone_id" {
+  description = "Availability Zone ID of the connector subnet, for example use1-az4. Null lets AWS choose, which can pick a zone that does not support MicroVMs; creating the network connector then fails."
+  type        = string
+  default     = null
+}
+
 variable "vpc_cidr" {
   description = "IPv4 CIDR of the isolated VPC. Nothing is routed out of it."
   type        = string

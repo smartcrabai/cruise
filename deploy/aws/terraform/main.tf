@@ -54,6 +54,7 @@ resource "aws_vpc" "isolated" {
 resource "aws_subnet" "isolated" {
   vpc_id                          = aws_vpc.isolated.id
   cidr_block                      = var.subnet_cidr
+  availability_zone_id            = var.availability_zone_id
   map_public_ip_on_launch         = false
   assign_ipv6_address_on_creation = false
 
