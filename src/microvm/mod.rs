@@ -1,6 +1,8 @@
 //! Experimental microVM host-side contracts, disabled in ordinary builds.
 
 #[cfg(unix)]
+pub mod aws;
+#[cfg(unix)]
 pub(crate) mod bridge;
 #[cfg(unix)]
 pub mod controller;
