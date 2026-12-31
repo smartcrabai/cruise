@@ -106,9 +106,10 @@ pub(super) fn fold_path(path: &str) -> String {
 }
 
 /// Resolve a symbolic link lexically from its own directory. A target may climb with leading
-/// `..` only. Once it names a component, it must stay below the link's directory and must not
-/// pass through another symbolic link, compared case-insensitively.
-pub(super) fn check_symlink(path: &str, target: &[u8], symlinks: &BTreeSet<String>) -> Result<()> {
+/// `..` only, so it stays inside the tree. Each new link is checked on its own, so a chain of new
+/// links is fine. Passing through an unchanged base link or submodule is refused, because those
+/// were never checked by this import. Names compare case-insensitively.
+pub(super) fn check_symlink(path: &str, target: &[u8], exempt: &BTreeSet<String>) -> Result<()> {
     let outside = || invalid("symbolic link points outside the repository");
     let target =
         std::str::from_utf8(target).map_err(|_| invalid("symbolic link target is not UTF-8"))?;
@@ -154,9 +155,9 @@ pub(super) fn check_symlink(path: &str, target: &[u8], symlinks: &BTreeSet<Strin
                     return Err(invalid(".git paths are not allowed"));
                 }
                 stack.push(fold(name));
-                if symlinks.contains(&stack.join("/")) {
+                if exempt.contains(&stack.join("/")) {
                     return Err(invalid(
-                        "symbolic link passes through another symbolic link",
+                        "symbolic link passes through an unchanged link or submodule",
                     ));
                 }
             }

@@ -64,6 +64,16 @@ fn object_reader_reports_missing_objects_by_name() {
 }
 
 #[test]
+fn trusted_command_clears_an_ambient_default_hash() {
+    let dir = TempDir::new().unwrap();
+    let command = trusted_command(dir.path(), &["status"], None);
+    let cleared = command
+        .get_envs()
+        .any(|(key, value)| key == "GIT_DEFAULT_HASH" && value.is_none());
+    assert!(cleared, "GIT_DEFAULT_HASH is not removed from trusted Git");
+}
+
+#[test]
 fn repository_hook_config_is_refused() {
     let (dir, _) = repo_with_blob(b"w");
     git_output(

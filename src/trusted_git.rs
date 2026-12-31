@@ -310,7 +310,8 @@ pub(crate) fn trusted_command(cwd: &Path, args: &[&str], index_file: Option<&Pat
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_CONFIG_PARAMETERS");
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DEFAULT_HASH");
     if let Some(index_file) = index_file {
         command.env("GIT_INDEX_FILE", index_file);
     }

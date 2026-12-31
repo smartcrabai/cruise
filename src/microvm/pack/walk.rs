@@ -5,7 +5,7 @@
 use super::names;
 use crate::error::{CruiseError, Result};
 use crate::trusted_git::{GUEST_LIMITS, ObjectMode, ObjectReader};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -26,21 +26,31 @@ fn invalid(message: &str) -> CruiseError {
 enum Kind {
     File,
     Symlink,
+    Gitlink,
 }
 
 struct Leaf {
     path: String,
     kind: Kind,
+    mode: String,
     oid: String,
 }
 
-/// Check every entry of the guest `tree` against the path, link, and size rules. Objects are read
-/// from `quarantine` only.
-pub(super) fn check_tree(quarantine: &Path, tree: &str) -> Result<()> {
+/// Check the guest `tree` against the path, link, and size rules. An entry whose path, mode and
+/// object id all match `base` is unchanged, so it is exempt. Objects are read from `quarantine`.
+pub(super) fn check_tree(quarantine: &Path, tree: &str, base: &str) -> Result<()> {
     let mut content = ObjectReader::open(quarantine, ObjectMode::Content, GUEST_LIMITS)?;
+    let base_leaves = walk(&mut content, base)?;
     let leaves = walk(&mut content, tree)?;
+    let base_entries: HashMap<&str, (&str, &str)> = base_leaves
+        .iter()
+        .map(|leaf| (leaf.path.as_str(), (leaf.mode.as_str(), leaf.oid.as_str())))
+        .collect();
+    let unchanged = |leaf: &Leaf| {
+        base_entries.get(leaf.path.as_str()) == Some(&(leaf.mode.as_str(), leaf.oid.as_str()))
+    };
     let mut headers = ObjectReader::open(quarantine, ObjectMode::Header, GUEST_LIMITS)?;
-    check_leaves(&mut headers, &mut content, &leaves)
+    check_leaves(&mut headers, &mut content, &leaves, &unchanged)
 }
 
 fn walk(objects: &mut ObjectReader, root: &str) -> Result<Vec<Leaf>> {
@@ -101,21 +111,22 @@ fn walk(objects: &mut ObjectReader, root: &str) -> Result<Vec<Leaf>> {
                     let _ = write!(text, "{byte:02x}");
                     text
                 });
-            match mode {
-                b"40000" | b"040000" => pending.push((oid, path, child_depth)),
-                b"100644" | b"100664" | b"100755" => leaves.push(Leaf {
-                    path,
-                    kind: Kind::File,
-                    oid,
-                }),
-                b"120000" => leaves.push(Leaf {
-                    path,
-                    kind: Kind::Symlink,
-                    oid,
-                }),
-                b"160000" => return Err(invalid("submodules are not supported")),
-                _ => return Err(invalid("guest tree entry mode is not allowed")),
+            if matches!(mode, b"40000" | b"040000") {
+                pending.push((oid, path, child_depth));
+                continue;
             }
+            let kind = match mode {
+                b"100644" | b"100664" | b"100755" => Kind::File,
+                b"120000" => Kind::Symlink,
+                b"160000" => Kind::Gitlink,
+                _ => return Err(invalid("guest tree entry mode is not allowed")),
+            };
+            leaves.push(Leaf {
+                path,
+                kind,
+                mode: String::from_utf8_lossy(mode).into_owned(),
+                oid,
+            });
         }
     }
     Ok(leaves)
@@ -125,39 +136,24 @@ fn check_leaves(
     headers: &mut ObjectReader,
     content: &mut ObjectReader,
     leaves: &[Leaf],
+    unchanged: &dyn Fn(&Leaf) -> bool,
 ) -> Result<()> {
-    // Case-insensitive collisions and directory/link aliasing are refused before any link is read.
-    let mut folded_leaves = BTreeSet::new();
-    let mut folded_dirs = BTreeSet::new();
-    let mut symlinks = BTreeSet::new();
-    for leaf in leaves {
-        let folded = names::fold_path(&leaf.path);
-        if !folded_leaves.insert(folded.clone()) {
-            return Err(invalid("guest entries collide case-insensitively"));
-        }
-        let parts: Vec<&str> = folded.split('/').collect();
-        for end in 1..parts.len() {
-            folded_dirs.insert(parts[..end].join("/"));
-        }
-        if matches!(leaf.kind, Kind::Symlink) {
-            symlinks.insert(folded);
-        }
-    }
-    if folded_leaves
+    check_collisions(leaves, unchanged)?;
+    // Unchanged links and submodules were not checked by this import. New links may not pass
+    // through them, but may chain through new links, each of which is checked on its own.
+    let exempt: BTreeSet<String> = leaves
         .iter()
-        .any(|folded| folded_dirs.contains(folded))
-    {
-        return Err(invalid(
-            "guest entry collides with a directory case-insensitively",
-        ));
-    }
+        .filter(|leaf| unchanged(leaf) && !matches!(leaf.kind, Kind::File))
+        .map(|leaf| names::fold_path(&leaf.path))
+        .collect();
 
     let mut blob_bytes = 0u64;
     let mut link_count = 0usize;
     let mut link_bytes = 0u64;
-    for leaf in leaves {
+    for leaf in leaves.iter().filter(|leaf| !unchanged(leaf)) {
         names::check_path(&leaf.path)?;
         match leaf.kind {
+            Kind::Gitlink => return Err(invalid("submodules are not supported")),
             Kind::File => {
                 let (kind, size) = headers.header(&leaf.oid)?;
                 if kind != "blob" {
@@ -189,9 +185,37 @@ fn check_leaves(
                     return Err(invalid("symbolic links exceed the total target size limit"));
                 }
                 let (_, target) = content.object(&leaf.oid, names::MAX_SYMLINK_TARGET_BYTES)?;
-                names::check_symlink(&leaf.path, &target, &symlinks)?;
+                names::check_symlink(&leaf.path, &target, &exempt)?;
             }
         }
     }
     Ok(())
+}
+
+/// Case-insensitive collisions over the whole tree. A pair counts only when a new entry takes
+/// part, so unchanged base entries that collide among themselves are left alone.
+fn check_collisions(leaves: &[Leaf], unchanged: &dyn Fn(&Leaf) -> bool) -> Result<()> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for leaf in leaves {
+        let folded = names::fold_path(&leaf.path);
+        dirs.extend(prefixes(&folded));
+        *counts.entry(folded).or_insert(0) += 1;
+    }
+    for leaf in leaves.iter().filter(|leaf| !unchanged(leaf)) {
+        let folded = names::fold_path(&leaf.path);
+        let collides = counts.get(&folded).is_some_and(|count| *count > 1)
+            || dirs.contains(&folded)
+            || prefixes(&folded).any(|prefix| counts.contains_key(&prefix));
+        if collides {
+            return Err(invalid("guest entries collide case-insensitively"));
+        }
+    }
+    Ok(())
+}
+
+/// Every proper directory prefix of a folded path.
+fn prefixes(folded: &str) -> impl Iterator<Item = String> + '_ {
+    let parts: Vec<&str> = folded.split('/').collect();
+    (1..parts.len()).map(move |end| parts[..end].join("/"))
 }

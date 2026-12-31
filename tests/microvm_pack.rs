@@ -780,8 +780,117 @@ fn rejected_import_leaves_no_guest_objects_in_the_host() {
     );
 }
 
+/// Base commit holding entries that predate the rules: a submodule, an absolute link, a link that
+/// climbs after descending, a link out of the repository, and a colon in a file name.
+fn repository_with_legacy_entries(root: &Path) -> PathBuf {
+    let repo = source_repo(root);
+    let submodule = "1".repeat(40);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{submodule},sub"),
+        ],
+    );
+    std::os::unix::fs::symlink("/etc/passwd", repo.join("abs")).unwrap();
+    std::os::unix::fs::symlink("a/../b", repo.join("up")).unwrap();
+    std::os::unix::fs::symlink("../../etc", repo.join("ext")).unwrap();
+    write(&repo.join("a:b.txt"), "colon\n");
+    git(&repo, &["add", "abs", "up", "ext", "a:b.txt"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "legacy"],
+    );
+    repo
+}
+
 #[test]
-fn symlink_reaching_through_a_case_alias_is_refused() {
+fn unchanged_base_entries_do_not_fail_an_export() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_legacy_entries(root.path());
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join("new.txt"), "new\n");
+    let export = export_workspace(&guest, &base).unwrap();
+    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    assert!(
+        matches!(outcome, ImportOutcome::Imported { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn new_link_through_an_unchanged_link_or_submodule_is_refused() {
+    for target in ["ext/passwd", "sub/file"] {
+        let root = TempDir::new().unwrap();
+        let repo = repository_with_legacy_entries(root.path());
+        let base = pin_base(&repo).unwrap();
+        let guest = guest_dir(root.path());
+        unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, guest.join("new-link")).unwrap();
+        let export = export_workspace(&guest, &base).unwrap();
+        let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+        assert!(
+            error.contains("passes through an unchanged link or submodule"),
+            "{target}: {error}"
+        );
+    }
+}
+
+#[test]
+fn chains_of_new_links_are_accepted() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join(".agents/skills/foo/SKILL.md"), "skill\n");
+    std::os::unix::fs::symlink(".agents/skills", guest.join("skills")).unwrap();
+    std::os::unix::fs::symlink("skills/foo", guest.join("latest")).unwrap();
+    write(&guest.join("libx.so.1.2"), "lib\n");
+    std::os::unix::fs::symlink("libx.so.1.2", guest.join("libx.so.1")).unwrap();
+    std::os::unix::fs::symlink("libx.so.1", guest.join("libx.so")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    assert!(
+        matches!(outcome, ImportOutcome::Imported { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn sha256_repository_round_trips() {
+    let root = TempDir::new().unwrap();
+    let repo = root.path().join("source");
+    fs::create_dir_all(&repo).unwrap();
+    git(
+        &repo,
+        &["init", "-q", "--template=", "--object-format=sha256"],
+    );
+    write(&repo.join("a.txt"), "alpha\n");
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
+    );
+    let base = pin_base(&repo).unwrap();
+    assert_eq!(base.commit.len(), 64);
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join("b.txt"), "beta\n");
+    let export = export_workspace(&guest, &base).unwrap();
+    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    assert!(
+        matches!(outcome, ImportOutcome::Imported { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn case_alias_climb_is_refused_as_a_non_leading_dotdot() {
     let root = TempDir::new().unwrap();
     let repo = source_repo(root.path());
     let base = pin_base(&repo).unwrap();
@@ -797,10 +906,7 @@ fn symlink_reaching_through_a_case_alias_is_refused() {
     let tree_hex = to_hex(&tree);
     let pack = pack_of_tree(&scratch, &tree);
     let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
-    assert!(
-        error.contains("passes through another symbolic link"),
-        "{error}"
-    );
+    assert!(error.contains("must lead its target"), "{error}");
 }
 
 #[test]

@@ -113,7 +113,8 @@ pub fn build_base_pack(repo: &Path, base: &BaseSnapshot) -> Result<Vec<u8>> {
 pub fn unpack_base(dest: &Path, base: &BaseSnapshot, pack: &[u8]) -> Result<String> {
     check_pack_size(pack)?;
     std::fs::create_dir_all(dest).map_err(|error| io_error("create guest repository", &error))?;
-    git_output(dest, &["init", "--quiet", "--template="])?;
+    let format = object_format_flag(&base.commit)?;
+    git_output(dest, &["init", "--quiet", "--template=", &format])?;
     // Not `--strict`: the base commit names its parent, which this repository deliberately lacks.
     // `--no-walk` checks the commit's own trees and blobs without following that parent.
     git_output_with_input(dest, &["index-pack", "--stdin"], pack)?;
@@ -196,7 +197,7 @@ pub fn import_export(
     ensure_no_repository_hook_config(repo)?;
     scan::scan(payload.pack, base.commit.len() / 2)?;
 
-    let quarantine = Quarantine::create()?;
+    let quarantine = Quarantine::create(&base.commit)?;
     let dir = quarantine.path.as_path();
     // The base pack is host data. It is not indexed with `--strict` because the base commit names
     // a parent that the quarantine does not hold.
@@ -220,7 +221,7 @@ pub fn import_export(
             "guest pack is not self-contained or is corrupt: {error}"
         ))
     })?;
-    walk::check_tree(dir, payload.tree)?;
+    walk::check_tree(dir, payload.tree, &base.tree)?;
 
     let listing = limited(
         dir,
@@ -296,13 +297,14 @@ struct Quarantine {
 }
 
 impl Quarantine {
-    fn create() -> Result<Self> {
+    fn create(base_commit: &str) -> Result<Self> {
         let quarantine = Self {
             path: create_private_tempdir()?,
         };
+        let format = object_format_flag(base_commit)?;
         git_output(
             &quarantine.path,
-            &["init", "--bare", "--quiet", "--template="],
+            &["init", "--bare", "--quiet", "--template=", &format],
         )?;
         Ok(quarantine)
     }
@@ -349,6 +351,16 @@ fn connectivity_in(repo: &Path, revision: &str) -> Result<()> {
         ],
     )
     .map(|_| ())
+}
+
+/// Object format of the repository that `commit` belongs to, pinned so that no ambient
+/// `GIT_DEFAULT_HASH` or Git default can change it.
+fn object_format_flag(commit: &str) -> Result<String> {
+    match commit.len() {
+        40 => Ok("--object-format=sha1".to_string()),
+        64 => Ok("--object-format=sha256".to_string()),
+        _ => Err(invalid("base commit id has an unsupported length")),
+    }
 }
 
 fn check_pack_size(pack: &[u8]) -> Result<()> {

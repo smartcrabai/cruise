@@ -84,8 +84,8 @@ fn symlink_targets_stay_inside_and_climb_only_first() {
 }
 
 #[test]
-fn symlink_passing_through_a_case_alias_of_a_link_is_refused() {
-    // `a/b/L` is a link; `l` names the same entry on a case-insensitive host.
+fn symlink_passing_through_an_unchanged_link_is_refused_even_by_case_alias() {
+    // `a/b/L` is an unchanged base link; `l` names the same entry on a case-insensitive host.
     let set = links(&["a/b/L"]);
     assert!(
         message(names::check_symlink("a/b/evil", b"l/../outside", &set)).contains("passes through")
@@ -93,6 +93,16 @@ fn symlink_passing_through_a_case_alias_of_a_link_is_refused() {
     assert!(message(names::check_symlink("a/b/evil", b"l/x", &set)).contains("passes through"));
     assert!(
         message(names::check_symlink("a/b/evil", b"../b/L/x", &set)).contains("passes through")
+    );
+}
+
+#[test]
+fn chains_of_new_links_are_allowed_and_leading_dots_are_the_only_climb() {
+    let none = BTreeSet::new();
+    assert!(names::check_symlink("libx.so", b"libx.so.1", &none).is_ok());
+    assert!(names::check_symlink("latest", b"skills/foo", &none).is_ok());
+    assert!(
+        message(names::check_symlink("a/b/evil", b"l/../outside", &none)).contains("must lead")
     );
 }
 
