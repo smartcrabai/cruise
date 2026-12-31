@@ -94,6 +94,10 @@ fn go_checksum_database_routes_are_refused_by_name_under_the_default_rules() {
         ("proxy.golang.org", "/sumdb/sum.golang.org/supported"),
         ("proxy.golang.org", "/sumdb/sum.golang.org/latest"),
         ("proxy.golang.org", "/sumdb/sum.golang.org/tile/8/0/001"),
+        (
+            "proxy.golang.org",
+            "/sumdb/sum.golang.org/lookup/github.com/org/mod@v1.2.3",
+        ),
         ("sum.golang.org", "/latest"),
         ("sum.golang.org", "/tile/8/0/001"),
     ] {

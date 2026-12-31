@@ -603,17 +603,13 @@ fn normalized_path(path: &str) -> Option<String> {
     Some(path)
 }
 
-/// The checksum database's own routes, which name no module. Module lookups are
-/// judged like any other module route.
+/// The checksum database routes that are refused by default: on the module
+/// proxy everything it forwards to the database, and on the database itself the
+/// routes that name no module.
 fn is_go_checksum_db(name: &str, path: &str) -> bool {
-    let path = if name == "proxy.golang.org" {
-        let Some(path) = path.strip_prefix("/sumdb/sum.golang.org") else {
-            return false;
-        };
-        path
-    } else {
-        path
-    };
+    if name == "proxy.golang.org" {
+        return path.starts_with("/sumdb/sum.golang.org/");
+    }
     matches!(path, "/supported" | "/latest") || path.starts_with("/tile/")
 }
 

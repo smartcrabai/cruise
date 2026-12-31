@@ -41,7 +41,7 @@ use url::Position;
 
 /// What the guest's program and the host's user are told about `GO_CHECKSUM_DB`.
 pub(super) const GO_CHECKSUM_DB_HELP: &str = "cruise: the default microVM egress rules do not \
-allow the Go checksum database, so go.sum must already list every module that is downloaded. \
+let Go verify against the Go checksum database, so go.sum must already list every module that is downloaded. \
 Run `go mod tidy` outside the microVM and commit go.sum.\n";
 /// Time for one whole request to arrive, including the wait for its start.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
