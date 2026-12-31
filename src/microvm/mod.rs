@@ -1,5 +1,11 @@
 //! Experimental microVM host-side contracts, disabled in ordinary builds.
 
+/// The only port the guest endpoint serves. The image's hook configuration,
+/// the token's `allowedPorts`, and the tunnel's port subprotocol all agree on
+/// it, so it is fixed here rather than configured.
+#[cfg(unix)]
+pub const GUEST_PORT: u16 = 8080;
+
 pub mod admission;
 #[cfg(unix)]
 mod attach;

@@ -6,6 +6,7 @@
 //! the cruise binary, because the bridge starts that command with a cleared
 //! environment. The token is read from the config file only, never from argv.
 
+use super::GUEST_PORT;
 use super::controller::ProbeOutcome;
 use super::serve::CHUNK;
 use futures::future::BoxFuture;
@@ -102,6 +103,19 @@ async fn connect(args: &ConnectArgs) -> io::Result<()> {
         AUTH_HEADER,
         HeaderValue::from_str(&config.token)
             .map_err(|_| io::Error::other("the auth token is not a valid header value"))?,
+    );
+    // The ingress proxy is measured to require its own subprotocols on the
+    // WebSocket handshake: the marker, the credentials, and the guest port.
+    // Without the marker the proxy closes opaque 1006 even when the header
+    // carries a valid token. The guest serves only GUEST_PORT.
+    let subprotocols = format!(
+        "lambda-microvms, lambda-microvms.authentication.{}, lambda-microvms.port.{GUEST_PORT}",
+        config.token
+    );
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_str(&subprotocols)
+            .map_err(|_| io::Error::other("the auth token is not subprotocol-legal"))?,
     );
     let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;

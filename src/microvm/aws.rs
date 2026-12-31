@@ -17,6 +17,7 @@
 //! Error values carry the modeled error name only. Service messages can echo
 //! account identifiers, so they are never copied into outcomes.
 
+use super::GUEST_PORT;
 use super::controller::{
     Controller, GetOutcome, LaunchOutcome, LaunchRequest, ProbeOutcome, TerminateOutcome,
     Unavailable, VmId,
@@ -140,7 +141,7 @@ async fn endpoint_and_token(
         .microvm_identifier(vm_id)
         // `allowedPorts` is required by the API. Scope the token to the
         // endpoint's port alone: the guest serves only 8080.
-        .allowed_ports(PortSpecification::Port(8080))
+        .allowed_ports(PortSpecification::Port(i32::from(GUEST_PORT)))
         .expiration_in_minutes(minutes)
         .send()
         .await
