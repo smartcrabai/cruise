@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 const HEADER: usize = 5;
@@ -35,6 +35,8 @@ struct Inbox {
     /// `None` is the peer's `END`.
     data: mpsc::Sender<Option<Vec<u8>>>,
     acks: mpsc::Sender<()>,
+    /// Dropped with this entry, which tells the stream that it is gone.
+    _open: oneshot::Sender<()>,
 }
 
 /// One end of all streams. The peer's messages go to `receive`.
@@ -49,6 +51,8 @@ pub(super) struct Stream {
     streams: Streams,
     data: mpsc::Receiver<Option<Vec<u8>>>,
     acks: mpsc::Receiver<()>,
+    /// Resolves once the entry of this stream is removed.
+    removed: oneshot::Receiver<()>,
 }
 
 fn closed() -> io::Error {
@@ -70,12 +74,21 @@ impl Streams {
     fn insert(&self, id: u32) -> Stream {
         let (data, incoming) = mpsc::channel(1);
         let (acks, acknowledged) = mpsc::channel(1);
-        self.open().insert(id, Inbox { data, acks });
+        let (open, removed) = oneshot::channel();
+        self.open().insert(
+            id,
+            Inbox {
+                data,
+                acks,
+                _open: open,
+            },
+        );
         Stream {
             id,
             streams: self.clone(),
             data: incoming,
             acks: acknowledged,
+            removed,
         }
     }
 
@@ -207,6 +220,9 @@ impl Stream {
             () = serve => {}
             () = receive => {}
             _ = upload(&mut input, self.id, &self.streams, &mut self.acks) => {}
+            // The guest closed the stream. The server may be waiting on an
+            // origin, and must not outlive the slot it occupied.
+            _ = &mut self.removed => {}
         }
         self.forget().await;
     }
@@ -305,6 +321,25 @@ mod tests {
         }
         assert!(replied.contains(&data(2, b"reply")));
         ok(streams.receive(&message(DATA, 2)));
+    }
+
+    /// Otherwise a guest could close and reopen streams to collect server tasks
+    /// and their upstream connections beyond `MAX_STREAMS`.
+    #[tokio::test]
+    async fn closing_a_stream_ends_its_server() {
+        let (to_peer, _sent) = mpsc::channel(16);
+        let streams = Streams::new(to_peer);
+        assert_eq!(ok(streams.receive(&message(OPEN, 1))), Some(1));
+        let stream = streams.insert(1);
+        let served = tokio::spawn(stream.serve(async |_guest| std::future::pending().await));
+        // The second message blocks the download on the server's full buffer.
+        for _ in 0..2 {
+            let data = [&message(DATA, 1), &vec![0; MAX_DATA][..]].concat();
+            ok(streams.receive(&data));
+            tokio::task::yield_now().await;
+        }
+        ok(streams.receive(&message(CLOSE, 1)));
+        ok(ok(timeout(Duration::from_secs(5), served).await));
     }
 
     #[tokio::test]

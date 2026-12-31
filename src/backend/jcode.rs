@@ -567,12 +567,10 @@ fn start_attempt_runtime(
     tx: &SyncSender<StreamChunk>,
     sandbox_attempt: bool,
 ) -> std::result::Result<Runtime, String> {
-    if matches!(mode, LaunchMode::Default) {
-        // Reclaiming a resumed home may restore the only valid login.
-        credential_sync::refresh_ahead(config, &home.source_home).inspect_err(|_| {
-            record_failure(failure_recorded, "session", "credential_refresh_failed");
-        })?;
-    }
+    // Reclaiming a resumed home may restore the only valid login.
+    credential_sync::refresh_ahead(config, &home.source_home).inspect_err(|_| {
+        record_failure(failure_recorded, "session", "credential_refresh_failed");
+    })?;
     launch_client(
         config,
         home,
