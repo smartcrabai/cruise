@@ -515,10 +515,21 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
         },
         LaunchState::InputOk => {
             // Persisted before the start hook, so a crash here never restarts the workflow.
-            advance(env, launch, |next| next.state = LaunchState::Executing)?;
-            match bounded(env.workload.start(&launch_id)).await {
-                Ok(()) => Ok(Step::Moved),
-                Err(_) => interrupt(env, launch).await,
+            match advance(env, launch, |next| next.state = LaunchState::Executing) {
+                Ok(()) => match bounded(env.workload.start(&launch_id)).await {
+                    Ok(()) => Ok(Step::Moved),
+                    Err(_) => interrupt(env, launch).await,
+                },
+                // The Executing record may have reached the disk before the sync
+                // failed. Memory then says executing, but start never ran here, so
+                // the workflow must not be polled. Wind it down instead.
+                Err(error) => {
+                    if launch.ledger().state == LaunchState::Executing {
+                        interrupt(env, launch).await
+                    } else {
+                        Err(error)
+                    }
+                }
             }
         }
         LaunchState::Executing => match bounded(env.workload.poll(&launch_id)).await {
@@ -656,33 +667,38 @@ async fn terminating_step(
         let _ = bounded(env.workload.close_tunnel(&launch_id)).await;
         let _ = bounded(env.workload.wait_for_agent(&launch_id)).await;
     }
-    if !terminated {
-        if !confirm_terminated(env.controller, &vm_id).await {
-            return flag_if_overdue(env, launch, now);
-        }
+    if !terminated && confirm_terminated(env.controller, &vm_id).await {
         advance(env, launch, |next| next.vm_terminated = true)?;
         return Ok(Step::Moved);
     }
+    if !terminated && proven {
+        return flag_if_overdue(env, launch, now);
+    }
     if !proven {
-        // Before the deadline an unproven record only hunts, and stays open and
-        // flagged: its identity is unresolved. The hunt terminates any VM that
-        // proves our nonce.
+        // The hunt runs on every pass, whether or not the recorded VM is
+        // confirmed, so a VM that proved our nonce is never left unhunted.
+        let outcome = hunt(env.controller, &nonce, &image).await;
         let overdue = deadline.is_some_and(|deadline| now >= deadline);
-        let clear = hunt_clear(env.controller, &nonce, &image).await;
         if !overdue {
-            if !launch.ledger().unconfirmed {
-                advance(env, launch, |next| next.unconfirmed = true)?;
-                return Ok(Step::Moved);
+            // Before the deadline the record stays open and flagged: its identity is unresolved.
+            if launch.ledger().unconfirmed {
+                return Ok(Step::Waiting);
             }
-            return Ok(Step::Waiting);
+            advance(env, launch, |next| next.unconfirmed = true)?;
+            return Ok(Step::Moved);
         }
-        // At the deadline the flag says what the hunt found. Flagged means a VM
-        // that may be ours could still run, so the record closes flagged and
-        // stays in the sweep. A clear hunt closes unflagged.
-        let flagged = !clear;
+        // At the deadline the flag says what is unresolved: a VM that may be ours
+        // may still run, or the recorded VM was never confirmed gone.
+        let flagged = outcome != HuntOutcome::Clear || !terminated;
         if launch.ledger().unconfirmed != flagged {
             advance(env, launch, move |next| next.unconfirmed = flagged)?;
             return Ok(Step::Moved);
+        }
+        // A VM that proved our nonce may still run until it is confirmed gone,
+        // so the record stays open. The recorded VM must be confirmed too.
+        // Only an unreachable VM or a failed listing lets the record close flagged.
+        if outcome == HuntOutcome::Matched || !terminated {
+            return Ok(Step::Waiting);
         }
     }
     if let Err(detail) = cleanup(env.workload, &launch_id).await {
@@ -732,27 +748,41 @@ fn flag_if_overdue(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<Step,
     Ok(Step::Waiting)
 }
 
-/// Look for any VM that proves `nonce`, and terminate it. Clear only when the
-/// listing worked and every listed VM answered with a different nonce. A failed
-/// listing, an unreachable VM, and a termination not yet confirmed are all not
-/// clear. A lagging listing can hide a live VM, so the record stays open until
-/// the deadline, when the controller's lifetime limit has ended any such VM.
-async fn hunt_clear(controller: &dyn Controller, nonce: &str, image: &str) -> bool {
+/// The result of one hunt by nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HuntOutcome {
+    /// The listing worked, and every listed VM answered with another nonce.
+    Clear,
+    /// A VM proved our nonce. The hunt tried to terminate it, and the record
+    /// stays open until that VM is confirmed gone.
+    Matched,
+    /// A VM did not answer, or the listing failed, so the hunt cannot say what runs.
+    Dirty,
+}
+
+/// Look for any VM that proves `nonce`, and terminate it. A lagging listing can
+/// hide a live VM, so the record never closes clear before its deadline, when
+/// the controller's lifetime limit has ended any such VM.
+async fn hunt(controller: &dyn Controller, nonce: &str, image: &str) -> HuntOutcome {
     let Ok(candidates) = list_vms(controller, image).await else {
-        return false;
+        return HuntOutcome::Dirty;
     };
-    let mut clear = true;
+    let mut outcome = HuntOutcome::Clear;
     for candidate in candidates {
         match probe_vm(controller, &candidate, nonce).await {
             ProbeOutcome::Mismatch => {}
-            ProbeOutcome::Unreachable => clear = false,
+            ProbeOutcome::Unreachable => {
+                if outcome == HuntOutcome::Clear {
+                    outcome = HuntOutcome::Dirty;
+                }
+            }
             ProbeOutcome::Match => {
                 confirm_terminated(controller, &candidate).await;
-                clear = false;
+                outcome = HuntOutcome::Matched;
             }
         }
     }
-    clear
+    outcome
 }
 
 /// Terminate only when a fresh `get` does not already report termination.

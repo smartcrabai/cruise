@@ -103,6 +103,7 @@ verify_lifecycle lifecycle-unproven-close-reachable init noUnprovenCloseWitness 
 verify_lifecycle lifecycle-unreachable-close-reachable init noUnreachableCloseWitness 11 Good
 verify_lifecycle lifecycle-sweep-reachable init noSweepWitness 10 Good
 verify_lifecycle lifecycle-takeover-reachable init noTakeoverWitness 13 Good
+verify_lifecycle lifecycle-hunt-before-confirm-reachable init noHuntBeforeConfirmWitness 6 Good
 # Each mutant breaks one invariant, and the verifier checks the witnessed fault.
 verify_lifecycle lifecycle-retry retryInit noRetryAfterUnknown 6 RetryLaunch
 verify_lifecycle lifecycle-one-live retryInit atMostOneLiveVm 6 RetryLaunch
@@ -115,6 +116,9 @@ verify_lifecycle lifecycle-early-close earlyCloseInit unprovenClosesOnlyAtDeadli
 verify_lifecycle lifecycle-hook-unproven hookUnprovenInit hooksOnlyProven 5 HookUnproven
 verify_lifecycle lifecycle-sweep-skips-closed sweepSkipsInit closedLiveVmSweepable 8 SweepSkipsClosed
 verify_lifecycle lifecycle-unreachable-clear unreachableClearInit unprovenCloseFlagsLiveVm 10 UnreachableClear
+verify_lifecycle lifecycle-hunt-gated huntGatedInit unprovenHuntEnabled 5 HuntGated
+verify_lifecycle lifecycle-close-on-match closeOnMatchInit unprovenCloseNoMatchedVm 11 CloseOnMatch
+verify_lifecycle lifecycle-poll-without-start pollNoStartInit doneOnlyAfterStart 7 PollNoStart
 
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 exit "$status"

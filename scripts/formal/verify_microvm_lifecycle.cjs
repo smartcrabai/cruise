@@ -72,6 +72,7 @@ function checkReceipt(code, signal, log) {
       && s.wrong === true && ours > 0n,
     noSweepWitness: () => s.swept === true,
     noTakeoverWitness: () => ledger === 'Interrupted' && holder === 2n,
+    noHuntBeforeConfirmWitness: () => s.hunted === true && s.vmTerminated !== true,
     noRetryAfterUnknown: () => launches >= 2n,
     atMostOneLiveVm: () => ours >= 2n,
     successNeedsTermination: () => ledger === 'Terminated' && (ours !== 0n || s.decoy === true
@@ -84,6 +85,14 @@ function checkReceipt(code, signal, log) {
     unprovenCloseFlagsLiveVm: () => !isOpen && s.proven === false && ledger !== 'Rejected'
       && ledger !== 'ClosedUnconfirmed' && ours > 0n && s.unconfirmed !== true,
     hooksOnlyProven: () => s.hookedUnproven === true,
+    // Mirrors `unprovenHuntEnabled`: the HuntGated mutant gates the hunt on the
+    // recorded VM, so an open proof-less record with our VM has no enabled hunt.
+    unprovenHuntEnabled: () => ledger === 'Terminating' && s.proven === false && ours > 0n
+      && s.fault.tag === 'HuntGated' && s.vmTerminated !== true,
+    unprovenCloseNoMatchedVm: () => !isOpen && s.proven === false && ours > 0n
+      && s.matched === true,
+    doneOnlyAfterStart: () => ['WorkflowDone', 'Collected', 'Terminated'].includes(ledger)
+      && starts === 0n,
     exclusiveDriver: () => (s.reconciled === true && holder !== 2n)
       || (s.inflight.tag !== 'NoReply' && holder !== 1n),
   };

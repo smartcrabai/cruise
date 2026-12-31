@@ -14,6 +14,7 @@ use cruise::microvm::ledger::{
 };
 use cruise::microvm::lifecycle::{
     Clock, Env, FakeWorkload, ManualClock, Settled, WorkloadEnd, begin, begin_and_drive, drive,
+    step,
 };
 use cruise::microvm::reconcile::{ReconciledAction, Report, reconcile};
 use std::sync::{Arc, Barrier};
@@ -1440,4 +1441,111 @@ async fn a_damaged_record_lists_every_readable_image_so_a_stray_vm_is_reported()
             .contains(&ReconciledAction::Unidentified { vm_id: stray }),
         "{report:?}"
     );
+}
+
+/// Regression for review 3, finding 1. The wrong VM X never confirms its
+/// termination, and the driver dies or stalls before the probe. The hunt must
+/// still run on every pass, so our VM Y, which proves our nonce, is terminated
+/// even though X is unconfirmed. The old code returned before the hunt.
+#[tokio::test]
+async fn a_wrong_vm_that_will_not_terminate_does_not_stop_the_hunt_for_ours() {
+    let harness = Harness::new();
+    harness.world.script_launch([LaunchScript::AcceptWithDecoy]);
+    // Every terminate is ignored, so the wrong VM stays unconfirmed.
+    harness.world.set_terminate_default(TerminateScript::Ignore);
+    let mut launch = harness.intent(SESSION);
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    let wrong = launch.ledger().vm_id.clone().must("wrong VM");
+    let ours = harness
+        .world
+        .running_vms(IMAGE)
+        .into_iter()
+        .find(|id| *id != wrong)
+        .must("our VM");
+
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert!(
+        harness.world.calls().contains(&Call::Terminate {
+            vm_id: ours.clone(),
+        }),
+        "the hunt must try to terminate our VM even though the wrong VM is unconfirmed: {:?}",
+        harness.world.calls()
+    );
+    assert!(harness.world.is_running(&wrong));
+    assert!(
+        !harness
+            .store
+            .load(&launch.ledger().launch_id)
+            .must("load")
+            .vm_terminated
+    );
+}
+
+/// Regression for review 3, finding 4. A VM that proved our nonce keeps the
+/// record open until that VM is confirmed gone, even past the deadline. The old
+/// code closed the record flagged as failed while the matched VM still ran.
+#[tokio::test]
+async fn a_match_that_will_not_terminate_keeps_the_record_open_past_the_deadline() {
+    let harness = Harness::new();
+    harness.world.script_launch([LaunchScript::AcceptWithDecoy]);
+    // The wrong VM terminates, and our VM ignores its terminate.
+    harness.world.script_terminate([TerminateScript::Honor]);
+    harness.world.set_terminate_default(TerminateScript::Ignore);
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    assert_eq!(
+        harness.world.running_count(IMAGE),
+        1,
+        "our VM ignored its terminate"
+    );
+
+    harness.clock.advance(LIFETIME + CONFIRM_MARGIN_SECS + 1);
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(
+        settled,
+        Settled::Waiting(LaunchState::Terminating),
+        "a matched VM that is not confirmed gone keeps the record open"
+    );
+    assert_eq!(harness.world.running_count(IMAGE), 1);
+    assert!(harness.store.load(&launch_id).must("load").unconfirmed);
+
+    // The matched VM is terminated on this pass, and the record closes on the next.
+    harness.world.set_terminate_default(TerminateScript::Honor);
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Waiting(LaunchState::Terminating));
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Failed));
+    assert_eq!(harness.world.running_count(IMAGE), 0);
+}
+
+/// Regression for review 3, finding 2. The `executing` commit reaches the disk
+/// and then the directory sync fails. Memory says executing, but start never
+/// ran, so the driver must interrupt rather than poll the workflow. The old
+/// code returned the error, and a retry polled a workflow that never started.
+#[tokio::test]
+async fn a_failed_executing_commit_interrupts_instead_of_polling_an_unstarted_workflow() {
+    let harness = Harness::new();
+    let mut launch = harness.intent(SESSION);
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    step(&env, &mut launch).await.must("verify");
+    step(&env, &mut launch).await.must("deliver input");
+    assert_eq!(launch.ledger().state, LaunchState::InputOk);
+
+    harness.store.fail_next_directory_sync();
+    let settled = drive(&env, &mut launch).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Interrupted));
+    assert_eq!(hooks(&harness.world, "start"), 0, "start never ran");
+    assert_eq!(
+        hooks(&harness.world, "poll"),
+        0,
+        "an unstarted workflow is never polled"
+    );
+    assert_eq!(harness.world.running_count(IMAGE), 0);
 }

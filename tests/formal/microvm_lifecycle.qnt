@@ -24,6 +24,7 @@
 module microvm_lifecycle {
   type Fault = Good | RetryLaunch | TrustTerminate | CallFirst | ResumeWorkload
     | NoLock | CloseWithVm | EarlyClose | HookUnproven | SweepSkipsClosed | UnreachableClear
+    | HuntGated | CloseOnMatch | PollNoStart
 
   type LState = Intent | Launching | Accepted | Rejected | Unknown | Verified
     | InputOk | Executing | WorkflowDone | Collected | Terminating | Terminated
@@ -36,7 +37,8 @@ module microvm_lifecycle {
     unconfirmed: bool, proven: bool, vmTerminated: bool, wrong: bool, decoy: bool,
     holder: int, creatorUp: bool, reconcilerUp: bool, reconciled: bool,
     inflight: Reply, unsure: bool, ours: int, created: int, launchCount: int,
-    workloadStarts: int, swept: bool, hookedUnproven: bool, now: int }
+    workloadStarts: int, swept: bool, hookedUnproven: bool, now: int,
+    matched: bool, hunted: bool }
   var s: State
 
   pure val creator = 1
@@ -81,7 +83,8 @@ module microvm_lifecycle {
     bound: false, unconfirmed: false, proven: false, vmTerminated: false, wrong: false,
     decoy: false, holder: creator, creatorUp: true, reconcilerUp: false,
     reconciled: false, inflight: NoReply, unsure: false, ours: 0, created: 0,
-    launchCount: 0, workloadStarts: 0, swept: false, hookedUnproven: false, now: 0 }
+    launchCount: 0, workloadStarts: 0, swept: false, hookedUnproven: false, now: 0,
+    matched: false, hunted: false }
   action init = initialize(Good)
   action retryInit = initialize(RetryLaunch)
   action trustInit = initialize(TrustTerminate)
@@ -93,6 +96,9 @@ module microvm_lifecycle {
   action unreachableClearInit = initialize(UnreachableClear)
   action hookUnprovenInit = initialize(HookUnproven)
   action sweepSkipsInit = initialize(SweepSkipsClosed)
+  action huntGatedInit = initialize(HuntGated)
+  action closeOnMatchInit = initialize(CloseOnMatch)
+  action pollNoStartInit = initialize(PollNoStart)
 
   // Lock and process lifecycle.
   action acquire = all {
@@ -241,10 +247,22 @@ module microvm_lifecycle {
     if (s.wrong) not(s.decoy) else s.ours == 0,
     s' = { ...s, vmTerminated: true }
   }
-  // The hunt terminates a VM of ours that a proof-less record has not recorded.
+  // The hunt runs on every pass of a proof-less record, whether or not the
+  // recorded VM is confirmed. The HuntGated mutant waits for the recorded VM,
+  // as the old code did.
+  pure def huntable(st: State): bool =
+    st.ledger == Terminating and not(st.proven) and st.ours > 0
+      and (st.fault != HuntGated or st.vmTerminated)
+  // The hunt finds a VM that proves our nonce and terminates it.
   action huntTerminate(p: int): bool = all {
-    mayAct(s, p), s.ledger == Terminating, s.vmTerminated, not(s.proven), s.ours > 0,
-    s' = { ...s, ours: s.ours - 1 }
+    mayAct(s, p), huntable(s),
+    s' = { ...s, ours: s.ours - 1, matched: true, hunted: true }
+  }
+  // The hunt finds a VM that proves our nonce, but its termination is not
+  // confirmed. The record stays open while that VM may still run.
+  action huntIgnored(p: int): bool = all {
+    mayAct(s, p), huntable(s),
+    s' = { ...s, matched: true }
   }
   // A proven record closes once its recorded VM is confirmed.
   action closeProven(p: int): bool = all {
@@ -258,10 +276,13 @@ module microvm_lifecycle {
     s' = { ...s, unconfirmed: true }
   }
   // At the deadline the record is flagged exactly when a VM of ours may still run.
-  // The UnreachableClear mutant treats an unreachable VM as clear, and closes unflagged.
+  // A matched VM keeps the record open until it is confirmed gone. The
+  // UnreachableClear mutant treats an unreachable VM as clear, and closes
+  // unflagged. The CloseOnMatch mutant closes a matched record anyway.
   action closeUnproven(p: int): bool = all {
     mayAct(s, p), s.ledger == Terminating, s.vmTerminated, not(s.proven),
     s.now >= deadline,
+    s.fault == CloseOnMatch or not(s.matched and s.ours > 0),
     s' = { ...s, ledger: Failed,
       unconfirmed: if (s.fault == UnreachableClear) false else s.ours > 0 }
   }
@@ -279,6 +300,14 @@ module microvm_lifecycle {
   action closeEarly(p: int): bool = all {
     s.fault == EarlyClose, mayAct(s, p), s.ledger == Terminating, not(s.proven),
     s' = { ...s, ledger: Failed }
+  }
+  // The executing record may reach the disk before the directory sync fails.
+  // The driver reloads it as executing, with no start in this process, and
+  // interrupts it. The PollNoStart mutant polls the workflow instead.
+  action executingCommitFails(p: int): bool = all {
+    mayAct(s, p), s.ledger == InputOk,
+    s' = if (s.fault == PollNoStart) { ...s, ledger: Executing }
+      else { ...s, ledger: Terminating, reason: Abandoned }
   }
   // The TrustTerminate mutant treats the terminate response as termination proof.
   action trustTerminate(p: int): bool = all {
@@ -312,8 +341,8 @@ module microvm_lifecycle {
     verifyMatch(p), verifyFail(p), deliverInput(p), startWorkload(p), resumeWorkload(p),
     finishWorkload(p), collect(p), teardown(p), interrupt(p), sweepFound(p),
     retryLaunch(p), closeUnconfirmed(p), sendTerminate(p), confirmRecorded(p),
-    huntTerminate(p), closeProven(p), flagUnproven(p), closeUnproven(p), flagOverdue(p),
-    closeEarly(p), trustTerminate(p)
+    huntTerminate(p), huntIgnored(p), closeProven(p), flagUnproven(p), closeUnproven(p),
+    flagOverdue(p), closeEarly(p), trustTerminate(p), executingCommitFails(p)
   }
 
   action step = any {
@@ -353,9 +382,21 @@ module microvm_lifecycle {
   // holding the lock, and the creator issues calls only while holding it.
   val exclusiveDriver = (s.reconciled implies s.holder == reconciler)
     and (s.inflight != NoReply implies s.holder == creator)
+  // The hunt runs on every pass of a proof-less record, so no VM of ours it
+  // could find is left unhunted: the hunt is enabled whenever the record is open.
+  val unprovenHuntEnabled = (s.ledger == Terminating and not(s.proven) and s.ours > 0)
+    implies huntable(s)
+  // A closed unproven record never leaves a matched VM of ours behind open: the
+  // record closes flagged only when no VM proved our nonce.
+  val unprovenCloseNoMatchedVm = (not(isOpenState(s.ledger)) and not(s.proven)
+    and s.ours > 0) implies not(s.matched)
+  // A workflow reports done only after it was started in this process.
+  val doneOnlyAfterStart = Set(WorkflowDone, Collected, Terminated).contains(s.ledger)
+    implies (s.workloadStarts >= 1)
   val safety = all { atMostOneLiveVm, noRetryAfterUnknown, successNeedsTermination,
     callAfterWrite, workloadStartedOnce, closedLiveVmSweepable, unprovenClosesOnlyAtDeadline,
-    unprovenCloseFlagsLiveVm, hooksOnlyProven, exclusiveDriver }
+    unprovenCloseFlagsLiveVm, hooksOnlyProven, exclusiveDriver, unprovenHuntEnabled,
+    unprovenCloseNoMatchedVm, doneOnlyAfterStart }
 
   // Negated reachability predicates, queried by bounded model checking.
   val noSuccessWitness = s.ledger != Terminated
@@ -368,6 +409,7 @@ module microvm_lifecycle {
     and s.ours > 0)
   val noSweepWitness = not(s.swept)
   val noTakeoverWitness = not(s.ledger == Interrupted and s.holder == reconciler)
+  val noHuntBeforeConfirmWitness = not(s.hunted and not(s.vmTerminated))
 
   run successTest = init.then(persistLaunching(creator)).then(callLaunchOk(creator))
     .then(recordLaunch(creator)).then(verifyMatch(creator)).then(deliverInput(creator))
@@ -402,6 +444,16 @@ module microvm_lifecycle {
     .then(confirmRecorded(creator)).then(flagUnproven(creator)).then(tick).then(tick)
     .then(tick).then(closeUnproven(creator))
     .expect(s.ledger == Failed and s.wrong and s.ours == 1 and safety)
+  run executingFailureTest = init.then(persistLaunching(creator)).then(callLaunchOk(creator))
+    .then(recordLaunch(creator)).then(verifyMatch(creator)).then(deliverInput(creator))
+    .then(executingCommitFails(creator))
+    .expect(s.ledger == Terminating and s.workloadStarts == 0 and safety)
+  run matchedKeepsOpenTest = init.then(persistLaunching(creator)).then(callLaunchWrong(creator))
+    .then(recordLaunch(creator)).then(interrupt(creator)).then(huntIgnored(creator))
+    .then(sendTerminate(creator)).then(confirmRecorded(creator)).then(flagUnproven(creator))
+    .then(tick).then(tick).then(tick)
+    .expect(s.ledger == Terminating and s.matched and s.ours == 1 and s.now >= deadline
+      and safety)
   run lateSweepTest = init.then(persistLaunching(creator)).then(callLaunchUnsureNoVm(creator))
     .then(recordLaunch(creator)).then(tick).then(tick).then(tick)
     .then(closeUnconfirmed(creator)).then(startReconciler).then(lateAppear)
