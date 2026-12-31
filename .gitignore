@@ -1,3 +1,11 @@
 /target
 /node_modules
 *.profraw
+
+# Terraform: state and variable files can hold account IDs, ARNs and emails.
+# The provider lock file stays tracked.
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json

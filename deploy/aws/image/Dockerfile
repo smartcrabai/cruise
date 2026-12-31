@@ -1,0 +1,65 @@
+# Guest image for one Cruise MicroVM task. Experimental.
+#
+# Limits, stated here and in docs/*/microvm.md:
+# - This image has NO MicroVM transport yet. The guest agent speaks only framed
+#   messages on stdin and stdout, so this image works only over stdio (for
+#   example `docker run -i`). Nothing connects the MicroVM ingress to it.
+# - The agent runs as a non-root user, so it does not install the proxy CA into
+#   the system trust store. Tools that ignore the CA environment variables will
+#   reject the proxy certificates.
+# - Arm64 only. The jcode pin below is checked for arm64 alone.
+#
+# Build from the repository root so the context includes the sources and the
+# jcode pin file. Dockerfile.dockerignore next to this file limits the context:
+#   docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
+#
+# The guest agent is PID 1. There is no service manager and no init wrapper.
+
+# Digests were read from the Docker Hub registry for the tags shown.
+ARG RUST_IMAGE=rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be
+# Same base digest as scripts/check_microvm_isolation.sh.
+ARG BASE_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+FROM ${RUST_IMAGE} AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release --features microvm-experimental --bin cruise-runtime \
+    && install -m 0755 target/release/cruise-runtime /usr/local/bin/cruise-runtime
+
+FROM ${BASE_IMAGE} AS jcode
+ARG JCODE_VERSION=v1.11.7
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY tests/fixtures/microvm_isolation/jcode.sha256 /pins/jcode.sha256
+# The archive and the binary are each checked against their pinned SHA-256
+# before use. The launcher needs no sibling file on arm64.
+RUN set -eu; \
+    pin() { awk -v name="$1" '$2 == name { print $1 }' /pins/jcode.sha256; }; \
+    asset=jcode-linux-aarch64; \
+    cd /tmp; \
+    curl -fsSL --retry 2 "https://github.com/1jehuang/jcode/releases/download/${JCODE_VERSION}/${asset}.tar.gz" -o "${asset}.tar.gz"; \
+    printf '%s  %s\n' "$(pin "${asset}.tar.gz")" "${asset}.tar.gz" | sha256sum -c -; \
+    tar -xzf "${asset}.tar.gz" "${asset}"; \
+    printf '%s  %s\n' "$(pin "${asset}")" "${asset}" | sha256sum -c -; \
+    install -D -m 0755 "${asset}" /opt/jcode/jcode
+
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 cruise \
+    && useradd --system --uid 10001 --gid cruise --home-dir /home/cruise --shell /bin/bash cruise \
+    && install -d -o cruise -g cruise -m 0750 /home/cruise /home/cruise/.local/state/jcode /workspace
+COPY --from=build /usr/local/bin/cruise-runtime /usr/local/bin/cruise-runtime
+COPY --from=jcode /opt/jcode/jcode /opt/jcode/jcode
+# jcode state lives outside the task workspace, so it never lands in the repo.
+# Telemetry is off.
+ENV HOME=/home/cruise \
+    JCODE_HOME=/home/cruise/.local/state/jcode \
+    JCODE_NO_TELEMETRY=1
+USER cruise
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/cruise-runtime", "internal", "microvm-guest", "--jcode", "/opt/jcode/jcode", "--workdir", "/workspace"]

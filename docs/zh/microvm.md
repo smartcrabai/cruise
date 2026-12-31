@@ -17,3 +17,47 @@ cruise: the default microVM egress rules do not let Go verify against the Go che
 ```
 
 请在隔离环境之外运行 `go mod tidy`，提交 `go.sum`，然后重新运行任务。
+
+## AWS 资源（Terraform，未应用）
+
+`deploy/aws/terraform` 定义实验性功能的 AWS 一侧：DNS 和路由已禁用的隔离 VPC、空的 security group、network connector 及其 operator role、image build role、私有 artifact bucket、分开的运行与镜像构建 IAM policy，以及可选的月度 budget。`deploy/aws/image/Dockerfile` 构建 guest 镜像。
+
+请用你自己的 account 和 region 应用。该 module 没有默认值，provider 会拒绝其他 account。
+
+```sh
+cd deploy/aws/terraform
+terraform init
+terraform apply -var account_id=123456789012 -var region=us-east-1 \
+  -var 'caller_role_names={run=["cruise-run"],image_build=["cruise-image-build"]}'
+```
+
+module 创建的镜像名默认为 `cruise-guest`（可用 `-var image_name=...` 修改）。run 与 build policy 只允许这个精确的名称。同一 role 或 user 不能同时出现在 run 与 image-build 列表中。
+
+请只把 run policy 附加到启动 task 的 principal，只把 image-build policy 附加到构建镜像的 principal。run policy 不授予 `iam:PassRole`。image-build policy 只对镜像构建 role 授予 `iam:PassRole`。module 不为 VM 创建 execution role。同一 principal 上的其他 policy 仍可能授予 `iam:PassRole`，如需排除，请使用专用 principal、permissions boundary 或显式 deny。以上均未在 AWS 上验证。
+
+budget（`-var budget_limit_usd=10 -var 'budget_notification_emails=["you@example.com"]'`）只发送通知。它按 `Project` cost allocation tag 过滤，该 tag 必须在 Billing 中启用。本 module 不为运行时创建的 MicroVM 或镜像打 tag，因此它们的费用可能不被计入。它不会限制花费。
+
+在仓库根目录构建 guest 镜像：
+
+```sh
+docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
+```
+
+镜像包含以 `microvm-experimental` 构建的 `cruise-runtime` guest agent，以及 arm64 版 jcode v1.11.7。两者都按 `tests/fixtures/microvm_isolation/jcode.sha256` 校验。builder 镜像按 digest 固定。guest agent 以 PID 1 运行。
+
+限制：
+
+- **尚无 MicroVM transport。** guest agent 只通过 stdin 和 stdout 传输 framed message，因此镜像只能通过 stdio 运行（例如 `docker run -i`）。MicroVM 的 ingress 尚未连接到它。
+- agent 以非 root 运行，因此不会把 proxy 的 CA 安装到系统 trust store。忽略 CA 环境变量的 tool 会拒绝 proxy 的证书。
+- 仅支持 arm64。
+
+在 AWS 上未验证的未决事项。在声称隔离之前，必须先在 AWS 上确认：
+
+- 不指定 connector 的 `RunMicrovm` 是否默认使用 `INTERNET_EGRESS`，以及该默认值是否会检查 `lambda:PassNetworkConnector`。如果是，run policy 无法阻止省略隔离 connector 的运行。本文未假设任何条件键。
+- `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` 是按 image ARN 还是按 VM ARN 授权。policy 使用的是 image ARN。
+- 运行时是否必须指定 `NO_INGRESS`，以及构建是否写入 `/aws/lambda-microvms/<镜像名>`。
+- connector operator role 的 trust policy，以及整体 IAM action。
+
+尚不可用：`cruise microvm build-image` 与 `cruise microvm doctor` 命令，以及在 MicroVM 中运行 task。在它们存在之前，本节的步骤不会启动任何 task。
+
+本次变更已完成的检查：在无 AWS 凭据、使用 mock provider 的情况下运行 `terraform fmt`、`validate`、`test`。Dockerfile 从未构建。未向 AWS 应用任何内容。

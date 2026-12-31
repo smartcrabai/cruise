@@ -1,0 +1,57 @@
+# Allowlist for deploy/aws/image/Dockerfile (BuildKit reads this file instead of
+# the root .dockerignore). Everything is excluded, then only what the guest
+# build reads is re-included. Paths were taken from every include_str!,
+# include_bytes!, include!, include_dir! and path key in Cargo.toml.
+**
+
+# Cargo manifest, toolchain and build script
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!build.rs
+
+# Rust sources. The default target is src/main.rs and src/launcher.rs.
+!src
+!src/**
+
+# Compiled into the binary
+!builtin
+!builtin/**
+!prompts
+!prompts/**
+!i18n
+!i18n/**
+!webui
+!webui/**
+!cruise-schema.json
+!docs
+!docs/e2e
+!docs/e2e/*.md
+!scripts
+!scripts/formal
+!scripts/formal/render_quint.cjs
+!tests
+!tests/**
+
+# Cargo declares this example and reads it while parsing the manifest.
+!.agents
+!.agents/skills
+!.agents/skills/verify-cruise
+!.agents/skills/verify-cruise/scripts
+!.agents/skills/verify-cruise/scripts/verify_pty.rs
+
+# Never sent, even if re-included above.
+**/.terraform
+**/.terraform/**
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+**/*.tfvars.json
+target
+**/target
+.git
+**/.git
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
