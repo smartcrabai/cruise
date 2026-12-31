@@ -26,6 +26,13 @@ const TOOL_CHANNEL: u8 = 1;
 const AUTHORITY_CHANNEL: u8 = 4;
 const HEARTBEAT_CHANNEL: u8 = 5;
 
+const RUN_HOOK: &str = "/aws/lambda-microvms/runtime/v1/run";
+
+/// The body the platform sends to the `/run` hook.
+fn run_hook_body(nonce: &str) -> String {
+    format!(r#"{{"microvmId":"mvm-test","runHookPayload":"{nonce}"}}"#)
+}
+
 /// What a model command runs. It is a child of the worker, as the model's
 /// commands are, and it reports the facts the isolation test checks.
 const PROBE: &str = r#"
@@ -262,7 +269,7 @@ async fn identity_answers_with_the_run_hook_nonce() {
         ProbeOutcome::Unreachable,
         "a VM without its run hook has no nonce to prove"
     );
-    assert_eq!(http_post(port, "/run", NONCE), 200);
+    assert_eq!(http_post(port, RUN_HOOK, &run_hook_body(NONCE)), 200);
     assert_eq!(
         probe_identity(&endpoint, TOKEN, NONCE).await,
         ProbeOutcome::Match
@@ -271,7 +278,10 @@ async fn identity_answers_with_the_run_hook_nonce() {
         probe_identity(&endpoint, TOKEN, "some-other-nonce").await,
         ProbeOutcome::Mismatch
     );
-    assert_eq!(http_post(port, "/run", "a-different-launch"), 409);
+    assert_eq!(
+        http_post(port, RUN_HOOK, &run_hook_body("a-different-launch")),
+        409
+    );
 }
 
 #[test]
@@ -352,7 +362,7 @@ fn a_guest_session_runs_in_its_namespaces_over_the_tunnel() {
         std::fs::Permissions::from_mode(0o711),
     ));
     let _server = Server::start(port, &jcode, &workdir);
-    assert_eq!(http_post(port, "/run", NONCE), 200);
+    assert_eq!(http_post(port, RUN_HOOK, &run_hook_body(NONCE)), 200);
     let config = connect_config(&directory, port);
 
     let mut relay = spawn_connect(&config);
