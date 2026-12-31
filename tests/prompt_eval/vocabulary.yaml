@@ -4,6 +4,8 @@ runtime:
   - plan
   - plan.clarification
   - plan.language
+  - plan.text
+  - changes
   - pr.language
   - pr.number
   - pr.url
