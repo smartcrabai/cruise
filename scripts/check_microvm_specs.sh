@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Symbolic microVM egress contract only. This does not exercise Docker or AWS.
+# Symbolic microVM egress and launch-lifecycle contracts only. This does not exercise Docker or AWS.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
@@ -81,5 +81,44 @@ verify dns dnsInit noRejectedDns 3 EarlyDns
 verify grant grantInit onlyUserGrants 2 UntrustedGrant
 verify credentials credentialInit noAttachedCredentials 4 AttachCredential
 verify charge chargeInit dnsCharged 3 UnchargedDns
+LIFECYCLE_MODEL="$ROOT/tests/formal/microvm_lifecycle.qnt"
+run_check lifecycle-typecheck "$Q" typecheck "$LIFECYCLE_MODEL"
+run_check lifecycle-scenarios "$Q" test --backend typescript --seed 20261231 "$LIFECYCLE_MODEL"
+
+verify_lifecycle() {
+  local name=$1 initial=$2 invariant=$3 bound=$4 expected=$5
+  run_check "$name" node scripts/formal/verify_microvm_lifecycle.cjs \
+    "$Q" "$LIFECYCLE_MODEL" "$initial" "$invariant" "$bound" "$expected" "$RUN/$name" "$APALACHE_VERSION" || :
+}
+
+# Good model: all invariants hold, and each recovery, sweep, takeover, and
+# unproven-identity path is reachable.
+verify_lifecycle lifecycle-safety init safety 12 safe
+verify_lifecycle lifecycle-success-reachable init noSuccessWitness 12 Good
+verify_lifecycle lifecycle-recovered-reachable init noRecoveredWitness 7 Good
+verify_lifecycle lifecycle-unconfirmed-reachable init noUnconfirmedWitness 7 Good
+verify_lifecycle lifecycle-interrupt-reachable init noInterruptWitness 10 Good
+verify_lifecycle lifecycle-flagged-reachable init noFlaggedWitness 14 Good
+verify_lifecycle lifecycle-unproven-close-reachable init noUnprovenCloseWitness 11 Good
+verify_lifecycle lifecycle-unreachable-close-reachable init noUnreachableCloseWitness 11 Good
+verify_lifecycle lifecycle-sweep-reachable init noSweepWitness 10 Good
+verify_lifecycle lifecycle-takeover-reachable init noTakeoverWitness 13 Good
+verify_lifecycle lifecycle-hunt-before-confirm-reachable init noHuntBeforeConfirmWitness 6 Good
+# Each mutant breaks one invariant, and the verifier checks the witnessed fault.
+verify_lifecycle lifecycle-retry retryInit noRetryAfterUnknown 6 RetryLaunch
+verify_lifecycle lifecycle-one-live retryInit atMostOneLiveVm 6 RetryLaunch
+verify_lifecycle lifecycle-trust trustInit successNeedsTermination 10 TrustTerminate
+verify_lifecycle lifecycle-write-order callFirstInit callAfterWrite 5 CallFirst
+verify_lifecycle lifecycle-resume resumeInit workloadStartedOnce 10 ResumeWorkload
+verify_lifecycle lifecycle-no-lock noLockInit exclusiveDriver 6 NoLock
+verify_lifecycle lifecycle-close-with-vm closeWithVmInit closedLiveVmSweepable 12 CloseWithVm
+verify_lifecycle lifecycle-early-close earlyCloseInit unprovenClosesOnlyAtDeadline 8 EarlyClose
+verify_lifecycle lifecycle-hook-unproven hookUnprovenInit hooksOnlyProven 5 HookUnproven
+verify_lifecycle lifecycle-sweep-skips-closed sweepSkipsInit closedLiveVmSweepable 8 SweepSkipsClosed
+verify_lifecycle lifecycle-unreachable-clear unreachableClearInit unprovenCloseFlagsLiveVm 10 UnreachableClear
+verify_lifecycle lifecycle-hunt-gated huntGatedInit unprovenHuntEnabled 5 HuntGated
+verify_lifecycle lifecycle-close-on-match closeOnMatchInit unprovenCloseNoMatchedVm 11 CloseOnMatch
+verify_lifecycle lifecycle-poll-without-start pollNoStartInit doneOnlyAfterStart 7 PollNoStart
+
 printf 'Aggregate exit status: %s\n' "$status" | tee -a "$RUN/results.log"
 exit "$status"
