@@ -127,6 +127,14 @@ async fn endpoint_and_token(
     if endpoint.is_empty() {
         return None;
     }
+    // AWS answers a bare host, for example
+    // `<id>.lambda-microvm.us-east-1.on.aws` with no scheme. The probe needs
+    // `https` and the tunnel rewrites it to `wss`, so supply the scheme here.
+    let endpoint = if endpoint.contains("://") {
+        endpoint.to_owned()
+    } else {
+        format!("https://{endpoint}")
+    };
     let minted = client
         .create_microvm_auth_token()
         .microvm_identifier(vm_id)
@@ -138,7 +146,7 @@ async fn endpoint_and_token(
         .await
         .ok()?;
     let token = auth_token_value(minted.auth_token())?;
-    Some((endpoint.to_owned(), token.to_owned()))
+    Some((endpoint, token.to_owned()))
 }
 
 /// The token the SDK returns under its documented key, `X-aws-proxy-auth`. The
