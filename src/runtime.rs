@@ -1,3 +1,5 @@
+#[cfg(all(unix, feature = "microvm-experimental"))]
+use crate::microvm_cmd;
 use crate::{
     app_config, backend, ci_followup, clean_cmd, cli, config_cmd, daemon, diff_cmd, docs_cmd,
     draft_cmd, e2e_guard, error, exec_cmd, feature_evidence, fix_model_cmd, host_sync, i18n,
@@ -5,6 +7,40 @@ use crate::{
     provider_install, run_cmd, ssh_cmd, step_report, telemetry, tell_cmd, tool_policy, update_cmd,
     usage_cmd, workflow_cmd, workflow_doctor, workflow_generate, workflow_make, worktree_pr,
 };
+
+#[cfg(all(unix, feature = "microvm-experimental"))]
+fn run_microvm_internal(cli: &cli::Cli) {
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmGuest(args),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::guest::run(args));
+    }
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmServe(args),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::serve::run(args));
+    }
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmConnect(args),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::connect::run(args));
+    }
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmNamespace(launch),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::namespace::run(launch));
+    }
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmPack(args),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::pack_cmd::run(args));
+    }
+}
 
 // Hooks run once per tool call, without constructing a runtime or telemetry.
 #[doc(hidden)]
@@ -53,33 +89,7 @@ pub fn entry() {
         cli => cli,
     };
     #[cfg(all(unix, feature = "microvm-experimental"))]
-    if let Some(cli::Commands::Internal(cli::InternalArgs {
-        command: cli::InternalCommand::MicrovmGuest(args),
-    })) = &cli.command
-    {
-        std::process::exit(crate::microvm::guest::run(args));
-    }
-    #[cfg(all(unix, feature = "microvm-experimental"))]
-    if let Some(cli::Commands::Internal(cli::InternalArgs {
-        command: cli::InternalCommand::MicrovmServe(args),
-    })) = &cli.command
-    {
-        std::process::exit(crate::microvm::serve::run(args));
-    }
-    #[cfg(all(unix, feature = "microvm-experimental"))]
-    if let Some(cli::Commands::Internal(cli::InternalArgs {
-        command: cli::InternalCommand::MicrovmConnect(args),
-    })) = &cli.command
-    {
-        std::process::exit(crate::microvm::connect::run(args));
-    }
-    #[cfg(all(unix, feature = "microvm-experimental"))]
-    if let Some(cli::Commands::Internal(cli::InternalArgs {
-        command: cli::InternalCommand::MicrovmNamespace(launch),
-    })) = &cli.command
-    {
-        std::process::exit(crate::microvm::namespace::run(launch));
-    }
+    run_microvm_internal(&cli);
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     if let Some(cli::Commands::Internal(cli::InternalArgs {
         command:
@@ -213,6 +223,8 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
             provider_install::run(args.provider, args.status, args.force)
         }
         Some(cli::Commands::Workflow(command)) => run_workflow(command).await,
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        Some(cli::Commands::Microvm(args)) => microvm_cmd::run_command(&args).await,
         Some(cli::Commands::Docs(_)) => {
             unreachable!("docs command exits before runtime initialization")
         }
@@ -492,7 +504,8 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
             command:
                 cli::InternalCommand::MicrovmServe(_)
                 | cli::InternalCommand::MicrovmConnect(_)
-                | cli::InternalCommand::MicrovmNamespace(_),
+                | cli::InternalCommand::MicrovmNamespace(_)
+                | cli::InternalCommand::MicrovmPack(_),
         })) => unreachable!("microVM transport exits before runtime initialization"),
         #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
         Some(cli::Commands::Internal(cli::InternalArgs {

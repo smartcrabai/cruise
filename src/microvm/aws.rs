@@ -33,6 +33,8 @@ use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::driver::{EndpointSource, VmEndpoint};
+
 /// The longest lifetime the service accepts, in seconds (8 hours).
 const MAX_LIFETIME_SECS: i32 = 28_800;
 /// Pages read by one `list`. A listing that needs more is reported unavailable.
@@ -78,6 +80,100 @@ pub trait IdentityProbe: Send + Sync {
     fn probe<'a>(&'a self, vm_id: &'a str, nonce: &'a str) -> BoxFuture<'a, ProbeOutcome>;
 }
 
+/// Resolves a VM's endpoint and auth token from its id, then proves its nonce
+/// through the endpoint's identity route. The token is minted per probe, is
+/// never stored, and never leaves this function except as the request header.
+pub struct AwsIdentityProbe {
+    client: Client,
+}
+
+/// Lifetime of the token minted for one identity probe, in minutes. A probe
+/// finishes in seconds; the shortest lifetime the service accepts is enough.
+const PROBE_TOKEN_MINUTES: i32 = 5;
+
+impl AwsIdentityProbe {
+    #[must_use]
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+
+    async fn run(&self, vm_id: &str, nonce: &str) -> ProbeOutcome {
+        let Some((endpoint, token)) =
+            endpoint_and_token(&self.client, vm_id, PROBE_TOKEN_MINUTES).await
+        else {
+            return ProbeOutcome::Unreachable;
+        };
+        super::connect::probe_identity(&endpoint, &token, nonce).await
+    }
+}
+
+/// Resolve the VM's endpoint and mint a fresh auth token for it. `None` covers
+/// every failure; callers classify, and no error here carries service text.
+async fn endpoint_and_token(
+    client: &Client,
+    vm_id: &str,
+    minutes: i32,
+) -> Option<(String, String)> {
+    let vm = client
+        .get_microvm()
+        .microvm_identifier(vm_id)
+        .send()
+        .await
+        .ok()?;
+    let endpoint = vm.endpoint();
+    if endpoint.is_empty() {
+        return None;
+    }
+    let minted = client
+        .create_microvm_auth_token()
+        .microvm_identifier(vm_id)
+        .expiration_in_minutes(minutes)
+        .send()
+        .await
+        .ok()?;
+    let token = minted.auth_token().get(super::connect::AUTH_HEADER)?;
+    Some((endpoint.to_owned(), token.to_owned()))
+}
+
+/// The production [`EndpointSource`]: resolves the endpoint through
+/// `GetMicrovm` and mints a token that outlives the launch's maximum lifetime.
+pub struct AwsEndpointSource {
+    client: Client,
+    token_minutes: i32,
+}
+
+impl AwsEndpointSource {
+    /// `token_minutes` must cover the longest session the tunnel carries; the
+    /// launcher passes the launch's maximum lifetime rounded up.
+    #[must_use]
+    pub fn new(client: Client, token_minutes: i32) -> Self {
+        Self {
+            client,
+            token_minutes,
+        }
+    }
+}
+
+impl EndpointSource for AwsEndpointSource {
+    fn resolve<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<VmEndpoint, String>> {
+        Box::pin(async move {
+            let (url, token) = endpoint_and_token(&self.client, vm_id, self.token_minutes)
+                .await
+                .ok_or_else(|| "the VM endpoint or token could not be obtained".to_owned())?;
+            Ok(VmEndpoint { url, token })
+        })
+    }
+}
+
+impl IdentityProbe for AwsIdentityProbe {
+    fn probe<'a>(&'a self, vm_id: &'a str, nonce: &'a str) -> BoxFuture<'a, ProbeOutcome> {
+        Box::pin(self.run(vm_id, nonce))
+    }
+}
+
 /// A [`Controller`] backed by the Lambda `MicroVMs` API.
 pub struct AwsController {
     client: Client,
@@ -107,6 +203,47 @@ impl AwsController {
             .load()
             .await;
         Self::new(Client::new(&sdk), settings, probe)
+    }
+
+    /// The default-chain client for `region`, with the identity probe that
+    /// belongs to it. `profile` names an AWS CLI profile; `None` follows the
+    /// default chain. No AWS call is made here; credentials resolve on first use.
+    pub async fn from_environment_with_probe(
+        region: &str,
+        profile: Option<&str>,
+        settings: AwsSettings,
+    ) -> Self {
+        let mut loader =
+            aws_config::defaults(BehaviorVersion::latest()).region(Region::new(region.to_owned()));
+        if let Some(profile) = profile {
+            loader = loader.profile_name(profile);
+        }
+        let sdk: SdkConfig = loader.load().await;
+        let client = Client::new(&sdk);
+        let probe = Arc::new(AwsIdentityProbe::new(client.clone()));
+        Self::new(client, settings, probe)
+    }
+
+    /// The SDK client behind this controller, for read-only operator checks.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Whether the default credential chain (or `profile`) yields credentials.
+    /// Only the chain is consulted; no AWS request is made.
+    pub async fn credentials_resolve(region: &str, profile: Option<&str>) -> bool {
+        use aws_sdk_lambdamicrovms::config::ProvideCredentials as _;
+        let mut loader =
+            aws_config::defaults(BehaviorVersion::latest()).region(Region::new(region.to_owned()));
+        if let Some(profile) = profile {
+            loader = loader.profile_name(profile);
+        }
+        let sdk: SdkConfig = loader.load().await;
+        match sdk.credentials_provider() {
+            Some(provider) => provider.provide_credentials().await.is_ok(),
+            None => false,
+        }
     }
 
     async fn run_launch(&self, request: LaunchRequest) -> LaunchOutcome {

@@ -2,6 +2,56 @@
 
 MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成機能です。release した build には含まれず、AWS ではまだ動きません。
 
+## 状態
+
+`runner: microvm` はアプリ設定で受け付けますが、これを選んだ run は何も始める前に拒否されます。session runtime はまだ MicroVM の launch 経路に接続されていないため、拒否理由は `runner: local` に設定するよう案内します。launch driver、ledger、operator command、guest agent は存在し、library としてテストされています。session run を driver に接続することと 600 秒の command 上限の撤廃は次の段階です。
+
+## 設定
+
+runner は、アプリ設定の最上位で指定します。`microvm` は `microvm-experimental` feature を含む build でだけ使えます。`microvm:` 節は operator の設定で、workflow からは設定できません。camelCase と snake_case のどちらの表記も受け付けます。
+
+| キー | 意味 |
+| --- | --- |
+| `profile` | AWS CLI profile。省略時は既定の credential chain を使います。 |
+| `region` | AWS region (例: `us-east-1`)。`runner: microvm` で必須です。 |
+| `image_arn` | `cruise microvm build-image` で build した guest image の ARN。必須です。 |
+| `image_version` | image の version。省略時は image の既定 version を使います。 |
+| `egress_connector_arn` | 隔離された egress connector。外への経路も DNS もありません。必須です。 |
+| `network.mode` | `limited` (既定): 組み込みの一覧と `allow`。`none`: 何も許さない。`full`: すべての公開 address と全 method。 |
+| `network.default_domains` | 組み込みの allow 一覧を適用するかどうか。既定は `true`。 |
+| `network.allow` | 追加の宛先。文字列は読み取り専用の host を指し、`{ host: ..., write: true }` はすべての method を許します。先頭の `*.` は subdomain を含みます。 |
+| `network.max_request_mb` | 1 task の VM から外へ送れる合計 MB。既定は 10。 |
+| `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 28800。 |
+| `max_concurrent` | 同時に開いてよい launch 数 (`unknown` を含む)。既定 2。 |
+| `monthly_budget_usd` | host 側の月次費用見積もりの上限 (USD)。AWS 費用の hard cap ではありません。 |
+
+## operator command
+
+`cruise microvm` で operator command を実行します。`doctor` と `status` は読み取りだけを行います。
+
+- `doctor`: 設定、認証情報、image、権限を読み取りだけで確認します。
+- `build-image [--append FILE] [--tag TAG]`: 手元の Docker daemon で `linux/arm64` の guest image を build します。既定の tag は `cruise-microvm-guest:latest` です。`--append` は repository の guest image Dockerfile の後ろに指示を追加します。
+- `status`: 記録されているすべての launch と費用見積もり、および record に属さない稼働中の VM を表示します。
+- `reap`: 開いている launch を照合し、ledger が所有する VM や説明できない VM を終了させます。
+- `allow HOST [--write]`: egress の宛先をアプリ設定に追加します。`--write` はすべての method を許します。
+- `network`: 有効な egress 規則を表示します。
+- `close LAUNCH_ID --confirm LAUNCH_ID`: VM を確認できない launch を解放します。record は終了証明なしで閉じられ、その事実は ledger に残ります。生きた driver が launch を保持している間は拒否します。確認には launch ID を正確に繰り返す必要があります。
+
+## 拒否される run
+
+admission は workspace を作る前に run の形を検査します。対応できない機能はすべて一度に理由付きで挙げます。次を使う run は拒否されます。
+
+- `devin` または `command` backend。model または command が MicroVM の外で動くため。
+- `current-branch` workspace mode。MicroVM の run は base commit の複製で作業するため。
+- `exec` mode。local worktree を必要とするため。
+- after-pr step または pull request。local worktree と CI の待ちを必要とするため。
+- feature evidence。local worktree を操作するため。
+- workflow の `env`。host の command 環境に届いてしまうため。
+- workflow の `mcp_servers`。host 上で動くため。
+- prompt step。model が host で動き、そのツールが VM の session を必要とするため。MicroVM で動けるのは command step だけです。
+- `when.exists`。host のファイルを読むため。
+- `option` step。host 上の user の選択を待つため。
+
 ## 通信規則
 
 隔離環境の program は、手元の proxy 経由でだけ network に出られます。既定では、決まった source host と package registry からの読み取りだけを許し、他は HTTP 403 と `x-deny-reason` header で拒否します。名前を解決できない場合は HTTP 502 です。
@@ -70,6 +120,6 @@ AWS 上で未検証の未決事項。isolation を主張する前に AWS で必�
 - run で `NO_INGRESS` の指定が必要か、build が `/aws/lambda-microvms/<image 名>` に書くか。
 - connector operator role の trust policy と IAM action 全体。
 
-まだ使えないもの: `cruise microvm build-image` と `cruise microvm doctor` の command、MicroVM での task 実行です。それまでこの節の手順で task は起動しません。
+operator command は上のものが使えます。MicroVM での task 実行は、session runtime が launch 経路に接続されるまで拒否されます。それまでこの節の手順で task は起動しません。
 
 この変更で行った検査: mock provider に対する `terraform fmt`、`validate`、`test` です (AWS 認証情報なし)。Dockerfile は一度も build していません。AWS へは何も適用していません。

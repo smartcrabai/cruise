@@ -158,6 +158,9 @@ pub enum Commands {
     /// List, eject, generate, and install workflows.
     #[command(subcommand)]
     Workflow(WorkflowCommand),
+    /// Operate the experimental `MicroVM` runner: doctor, build-image, status, reap, allow, network, close.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    Microvm(MicrovmArgs),
     /// Show UI end-to-end testing policies.
     #[command(subcommand)]
     Docs(DocsCommand),
@@ -447,6 +450,51 @@ pub struct InternalArgs {
     pub command: InternalCommand,
 }
 
+#[cfg(all(unix, feature = "microvm-experimental"))]
+#[derive(Parser, Debug)]
+pub struct MicrovmArgs {
+    #[command(subcommand)]
+    pub command: MicrovmCommand,
+}
+
+#[cfg(all(unix, feature = "microvm-experimental"))]
+#[derive(Subcommand, Debug)]
+pub enum MicrovmCommand {
+    /// Check the configuration, credentials, image and permissions with reads only.
+    Doctor,
+    /// Build the guest image with the local Docker daemon for linux/arm64.
+    BuildImage {
+        /// Dockerfile instructions appended to the repository's guest image Dockerfile.
+        #[arg(long, value_name = "FILE")]
+        append: Option<std::path::PathBuf>,
+        /// Tag of the built image.
+        #[arg(long, default_value = "cruise-microvm-guest:latest")]
+        tag: String,
+    },
+    /// Show every launch on record, its cost estimate, and live VMs no record claims.
+    Status,
+    /// Reconcile open launches and terminate VMs the ledger owns or cannot account for.
+    Reap,
+    /// Allow an egress destination in the app configuration.
+    Allow {
+        /// Host name, or `*.` plus a domain for subdomains.
+        host: String,
+        /// Allow every method, not only reads.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Show the effective egress rules.
+    Network,
+    /// Release a launch whose VM can never be confirmed. Repeat the id in --confirm.
+    Close {
+        /// Launch id from `cruise microvm status`.
+        launch_id: String,
+        /// The same launch id, typed again to confirm.
+        #[arg(long, value_name = "LAUNCH_ID")]
+        confirm: String,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum InternalCommand {
     /// Enforce this prompt's jcode pre-tool shell policy.
@@ -467,6 +515,9 @@ pub enum InternalCommand {
     /// Carry this process's stdio over one WebSocket to a VM endpoint.
     #[cfg(all(unix, feature = "microvm-experimental"))]
     MicrovmConnect(crate::microvm::connect::ConnectArgs),
+    /// Guest-side pack commands for a `MicroVM` run: unpack, export and tree.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicrovmPack(crate::microvm::pack_cmd::PackArgs),
     /// Start the guest agent in its own namespaces. Run by `microvm-serve`.
     #[cfg(all(unix, feature = "microvm-experimental"))]
     #[command(hide = true)]

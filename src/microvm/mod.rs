@@ -1,13 +1,17 @@
 //! Experimental microVM host-side contracts, disabled in ordinary builds.
 
+pub mod admission;
 #[cfg(unix)]
 pub mod aws;
 #[cfg(unix)]
 pub(crate) mod bridge;
+pub mod config;
 #[cfg(unix)]
 pub mod connect;
 #[cfg(unix)]
 pub mod controller;
+#[cfg(unix)]
+pub mod driver;
 pub mod egress;
 #[cfg(unix)]
 pub(crate) mod guest;
@@ -27,6 +31,8 @@ pub mod namespace;
 #[cfg(unix)]
 pub mod pack;
 #[cfg(unix)]
+pub mod pack_cmd;
+#[cfg(unix)]
 pub mod proxy;
 #[cfg(unix)]
 pub mod reconcile;
@@ -34,6 +40,8 @@ pub mod reconcile;
 pub(crate) mod records;
 #[cfg(unix)]
 mod relay;
+#[cfg(unix)]
+pub mod run;
 #[cfg(unix)]
 pub mod serve;
 #[cfg(unix)]

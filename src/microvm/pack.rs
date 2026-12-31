@@ -55,7 +55,7 @@ pub struct Payload<'a> {
     pub sha256: &'a str,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportOutcome {
     /// `reference` now points at a commit whose parent is the base commit. Nothing was checked out.
     Imported { reference: String, commit: String },

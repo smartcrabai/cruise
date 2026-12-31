@@ -13,8 +13,8 @@ use cruise::microvm::ledger::{
     Limits, NewIntent,
 };
 use cruise::microvm::lifecycle::{
-    Clock, Env, FakeWorkload, ManualClock, Settled, WorkloadEnd, begin, begin_and_drive, drive,
-    step,
+    Clock, Env, FakeWorkload, HOOK_TIMEOUT, ManualClock, Settled, WorkloadEnd, begin,
+    begin_and_drive, drive, step,
 };
 use cruise::microvm::reconcile::{ReconciledAction, Report, reconcile};
 use std::sync::{Arc, Barrier};
@@ -1010,6 +1010,45 @@ async fn a_hung_stop_hook_is_bounded_and_the_vm_is_still_terminated() {
         "{report:?}"
     );
     assert_eq!(harness.world.running_count(IMAGE), 0);
+}
+
+/// A collect longer than the default hook limit completes when its own budget
+/// covers the export. Paused time makes both limits fire without a wait.
+#[tokio::test(start_paused = true)]
+async fn a_collect_longer_than_the_hook_limit_completes_within_its_budget() {
+    let harness = Harness::new();
+    harness
+        .workload
+        .slow_collect(HOOK_TIMEOUT + Duration::from_secs(30), HOOK_TIMEOUT * 3);
+    let mut launch = harness.intent(SESSION);
+    let settled = run_to_close(&harness.env(), &mut launch)
+        .await
+        .must("healthy run");
+    assert_eq!(settled, Settled::Closed(LaunchState::Terminated));
+    assert_eq!(harness.world.running_count(IMAGE), 0);
+}
+
+/// A collect that outlasts its budget is cut off, and the lost results are
+/// recorded as a collect failure rather than success.
+#[tokio::test(start_paused = true)]
+async fn a_collect_past_its_budget_is_cut_off_and_recorded_as_lost() {
+    let harness = Harness::new();
+    harness
+        .workload
+        .slow_collect(HOOK_TIMEOUT + Duration::from_secs(30), HOOK_TIMEOUT);
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let settled = run_to_close(&harness.env(), &mut launch)
+        .await
+        .must("the run still settles");
+    assert_ne!(settled, Settled::Closed(LaunchState::Terminated));
+    assert!(
+        matches!(
+            harness.store.load(&launch_id).must("load").failure,
+            Some(cruise::microvm::ledger::FailureReason::CollectFailed { .. })
+        ),
+        "the lost results must be recorded"
+    );
 }
 
 /// Regression for finding 4. A recovered unknown VM never touches the agent or tunnel hooks.

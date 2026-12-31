@@ -1,0 +1,254 @@
+//! The launch orchestrator: ties resolved configuration, the ledger, the
+//! controller and the workload into one launch, and enforces the host-side
+//! limits of DESIGN §5.3 before anything reaches AWS.
+//!
+//! The session runtime is not connected yet; this module is the seam it will
+//! call. Tests drive it with a fake controller and a fake transport.
+
+use super::config::ResolvedMicrovm;
+use super::controller::Controller;
+use super::driver::{
+    EndpointSource, Execution, MicrovmWorkload, Transport, WorkloadSettings, homes_root,
+};
+use super::ledger::{LedgerStore, Limits, NewIntent};
+use super::lifecycle::{self, Clock, Env, Settled};
+use super::pack::{BaseSnapshot, ImportOutcome};
+use crate::error::{CruiseError, Result};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Worst-case burst rate for host-side cost estimates: the largest baseline of
+/// DESIGN §5.3 (8 GB / 4 vCPU) at a constant 4x burst, in USD per hour. The
+/// true size comes from the image, which the host cannot read, so the estimate
+/// is deliberately conservative.
+pub const BURST_HOURLY_USD: f64 = 2.02;
+
+/// Host-side estimate of `secs` of VM time at the worst-case burst rate.
+#[must_use]
+pub fn cost_for_secs(secs: u64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "an estimate; seconds stay exact in f64 far beyond any lifetime"
+    )]
+    let secs = secs as f64;
+    secs * BURST_HOURLY_USD / 3600.0
+}
+
+/// The unix timestamp of the first instant of the UTC month containing `now`.
+#[must_use]
+pub fn month_start(now: u64) -> u64 {
+    // Howard Hinnant's civil-from-days algorithm.
+    let days = i64::try_from(now / 86_400).unwrap_or(i64::MAX);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    // Days from the epoch to the first of (year, month): run the inverse.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).unwrap_or(0) * 86_400
+}
+
+/// Everything one launch needs that is not operator configuration.
+pub struct LaunchPlan {
+    /// The session the launch belongs to; one open launch per session.
+    pub session: String,
+    /// The host repository the export is imported into.
+    pub repo: PathBuf,
+    /// The pinned base commit and tree.
+    pub base: BaseSnapshot,
+    /// The reference the import creates, for example `refs/microvm/<launch>`.
+    pub reference: String,
+    /// Workspace directory inside the guest.
+    pub guest_workdir: String,
+}
+
+/// Reserve the worst-case cost of one launch against the month's budget. The
+/// reservation of every record created this month counts in full, because the
+/// host never learns the true spend. Not a hard cap on AWS spend (DESIGN §5.3).
+///
+/// # Errors
+///
+/// Returns an actionable error when the reservation would cross the budget.
+pub fn check_budget(
+    store: &LedgerStore,
+    budget_usd: f64,
+    max_lifetime_secs: u64,
+    now: u64,
+) -> Result<()> {
+    let start = month_start(now);
+    let ledgers = store
+        .list()
+        .map_err(|error| CruiseError::Other(format!("microVM ledger: {error}")))?;
+    let reserved: f64 = ledgers
+        .iter()
+        .filter(|ledger| ledger.created_at >= start)
+        .map(|ledger| cost_for_secs(ledger.max_lifetime_secs))
+        .sum();
+    let new = cost_for_secs(max_lifetime_secs);
+    if reserved + new > budget_usd {
+        return Err(CruiseError::Other(format!(
+            "microVM monthly budget would be exceeded: ${reserved:.2} is already reserved this month and this launch reserves ${new:.2} more, over the ${budget_usd:.2} budget; raise microvm.monthly_budget_usd or wait for next month"
+        )));
+    }
+    Ok(())
+}
+
+/// The AWS-managed ingress connector the tunnel's endpoint is reached through
+/// (DESIGN §3.2). Only the standard partition is supported.
+#[must_use]
+pub fn http_ingress_connector_arn(region: &str) -> String {
+    format!("arn:aws:lambda:{region}:aws:network-connector:aws-network-connector:HTTP_INGRESS")
+}
+
+/// Time between two driver passes while a launch is waiting.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Slack added to a session token's lifetime beyond the launch's maximum.
+const TOKEN_MARGIN_MINUTES: u64 = 10;
+
+/// Minutes a session token must live: the launch's maximum lifetime plus a
+/// margin, rounded up. The tunnel is never longer than the launch.
+#[must_use]
+pub fn token_minutes(max_lifetime_secs: u64) -> i32 {
+    i32::try_from(max_lifetime_secs.div_ceil(60) + TOKEN_MARGIN_MINUTES).unwrap_or(i32::MAX)
+}
+
+/// How a launch ended: its ledger settlement and, when the results were
+/// collected, the import outcome.
+#[derive(Debug)]
+pub struct Finished {
+    pub settled: Settled,
+    pub imported: Option<ImportOutcome>,
+}
+
+/// The two ports a launch talks through: the endpoint source and the tunnel
+/// transport.
+pub struct Ports {
+    pub endpoints: Arc<dyn EndpointSource>,
+    pub transport: Arc<dyn Transport>,
+}
+
+/// Run one launch to its settlement. Blocks for the whole lifetime of the
+/// launch; callers run it in a dedicated task.
+///
+/// # Errors
+///
+/// Returns an error when the budget or the ledger refuse the intent, or when a
+/// ledger write fails mid-flight. Workflow failure is not an error here: it is
+/// part of the settlement.
+pub async fn run_launch(
+    store: &LedgerStore,
+    controller: &dyn Controller,
+    ports: Ports,
+    resolved: &ResolvedMicrovm,
+    plan: &LaunchPlan,
+    executor: Option<Execution>,
+    clock: &dyn Clock,
+) -> Result<Finished> {
+    let Ports {
+        endpoints,
+        transport,
+    } = ports;
+    let now = clock.now();
+    if let Some(budget) = resolved.monthly_budget_usd {
+        check_budget(store, budget, resolved.max_duration_secs, now)?;
+    }
+    let mut launch = store
+        .create_intent(
+            &NewIntent {
+                session: plan.session.clone(),
+                image: resolved.image.clone(),
+                base_commit: plan.base.commit.clone(),
+                base_tree: plan.base.tree.clone(),
+                max_lifetime_secs: resolved.max_duration_secs,
+            },
+            Limits {
+                max_concurrent: resolved.max_concurrent,
+            },
+            now,
+        )
+        .map_err(|error| CruiseError::Other(format!("microVM launch refused: {error}")))?;
+    let launch_id = launch.ledger().launch_id.clone();
+    let workload = Arc::new(MicrovmWorkload::new(
+        transport,
+        endpoints,
+        store.clone(),
+        WorkloadSettings {
+            repo: plan.repo.clone(),
+            base: plan.base.clone(),
+            reference: plan.reference.clone(),
+            home_root: homes_root(store),
+            guest_workdir: plan.guest_workdir.clone(),
+            network: resolved.network.clone(),
+        },
+        executor,
+    ));
+    let env = Env {
+        store,
+        controller,
+        workload: workload.as_ref(),
+        clock,
+    };
+    let ledger_error = |error| {
+        CruiseError::Other(format!(
+            "microVM launch {launch_id} stopped on a ledger error: {error}"
+        ))
+    };
+    lifecycle::begin(&env, &mut launch)
+        .await
+        .map_err(ledger_error)?;
+    // Each pass makes at most one transition or one poll. Between passes the
+    // runner waits, so a long workflow is polled, not spun on.
+    let settled = loop {
+        match lifecycle::drive(&env, &mut launch)
+            .await
+            .map_err(ledger_error)?
+        {
+            Settled::Closed(state) => break Settled::Closed(state),
+            Settled::Waiting(_) => tokio::time::sleep(POLL_INTERVAL).await,
+        }
+    };
+    Ok(Finished {
+        settled,
+        imported: workload.imported(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn month_start_is_the_first_instant() {
+        // 2025-12-31 somewhere inside December 2025.
+        let now = 1_767_000_000;
+        let start = month_start(now);
+        assert_eq!(start, 1_764_547_200, "2025-12-01T00:00:00Z");
+        assert!(start <= now);
+        assert!(now < start + 31 * 86_400);
+        // The first instant itself maps to itself.
+        assert_eq!(month_start(start), start);
+    }
+
+    #[test]
+    fn cost_scales_with_seconds() {
+        assert!((cost_for_secs(3600) - BURST_HOURLY_USD).abs() < 1e-9);
+        assert_eq!(cost_for_secs(0), 0.0);
+    }
+
+    #[test]
+    fn token_minutes_covers_the_lifetime() {
+        assert!(i64::from(token_minutes(3600)) * 60 > 3600);
+    }
+}
