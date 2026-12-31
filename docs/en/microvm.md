@@ -2,6 +2,56 @@
 
 MicroVM isolation is an experimental, unfinished feature behind the `microvm-experimental` build feature. Released builds do not include it, and it cannot run on AWS yet.
 
+## Status
+
+`runner: microvm` is accepted in the app configuration, but a run that selects it is refused before anything starts. The session runtime is not connected to the MicroVM launch path yet, so the refusal says to set `runner: local`. The launch driver, the ledger, the operator commands and the guest agent exist and are tested as a library. Connecting session runs to the driver, and lifting the 600-second command cap, are the next slice.
+
+## Configuration
+
+Set the runner at the top level of the app configuration. `microvm` is available only in builds with the `microvm-experimental` feature. The `microvm:` section holds the operator settings. A workflow cannot set them. Both camelCase and snake_case spellings are accepted.
+
+| Key | Meaning |
+| --- | --- |
+| `profile` | AWS CLI profile. Without it, the default credential chain applies. |
+| `region` | AWS region, for example `us-east-1`. Required by `runner: microvm`. |
+| `image_arn` | ARN of the guest image built by `cruise microvm build-image`. Required. |
+| `image_version` | Image version. Without it, the image's default version is used. |
+| `egress_connector_arn` | The isolated egress connector: no route out, no DNS. Required. |
+| `network.mode` | `limited` (default): the built-in list plus `allow`. `none`: nothing. `full`: every public address and every method. |
+| `network.default_domains` | Whether the built-in allow list applies. Default `true`. |
+| `network.allow` | Extra destinations. A string names a read-only host, and `{ host: ..., write: true }` allows every method. A leading `*.` covers subdomains. |
+| `network.max_request_mb` | Total megabytes one task may send out of its VMs. Default 10. |
+| `max_duration_secs` | Hard lifetime of one VM, in seconds. Default 3600, maximum 28800. |
+| `max_concurrent` | Open launches, including `unknown` ones, allowed at once. Default 2. |
+| `monthly_budget_usd` | Host-side monthly cost estimate cap in USD. It is not a hard cap on AWS spend. |
+
+## Operator commands
+
+`cruise microvm` runs the operator commands. `doctor` and `status` only read.
+
+- `doctor`: checks the configuration, credentials, image and permissions with reads only.
+- `build-image [--append FILE] [--tag TAG]`: builds the guest image with the local Docker daemon for `linux/arm64`. The default tag is `cruise-microvm-guest:latest`. `--append` adds Dockerfile instructions after the repository's guest image Dockerfile.
+- `status`: lists every launch on record with its cost estimate, and any live VM that no record claims.
+- `reap`: reconciles open launches, and terminates the VMs the ledger owns or cannot account for.
+- `allow HOST [--write]`: adds an egress destination to the app configuration. `--write` allows every method.
+- `network`: shows the effective egress rules.
+- `close LAUNCH_ID --confirm LAUNCH_ID`: releases a launch whose VM can never be confirmed. The record closes without a termination proof, and that is written in the ledger. The command refuses while a live driver holds the launch, and the confirmation must repeat the launch ID exactly.
+
+## Refusals
+
+Admission checks a run's shape before the workspace exists. Every unsupported feature is listed at once, each with its reason. A run is refused if it uses:
+
+- the `devin` or `command` backend. Their model or command runs outside a MicroVM.
+- `current-branch` workspace mode. A MicroVM run works on a copy of the base commit.
+- `exec` mode. It needs a local worktree.
+- after-pr steps or pull requests. They need the local worktree and CI waits.
+- feature evidence. It drives the local worktree.
+- workflow `env`. It would reach the host's command environment.
+- workflow `mcp_servers`. They run on the host.
+- prompt steps. The model would run on the host, and its tools need the VM's session. Only command steps can run in a MicroVM.
+- `when.exists`. It reads the host's files.
+- `option` steps. They wait for a choice from a user on the host.
+
 ## Network rules
 
 Programs in the isolated environment reach the network only through a proxy on the host. By default it allows reading from a fixed list of source hosts and package registries, and refuses everything else with HTTP 403 and an `x-deny-reason` header. A name that cannot be resolved gets HTTP 502.
@@ -72,6 +122,6 @@ Open items, unverified on AWS. They MUST be checked on AWS before any isolation 
 - The WebSocket's lifetime, the token's expiry, and whether a session survives them.
 - The connector operator role's trust policy, and the IAM actions as a whole.
 
-Not available yet: the `cruise microvm build-image` and `cruise microvm doctor` commands, and running a task in a MicroVM. Until they exist, nothing in this section starts a task.
+The operator commands above exist. Running a task in a MicroVM is refused until the session runtime is connected to the launch path, so nothing in this section starts a task yet.
 
 Checks run for this change: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The endpoint and the host relay were run as the real binaries in a privileged Linux container, with a stand-in for the worker, and the guest's isolation checks passed inside the namespaces. The Dockerfile was never built. Nothing was started on AWS.

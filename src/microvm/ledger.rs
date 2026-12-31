@@ -41,6 +41,9 @@ pub enum LaunchState {
     Failed,
     Interrupted,
     ClosedUnconfirmed,
+    /// An operator released an open record whose identity or termination can
+    /// never be confirmed. The VM is not known to be terminated.
+    OperatorClosed,
 }
 
 impl LaunchState {
@@ -54,6 +57,7 @@ impl LaunchState {
                 | Self::Failed
                 | Self::Interrupted
                 | Self::ClosedUnconfirmed
+                | Self::OperatorClosed
         )
     }
 
@@ -92,6 +96,8 @@ pub enum FailureReason {
     CollectFailed { detail: String },
     /// No VM was ever identified, so the launch closed without termination proof.
     Unconfirmed,
+    /// An operator released the record. Termination of any VM it names is not confirmed.
+    OperatorClosed { detail: String },
 }
 
 /// One persisted launch record.
@@ -191,15 +197,26 @@ impl Ledger {
         {
             return Err("max lifetime is out of range");
         }
-        if (self.state == LaunchState::Intent) != self.launch_started_at.is_none() {
+        // An operator may close a record that never started.
+        if self.state != LaunchState::OperatorClosed
+            && (self.state == LaunchState::Intent) != self.launch_started_at.is_none()
+        {
             return Err("launch start does not match the state");
         }
-        if self.state.holds_vm() != self.vm_id.is_some() {
+        // An operator-closed record keeps the VM id it had, if any, so the
+        // operator can still see which VM may be running.
+        if self.state != LaunchState::OperatorClosed
+            && self.state.holds_vm() != self.vm_id.is_some()
+        {
             return Err("VM id does not match the state");
         }
-        if self.unconfirmed && !matches!(self.state, LaunchState::Terminating | LaunchState::Failed)
+        if self.unconfirmed
+            && !matches!(
+                self.state,
+                LaunchState::Terminating | LaunchState::Failed | LaunchState::OperatorClosed
+            )
         {
-            return Err("unconfirmed flag outside terminating or failed");
+            return Err("unconfirmed flag outside terminating, failed or operator-closed");
         }
         if (self.identity_proven || self.vm_terminated) && self.vm_id.is_none() {
             return Err("identity or termination is recorded without a VM id");
@@ -620,6 +637,41 @@ impl LedgerStore {
         })
     }
 
+    /// Operator release valve: close an open record with no termination proof.
+    /// The record keeps the VM id it had, so the operator can still see which
+    /// VM may be running; nothing here claims the VM is terminated. `Ok(None)`
+    /// means a live driver holds the lock and owns the launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::Closed`] if the record is already closed, or a
+    /// ledger error if the store is damaged.
+    pub fn operator_close(
+        &self,
+        launch_id: &str,
+        detail: &str,
+        now: u64,
+    ) -> Result<Option<Ledger>, LedgerError> {
+        let Some(mut launch) = self.claim(launch_id)? else {
+            return Ok(None);
+        };
+        if !launch.ledger.state.is_open() {
+            return Err(LedgerError::Closed {
+                launch_id: launch_id.to_owned(),
+                state: launch.ledger.state,
+            });
+        }
+        let mut next = launch.ledger.clone();
+        next.state = LaunchState::OperatorClosed;
+        next.failure = Some(FailureReason::OperatorClosed {
+            detail: detail.to_owned(),
+        });
+        next.unconfirmed = next.vm_id.is_some() && !next.vm_terminated;
+        next.updated_at = now;
+        launch.commit(next)?;
+        Ok(Some(launch.ledger.clone()))
+    }
+
     /// Open or create a lock file without locking it.
     fn open_lock_file(&self, name: &str) -> io::Result<File> {
         OpenOptions::new()
@@ -627,6 +679,11 @@ impl LedgerStore {
             .truncate(false)
             .write(true)
             .open(self.dir.join(name))
+    }
+
+    /// Serializes the monthly budget check with the intent it admits.
+    pub(crate) fn lock_budget(&self) -> io::Result<File> {
+        self.lock_file("budget.lock")
     }
 
     /// Open or create a lock file and take it exclusively, blocking if needed.
@@ -767,5 +824,39 @@ mod tests {
         assert_eq!(scan.ledgers.len(), 0);
         assert_eq!(scan.faults.len(), 1);
         assert!(matches!(store.list(), Err(LedgerError::Parse { .. })));
+    }
+
+    #[test]
+    fn an_operator_close_releases_a_record_once() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        let Ok(store) = LedgerStore::open(dir.path()) else {
+            panic!("open store");
+        };
+        let Ok(launch) = store.create_intent(&intent(), Limits::default(), 42) else {
+            panic!("intent");
+        };
+        let launch_id = launch.ledger().launch_id.clone();
+        // The driver's lock must be released before an operator can claim the record.
+        drop(launch);
+        let Ok(Some(closed)) = store.operator_close(&launch_id, "released by test", 50) else {
+            panic!("operator close");
+        };
+        assert_eq!(closed.state, LaunchState::OperatorClosed);
+        assert_eq!(
+            closed.failure,
+            Some(FailureReason::OperatorClosed {
+                detail: "released by test".into()
+            })
+        );
+        assert!(
+            !closed.vm_terminated,
+            "an operator close never claims termination"
+        );
+        assert!(matches!(
+            store.operator_close(&launch_id, "again", 51),
+            Err(LedgerError::Closed { .. })
+        ));
     }
 }

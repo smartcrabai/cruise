@@ -110,6 +110,15 @@ pub(crate) fn temporary_index_copy(cwd: &Path) -> Result<TemporaryIndex> {
     Ok(temporary)
 }
 
+/// The tree object id of one commit (`<revision>^{tree}`).
+pub(crate) fn rev_parse_tree(cwd: &Path, revision: &str) -> Result<String> {
+    let output = git_output(
+        cwd,
+        &["rev-parse", "--verify", &format!("{revision}^{{tree}}")],
+    )?;
+    parse_oid("git rev-parse", &output.stdout)
+}
+
 /// Tree of the whole working tree (tracked, untracked, and staged) without touching the index.
 pub(crate) fn worktree_tree(cwd: &Path) -> Result<String> {
     ensure_no_repository_filters(cwd)?;

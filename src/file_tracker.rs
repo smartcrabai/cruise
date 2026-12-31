@@ -38,7 +38,6 @@ pub struct FileTracker {
     workspace: Workspace,
 
     /// Guest tree ids keyed by step name. Not persisted with the checkpoint yet.
-    #[cfg(test)]
     tree_snapshots: HashMap<String, String>,
 }
 
@@ -62,7 +61,6 @@ impl FileTracker {
             root,
             snapshots: HashMap::new(),
             workspace,
-            #[cfg(test)]
             tree_snapshots: HashMap::new(),
         }
     }
@@ -77,16 +75,7 @@ impl FileTracker {
     /// # Errors
     ///
     /// Returns an error if the local scan fails or the guest cannot report its tree.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "only the guest arm awaits"
-        )
-    )]
     pub(crate) async fn snapshot_workspace(&mut self, step_name: &str) -> Result<()> {
-        #[cfg(test)]
         if let Workspace::Guest(guest) = &self.workspace {
             let guest = guest.clone();
             let tree = guest.tree_id().await?;
@@ -102,16 +91,7 @@ impl FileTracker {
     /// # Errors
     ///
     /// Returns an error if the local scan fails or the guest cannot report its tree.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "only the guest arm awaits"
-        )
-    )]
     pub(crate) async fn files_changed_since(&self, step_name: &str) -> Result<bool> {
-        #[cfg(test)]
         if let Workspace::Guest(guest) = &self.workspace {
             let Some(before) = self.tree_snapshots.get(step_name) else {
                 return Ok(false);

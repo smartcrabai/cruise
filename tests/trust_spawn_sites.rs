@@ -116,13 +116,18 @@ const SANDBOX: &[Site] = &[("src/backend/jcode/linux.rs", "launch", 1)];
 /// inside the guest, where no host trust record exists. Before that it runs the
 /// guest system's own tool to add the certificate that the bridge sent. The
 /// in-VM server starts that guest agent in new namespaces, from the image's own
-/// entrypoint, which the host's trust record does not reach either.
+/// entrypoint, which the host's trust record does not reach either. The host
+/// starts the pinned connect client with a fixed argument list. The image
+/// build runs the operator's own docker daemon on the repository's Dockerfile,
+/// from a command the operator started themselves.
 const MICROVM: &[Site] = &[
     ("src/microvm/bridge.rs", "start_guest", 1),
+    ("src/microvm/driver.rs", "open", 1),
     ("src/microvm/guest.rs", "extend_trust_store", 1),
     ("src/microvm/guest.rs", "start_worker", 1),
     ("src/microvm/namespace.rs", "guest_command", 1),
     ("src/microvm/serve.rs", "spawn_guest", 1),
+    ("src/microvm_cmd.rs", "build_in", 1),
 ];
 
 /// Probes of the installed bubblewrap itself.

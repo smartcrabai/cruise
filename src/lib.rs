@@ -68,6 +68,8 @@ pub mod manager_publication;
 pub mod metadata;
 #[cfg(feature = "microvm-experimental")]
 pub mod microvm;
+#[cfg(all(unix, feature = "microvm-experimental"))]
+mod microvm_cmd;
 pub mod model_schedule;
 pub mod model_selection;
 pub mod new_session_draft;

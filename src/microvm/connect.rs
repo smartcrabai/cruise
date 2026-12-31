@@ -276,10 +276,23 @@ pub fn probe_identity<'a>(
         if !response.status().is_success() {
             return ProbeOutcome::Unreachable;
         }
-        match response.text().await {
-            Ok(answer) if answer == nonce => ProbeOutcome::Match,
-            Ok(_) => ProbeOutcome::Mismatch,
-            Err(_) => ProbeOutcome::Unreachable,
+        // The body is the VM's: never buffer more than a nonce's worth.
+        let mut response = response;
+        let mut answer = Vec::with_capacity(nonce.len());
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if answer.len() + chunk.len() <= nonce.len() => {
+                    answer.extend_from_slice(&chunk);
+                }
+                Ok(Some(_)) => return ProbeOutcome::Mismatch,
+                Ok(None) => break,
+                Err(_) => return ProbeOutcome::Unreachable,
+            }
+        }
+        if answer == nonce.as_bytes() {
+            ProbeOutcome::Match
+        } else {
+            ProbeOutcome::Mismatch
         }
     })
 }

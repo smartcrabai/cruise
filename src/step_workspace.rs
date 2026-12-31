@@ -12,14 +12,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(test)]
 use std::sync::Arc;
 
-#[cfg(test)]
 use futures::future::BoxFuture;
 
 use crate::cancellation::CancellationToken;
-#[cfg(test)]
 use crate::error::CruiseError;
 use crate::error::Result;
 use crate::step::command::{CommandResult, StepLogCallback, run_commands};
@@ -29,7 +26,6 @@ use crate::workflow::CompiledWorkflow;
 ///
 /// Each method maps to one request on the tunnel and one reply. The guest
 /// works only in its own workspace directory: no host path is sent.
-#[cfg(test)]
 pub(crate) trait GuestWorkspace: Send + Sync + std::fmt::Debug {
     /// Run `request.command` once through the guest's shell, with
     /// `request.env` added to the environment. Output lines go to
@@ -48,7 +44,6 @@ pub(crate) trait GuestWorkspace: Send + Sync + std::fmt::Debug {
 }
 
 /// One command to run in the guest.
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct GuestCommand<'a> {
     pub(crate) command: &'a str,
@@ -72,7 +67,15 @@ pub(crate) struct CommandRun<'a> {
 pub(crate) enum Workspace {
     #[default]
     Local,
-    #[cfg(test)]
+    /// Built by the `MicroVM` session runner, which is not connected to session
+    /// runs yet; until it is, a run can never reach this variant.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed by the MicroVM session runner once it is connected to session runs"
+        )
+    )]
     Guest(Arc<dyn GuestWorkspace>),
 }
 
@@ -83,17 +86,12 @@ impl Workspace {
     ///
     /// Returns [`CruiseError::InvalidStepConfig`] naming the first unsupported
     /// feature when the workspace is a guest.
-    #[cfg_attr(
-        not(test),
-        expect(clippy::unnecessary_wraps, reason = "only the guest arm can refuse")
-    )]
     pub(crate) fn check_supported(&self, compiled: &CompiledWorkflow, exec: bool) -> Result<()> {
         match self {
             Self::Local => {
                 let _ = (compiled, exec);
                 Ok(())
             }
-            #[cfg(test)]
             Self::Guest(_) => guest_refusal(compiled, exec),
         }
     }
@@ -118,7 +116,6 @@ impl Workspace {
                 )
                 .await
             }
-            #[cfg(test)]
             Self::Guest(guest) => {
                 guest
                     .run_command(GuestCommand {
@@ -134,18 +131,9 @@ impl Workspace {
     }
 
     /// The HEAD commit, `None` when unborn or unreadable locally.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "only the guest arm awaits"
-        )
-    )]
     pub(crate) async fn head(&self, working_dir: Option<&Path>) -> Result<Option<String>> {
         match self {
             Self::Local => Ok(crate::engine::current_git_head(working_dir)),
-            #[cfg(test)]
             Self::Guest(guest) => guest.head().await,
         }
     }
@@ -156,7 +144,6 @@ impl Workspace {
 /// Prompt steps run through the jcode backend, which is not wired to a guest
 /// yet. Steps that look at the host's files (`when.exists`) and the features
 /// that work on a local worktree (after-pr, exec) are refused.
-#[cfg(test)]
 fn guest_refusal(compiled: &CompiledWorkflow, exec: bool) -> Result<()> {
     let refuse = |what: &str| {
         Err(CruiseError::InvalidStepConfig(format!(
@@ -175,7 +162,6 @@ fn guest_refusal(compiled: &CompiledWorkflow, exec: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 fn check_guest_step(name: &str, config: &crate::config::StepConfig) -> Result<()> {
     use crate::step::StepKind;
     if config

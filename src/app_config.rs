@@ -86,6 +86,25 @@ pub struct AppConfig {
     pub show_others_category: bool,
     #[serde(rename = "others_category_name", alias = "othersCategoryName")]
     pub others_category_name: String,
+    /// Where runs execute. `microvm` is available only in builds with the
+    /// `microvm-experimental` feature.
+    #[cfg(feature = "microvm-experimental")]
+    #[serde(skip_serializing_if = "runner_is_local")]
+    pub runner: crate::microvm::config::Runner,
+    /// The `microvm:` section. Trusted operator settings; a workflow cannot set them.
+    #[cfg(feature = "microvm-experimental")]
+    #[serde(skip_serializing_if = "crate::microvm::config::MicrovmConfig::is_default")]
+    pub microvm: crate::microvm::config::MicrovmConfig,
+}
+
+#[cfg(feature = "microvm-experimental")]
+// serde's `skip_serializing_if` passes a reference, so the signature is fixed.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hook takes a reference"
+)]
+fn runner_is_local(runner: &crate::microvm::config::Runner) -> bool {
+    *runner == crate::microvm::config::Runner::Local
 }
 
 /// Master switches and event-specific overrides for notifications.
@@ -161,6 +180,10 @@ struct RuntimeConfig {
     commit_message_template: Option<String>,
     #[serde(rename = "pr_body_template", alias = "prBodyTemplate")]
     pr_body_template: Option<String>,
+    #[cfg(feature = "microvm-experimental")]
+    runner: crate::microvm::config::Runner,
+    #[cfg(feature = "microvm-experimental")]
+    microvm: crate::microvm::config::MicrovmConfig,
 }
 
 fn default_parallelism() -> usize {
@@ -221,6 +244,10 @@ impl Default for AppConfig {
             show_others_category: true,
             others_category_name: crate::workflow_categories::OTHERS_CATEGORY_NAME.into(),
             prevent_sleep: false,
+            #[cfg(feature = "microvm-experimental")]
+            runner: crate::microvm::config::Runner::Local,
+            #[cfg(feature = "microvm-experimental")]
+            microvm: crate::microvm::config::MicrovmConfig::default(),
         }
     }
 }
@@ -297,6 +324,10 @@ impl AppConfig {
             languages: runtime.languages,
             commit_message_template: runtime.commit_message_template,
             pr_body_template: runtime.pr_body_template,
+            #[cfg(feature = "microvm-experimental")]
+            runner: runtime.runner,
+            #[cfg(feature = "microvm-experimental")]
+            microvm: runtime.microvm,
             ..Self::default()
         };
         config.validate()?;
@@ -468,6 +499,8 @@ impl AppConfig {
                 "run_all_parallelism must be >= 1 (got 0)".to_string(),
             ));
         }
+        #[cfg(feature = "microvm-experimental")]
+        self.microvm.validate()?;
         Ok(())
     }
 }

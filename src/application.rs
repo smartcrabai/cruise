@@ -5329,6 +5329,9 @@ fn prepare_create_pr(
                 "pull-request creation is disabled by the workflow config".to_string(),
             ));
         }
+        // After-PR steps would otherwise run on the host.
+        #[cfg(feature = "microvm-experimental")]
+        ensure_runner_admits(&state, &compiled, WorkspaceMode::Worktree)?;
         let ctx = state.worktree_context().ok_or_else(|| {
             CruiseError::Other(format!(
                 "worktree for {id} is missing; use Reset to Planned and Run to recreate it"
@@ -5579,6 +5582,8 @@ fn setup_run_blocking(
         after_pr,
         options.max_retries_override,
     )?;
+    #[cfg(feature = "microvm-experimental")]
+    ensure_runner_admits(&state, &graph.compiled, workspace_mode)?;
     crate::base_ci::ensure_base_ci_not_failing(&state)?;
     if !after_pr && (state.repo.is_some() || state.pr_target.is_some()) {
         crate::forge::ensure_forge_available(crate::forge::session_forge(&state))?;
@@ -5605,6 +5610,31 @@ fn setup_run_blocking(
         exec_resume: graph.exec_resume,
         config_context: options.config_context,
     })
+}
+
+/// Admission for `runner: microvm` (DESIGN §6), before any workspace exists.
+/// Every unsupported feature is listed at once. A run that passes the matrix
+/// is still refused: the `MicroVM` launch path is complete as a library, but the
+/// session runtime is not connected to it yet, and a half-run must not start.
+#[cfg(feature = "microvm-experimental")]
+fn ensure_runner_admits(
+    state: &SessionState,
+    compiled: &crate::workflow::CompiledWorkflow,
+    workspace_mode: WorkspaceMode,
+) -> Result<()> {
+    use crate::microvm::{admission, config::Runner};
+    if crate::app_config::AppConfig::load_runtime()?.runner == Runner::Local {
+        return Ok(());
+    }
+    let feature_evidence = state.flags.get("evidence") == Some(&true);
+    let shape = admission::shape_of(compiled, workspace_mode, state.exec, feature_evidence);
+    let refused = admission::refusals(&shape);
+    if !refused.is_empty() {
+        return Err(CruiseError::Other(admission::refusal_message(&refused)));
+    }
+    Err(CruiseError::Other(
+        "runner: microvm is not connected to session runs yet, so this run cannot start; set runner: local in the app configuration".into(),
+    ))
 }
 
 fn prepare_run_graph(

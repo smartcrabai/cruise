@@ -27,6 +27,11 @@ const MAX_IMAGE: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_TOTAL: usize = 32 * 1024 * 1024;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
+/// The largest single output chunk the guest may send. A chunk is never cut:
+/// the harness marker and the exported bytes ride in the chunk that carries
+/// them, so a cut would lose the exit code or corrupt the export. The limit
+/// sits well above `MAX_OUTPUT` and still bounds what one message can hold.
+const MAX_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_LABEL: usize = 4096;
 const TRUNCATED: &str = "\n[truncated by cruise]";
 
@@ -131,7 +136,7 @@ pub(super) enum Reply {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Stream {
+pub(crate) enum Stream {
     Stdout,
     Stderr,
 }
@@ -163,7 +168,12 @@ impl Reply {
     /// Bound and clean everything that came from the guest.
     pub(super) fn sanitize(&mut self) -> Result<(), &'static str> {
         match self {
-            Self::OutputChunk { data, .. } => clean(data, MAX_OUTPUT),
+            Self::OutputChunk { data, .. } => {
+                if data.len() > MAX_CHUNK {
+                    return Err("the guest sent an output chunk above the size limit");
+                }
+                strip(data);
+            }
             Self::Result {
                 output,
                 title,
@@ -243,10 +253,14 @@ fn check_images(images: &mut [Image]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn clean(text: &mut String, limit: usize) {
+fn strip(text: &mut String) {
     if let Cow::Owned(plain) = strip_controls(text) {
         *text = plain;
     }
+}
+
+fn clean(text: &mut String, limit: usize) {
+    strip(text);
     if text.len() > limit {
         text.truncate(text.floor_char_boundary(limit - TRUNCATED.len()));
         text.push_str(TRUNCATED);
@@ -321,6 +335,34 @@ pub(super) fn strip_controls(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_output_chunk_over_one_mib_is_kept_whole() {
+        // A 1 MiB read plus the harness's newline and marker line, as the
+        // driver receives it. Cutting it would lose the exit code.
+        let marker = "\nCRUISE_RESULT_0123=0\n";
+        let data = format!("{}{marker}", "A".repeat(MAX_OUTPUT));
+        let mut reply = Reply::OutputChunk {
+            id: 1,
+            stream: Stream::Stdout,
+            data: data.clone(),
+        };
+        assert!(reply.sanitize().is_ok(), "a chunk under the limit passes");
+        let Reply::OutputChunk { data: kept, .. } = reply else {
+            panic!("the chunk kind is kept");
+        };
+        assert_eq!(kept, data);
+    }
+
+    #[test]
+    fn an_output_chunk_above_the_chunk_limit_is_refused() {
+        let mut reply = Reply::OutputChunk {
+            id: 1,
+            stream: Stream::Stdout,
+            data: "A".repeat(MAX_CHUNK + 1),
+        };
+        assert!(reply.sanitize().is_err());
+    }
 
     #[test]
     fn control_sequences_are_removed_without_eating_plain_text() {

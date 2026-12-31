@@ -102,6 +102,12 @@ pub trait Workload: Send + Sync {
     fn stop<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>>;
     /// Collect partial or complete results. An error means they are lost.
     fn collect<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>>;
+    /// Longest `collect` may run before the driver gives up on it. A chunked
+    /// transfer sizes this from its largest possible export, so a large
+    /// workspace is not cut off by [`HOOK_TIMEOUT`] alone.
+    fn collect_budget(&self) -> Duration {
+        HOOK_TIMEOUT
+    }
     fn close_tunnel<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>>;
     fn wait_for_agent<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>>;
     fn reap_transport<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>>;
@@ -119,6 +125,8 @@ pub enum WorkloadEnd {
 struct WorkloadScript {
     running_polls: usize,
     end: Option<WorkloadEnd>,
+    /// How long `collect` takes, and the budget it is given.
+    slow_collect: Option<(Duration, Duration)>,
     /// Hooks that return an error.
     failing: Vec<&'static str>,
     /// Hooks that record their call and then never return.
@@ -172,6 +180,11 @@ impl FakeWorkload {
     /// Make the named hook record its call and then never return.
     pub fn hang(&self, hook: &'static str) {
         self.lock().hung.push(hook);
+    }
+
+    /// Make `collect` take `took`, and give it `budget` as its time limit.
+    pub fn slow_collect(&self, took: Duration, budget: Duration) {
+        self.lock().slow_collect = Some((took, budget));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkloadScript> {
@@ -244,7 +257,22 @@ impl Workload for FakeWorkload {
     }
 
     fn collect<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
-        Box::pin(self.hook("collect", launch_id, |script| scripted(script, "collect")))
+        Box::pin(async move {
+            let took = self.lock().slow_collect.map(|(took, _)| took);
+            let out = self
+                .hook("collect", launch_id, |script| scripted(script, "collect"))
+                .await;
+            if let Some(took) = took {
+                tokio::time::sleep(took).await;
+            }
+            out
+        })
+    }
+
+    fn collect_budget(&self) -> Duration {
+        self.lock()
+            .slow_collect
+            .map_or(HOOK_TIMEOUT, |(_, budget)| budget)
     }
 
     fn close_tunnel<'a>(&'a self, launch_id: &'a str) -> BoxFuture<'a, Result<(), HookError>> {
@@ -311,9 +339,17 @@ fn vm_of(ledger: &Ledger) -> Result<VmId, LedgerError> {
 
 /// Run one hook under [`HOOK_TIMEOUT`]. A timeout is an error like any other.
 async fn bounded<T>(work: impl Future<Output = Result<T, HookError>>) -> Result<T, HookError> {
-    match tokio::time::timeout(HOOK_TIMEOUT, work).await {
+    bounded_for(HOOK_TIMEOUT, work).await
+}
+
+/// Run one hook under its own `budget`. A timeout is an error like any other.
+async fn bounded_for<T>(
+    budget: Duration,
+    work: impl Future<Output = Result<T, HookError>>,
+) -> Result<T, HookError> {
+    match tokio::time::timeout(budget, work).await {
         Ok(result) => result,
-        Err(_) => Err(HookError(format!("hook timed out after {HOOK_TIMEOUT:?}"))),
+        Err(_) => Err(HookError(format!("hook timed out after {budget:?}"))),
     }
 }
 
@@ -336,7 +372,7 @@ pub(crate) async fn get_vm(controller: &dyn Controller, vm_id: &str) -> GetOutco
     within(controller.get(vm_id), GetOutcome::Unknown).await
 }
 
-async fn terminate_vm(controller: &dyn Controller, vm_id: &str) -> TerminateOutcome {
+pub(crate) async fn terminate_vm(controller: &dyn Controller, vm_id: &str) -> TerminateOutcome {
     within(controller.terminate(vm_id), TerminateOutcome::Unknown).await
 }
 
@@ -387,10 +423,18 @@ pub async fn begin(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError
         next.state = LaunchState::Launching;
     })?;
     match launch_vm(env.controller, request).await {
-        LaunchOutcome::Accepted { vm_id } => advance(env, launch, move |next| {
-            next.vm_id = Some(vm_id);
-            next.state = LaunchState::Accepted;
-        }),
+        LaunchOutcome::Accepted { vm_id } => {
+            let id = vm_id.clone();
+            let committed = advance(env, launch, move |next| {
+                next.vm_id = Some(vm_id);
+                next.state = LaunchState::Accepted;
+            });
+            // An id that cannot be recorded is lost with this process.
+            if committed.is_err() {
+                let _ = terminate_vm(env.controller, &id).await;
+            }
+            committed
+        }
         LaunchOutcome::Rejected { reason } => advance(env, launch, move |next| {
             next.failure = Some(FailureReason::Rejected { detail: reason });
             next.state = LaunchState::Rejected;
@@ -524,21 +568,26 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
             }
             Ok(WorkloadPoll::Failed(_)) | Err(_) => interrupt(env, launch).await,
         },
-        LaunchState::WorkflowDone => match bounded(env.workload.collect(&launch_id)).await {
-            Ok(()) => {
-                advance(env, launch, |next| next.state = LaunchState::Collected)?;
-                Ok(Step::Moved)
+        LaunchState::WorkflowDone => {
+            match collect(env, &launch_id, launch.ledger().max_lifetime_secs).await {
+                Ok(()) => {
+                    advance(env, launch, |next| next.state = LaunchState::Collected)?;
+                    Ok(Step::Moved)
+                }
+                // The failure is recorded in the same commit that moves the record
+                // on toward termination, so it cannot be lost.
+                Err(HookError(detail)) => {
+                    advance(env, launch, move |next| {
+                        // The text may carry guest output; the record stays small.
+                        next.failure = Some(FailureReason::CollectFailed {
+                            detail: detail.chars().take(500).collect(),
+                        });
+                        next.state = LaunchState::Collected;
+                    })?;
+                    Ok(Step::Moved)
+                }
             }
-            // The failure is recorded in the same commit that moves the record
-            // on toward termination, so it cannot be lost.
-            Err(HookError(detail)) => {
-                advance(env, launch, move |next| {
-                    next.failure = Some(FailureReason::CollectFailed { detail });
-                    next.state = LaunchState::Collected;
-                })?;
-                Ok(Step::Moved)
-            }
-        },
+        }
         LaunchState::Collected => {
             advance(env, launch, |next| next.state = LaunchState::Terminating)?;
             Ok(Step::Moved)
@@ -548,8 +597,20 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
         | LaunchState::Terminated
         | LaunchState::Failed
         | LaunchState::Interrupted
-        | LaunchState::ClosedUnconfirmed => Ok(Step::Waiting),
+        | LaunchState::ClosedUnconfirmed
+        | LaunchState::OperatorClosed => Ok(Step::Waiting),
     }
+}
+
+async fn collect(env: &Env<'_>, launch_id: &str, max_lifetime_secs: u64) -> Result<(), HookError> {
+    // The VM is gone after its lifetime, so no collect can usefully run longer.
+    bounded_for(
+        env.workload
+            .collect_budget()
+            .min(Duration::from_secs(max_lifetime_secs)),
+        env.workload.collect(launch_id),
+    )
+    .await
 }
 
 async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
@@ -580,14 +641,18 @@ async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, Ledg
 /// an interruption failure. A VM whose identity was never proven gets no
 /// workload hooks at all: it is not known to be ours.
 async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
-    let (launch_id, proven) = {
+    let (launch_id, proven, max_lifetime_secs) = {
         let ledger = launch.ledger();
-        (ledger.launch_id.clone(), ledger.identity_proven)
+        (
+            ledger.launch_id.clone(),
+            ledger.identity_proven,
+            ledger.max_lifetime_secs,
+        )
     };
     if proven {
         // Results are best effort. The VM is terminated next either way.
         let _ = bounded(env.workload.stop(&launch_id)).await;
-        let _ = bounded(env.workload.collect(&launch_id)).await;
+        let _ = collect(env, &launch_id, max_lifetime_secs).await;
     }
     advance(env, launch, |next| {
         next.failure = Some(FailureReason::Interrupted);

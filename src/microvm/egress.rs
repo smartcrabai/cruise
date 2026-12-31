@@ -8,7 +8,8 @@ use url::{Host, Position, Url};
 pub(super) const REQUEST_BUDGET: usize = 10_000_000;
 /// The refusal of a Go checksum database route under the default rules.
 pub(super) const GO_CHECKSUM_DB: &str = "go_checksum_db";
-const DEFAULT_HOSTS: &[&str] = &[
+/// The built-in read-only destinations (DESIGN §3.4), shown by `cruise microvm network`.
+pub const DEFAULT_HOSTS: &[&str] = &[
     "github.com",
     "codeload.github.com",
     "raw.githubusercontent.com",
@@ -104,7 +105,10 @@ const ALLOCATED_V6: &[(u32, u8)] = &[
     (0x2c00_0000, 12),
 ];
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     None,
     Limited,
@@ -275,6 +279,13 @@ impl Policy {
             translation,
             remaining: REQUEST_BUDGET,
         })
+    }
+
+    /// Override the per-task request budget with the operator's `max_request_mb`.
+    #[must_use]
+    pub fn with_request_budget_mb(mut self, mb: u64) -> Self {
+        self.remaining = usize::try_from(mb.saturating_mul(1_000_000)).unwrap_or(usize::MAX);
+        self
     }
 
     /// Return a checked socket address. A request that reaches DNS is charged to
