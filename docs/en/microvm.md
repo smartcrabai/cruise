@@ -43,7 +43,7 @@ Build the guest image from the repository root:
 docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 ```
 
-The image has the `cruise-runtime` guest agent, built with `microvm-experimental`, and jcode v1.11.7 for arm64. Both are checked against `tests/fixtures/microvm_isolation/jcode.sha256`. The builder image is pinned by digest. The guest agent is PID 1.
+The image has the `cruise-runtime` guest agent, built with `microvm-experimental`, and jcode v1.11.7 for arm64. The jcode archive and its binary are checked against `tests/fixtures/microvm_isolation/jcode.sha256`. The builder image is pinned by digest. The guest agent is PID 1.
 
 Limits:
 
@@ -53,7 +53,7 @@ Limits:
 
 Open items, unverified on AWS. They MUST be checked on AWS before any isolation claim:
 
-- Whether `RunMicrovm` without a connector defaults to `INTERNET_EGRESS`, and whether `lambda:PassNetworkConnector` is checked on that default. If it is, the run policy does not stop a run that omits the isolated connector. No condition key is assumed.
+- Whether `RunMicrovm` without a connector defaults to `INTERNET_EGRESS`, and whether `lambda:PassNetworkConnector` is checked on that default. If it defaults to `INTERNET_EGRESS` and the permission is not checked, the run policy does not stop a run that omits the isolated connector. No condition key is assumed.
 - Whether `GetMicrovm`, `TerminateMicrovm` and `CreateMicrovmAuthToken` are authorized on the image ARN or on a VM ARN. The policy uses the image ARN.
 - Whether a run must name `NO_INGRESS`, and whether the build writes to `/aws/lambda-microvms/<image name>`.
 - The connector operator role's trust policy, and the IAM actions as a whole.

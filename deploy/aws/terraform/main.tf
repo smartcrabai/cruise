@@ -33,9 +33,10 @@ locals {
   #
   # OPEN ITEM (unverified on AWS, MUST be checked before any isolation claim):
   # whether RunMicrovm without a connector also defaults to INTERNET_EGRESS, and
-  # whether lambda:PassNetworkConnector is checked on that default. If it is,
-  # this run policy does not stop a run that omits the isolated connector. No
-  # condition key is assumed here; see docs/*/microvm.md.
+  # whether lambda:PassNetworkConnector is checked on that default. If it
+  # defaults that way and the permission is not checked, this run policy does
+  # not stop a run that omits the isolated connector. No condition key is
+  # assumed here; see docs/*/microvm.md.
   internet_egress_connector_arn = "arn:${local.partition}:lambda:${var.region}:aws:network-connector:aws-network-connector:INTERNET_EGRESS"
 
   artifact_key = "build-input/input.zip"

@@ -43,7 +43,7 @@ budget（`-var budget_limit_usd=10 -var 'budget_notification_emails=["you@exampl
 docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 ```
 
-镜像包含以 `microvm-experimental` 构建的 `cruise-runtime` guest agent，以及 arm64 版 jcode v1.11.7。两者都按 `tests/fixtures/microvm_isolation/jcode.sha256` 校验。builder 镜像按 digest 固定。guest agent 以 PID 1 运行。
+镜像包含以 `microvm-experimental` 构建的 `cruise-runtime` guest agent，以及 arm64 版 jcode v1.11.7。jcode 的归档和二进制按 `tests/fixtures/microvm_isolation/jcode.sha256` 校验。builder 镜像按 digest 固定。guest agent 以 PID 1 运行。
 
 限制：
 
@@ -53,7 +53,7 @@ docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 
 在 AWS 上未验证的未决事项。在声称隔离之前，必须先在 AWS 上确认：
 
-- 不指定 connector 的 `RunMicrovm` 是否默认使用 `INTERNET_EGRESS`，以及该默认值是否会检查 `lambda:PassNetworkConnector`。如果是，run policy 无法阻止省略隔离 connector 的运行。本文未假设任何条件键。
+- 不指定 connector 的 `RunMicrovm` 是否默认使用 `INTERNET_EGRESS`，以及该默认值是否会检查 `lambda:PassNetworkConnector`。如果默认使用 `INTERNET_EGRESS` 且不检查该权限，run policy 无法阻止省略隔离 connector 的运行。本文未假设任何条件键。
 - `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` 是按 image ARN 还是按 VM ARN 授权。policy 使用的是 image ARN。
 - 运行时是否必须指定 `NO_INGRESS`，以及构建是否写入 `/aws/lambda-microvms/<镜像名>`。
 - connector operator role 的 trust policy，以及整体 IAM action。

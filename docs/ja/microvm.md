@@ -43,7 +43,7 @@ repository の root で guest image を build します。
 docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 ```
 
-image には `microvm-experimental` で build した `cruise-runtime` の guest agent と、arm64 用 jcode v1.11.7 が入ります。どちらも `tests/fixtures/microvm_isolation/jcode.sha256` で検査します。builder image は digest で固定しています。guest agent は PID 1 で動きます。
+image には `microvm-experimental` で build した `cruise-runtime` の guest agent と、arm64 用 jcode v1.11.7 が入ります。jcode の archive と binary は `tests/fixtures/microvm_isolation/jcode.sha256` で検査します。builder image は digest で固定しています。guest agent は PID 1 で動きます。
 
 制限:
 
@@ -53,7 +53,7 @@ image には `microvm-experimental` で build した `cruise-runtime` の guest 
 
 AWS 上で未検証の未決事項。isolation を主張する前に AWS で必ず確認してください:
 
-- connector を指定しない `RunMicrovm` が `INTERNET_EGRESS` を既定にするか、その既定に対して `lambda:PassNetworkConnector` が検査されるか。そうであれば、run policy は隔離 connector を省いた起動を止めません。条件キーは仮定していません。
+- connector を指定しない `RunMicrovm` が `INTERNET_EGRESS` を既定にするか、その既定に対して `lambda:PassNetworkConnector` が検査されるか。既定が `INTERNET_EGRESS` で権限が検査されない場合、run policy は隔離 connector を省いた起動を止めません。条件キーは仮定していません。
 - `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` が image ARN と VM ARN のどちらで認可されるか。policy は image ARN を使っています。
 - run で `NO_INGRESS` の指定が必要か、build が `/aws/lambda-microvms/<image 名>` に書くか。
 - connector operator role の trust policy と IAM action 全体。
