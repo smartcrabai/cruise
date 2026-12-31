@@ -427,3 +427,18 @@ async fn list_failure_is_unavailable() {
 
     assert_eq!(controller.list(IMAGE).await, Err(Unavailable));
 }
+
+#[test]
+fn the_token_is_found_under_the_documented_key_in_any_case() {
+    // The SDK documents the key as `X-aws-proxy-auth`.
+    let documented: std::collections::HashMap<String, String> =
+        [("X-aws-proxy-auth".to_owned(), "token".to_owned())].into();
+    assert_eq!(super::auth_token_value(&documented), Some("token"));
+    let lowered: std::collections::HashMap<String, String> =
+        [("x-aws-proxy-auth".to_owned(), "token".to_owned())].into();
+    assert_eq!(super::auth_token_value(&lowered), Some("token"));
+    assert_eq!(
+        super::auth_token_value(&std::collections::HashMap::new()),
+        None
+    );
+}

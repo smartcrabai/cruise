@@ -4,7 +4,7 @@ MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成�
 
 ## 状態
 
-`runner: microvm` はアプリ設定で受け付けますが、これを選んだ run は何も始める前に拒否されます。session runtime はまだ MicroVM の launch 経路に接続されていないため、拒否理由は `runner: local` に設定するよう案内します。launch driver、ledger、operator command、guest agent は存在し、library としてテストされています。session run を driver に接続することと 600 秒の command 上限の撤廃は次の段階です。
+`runner: microvm` は session の command step を MicroVM 内で実行します。run ごとに launch を 1 つ起動し、driver が決着させ、結果は `refs/microvm/<session>/<launch>` として取り込まれます (launch ごとに 1 つの reference。re-run が前回の attempt と衝突しません)。VM で動くのは command step だけです。command step には 1 command あたりの時間上限がなく、終了するか VM の残り寿命が尽きるまで動きます。host に依存する step (prompt step、`when.exists`、after-pr step、`option`、workflow の `env`、`mcp_servers`) は run の開始前に拒否されます。
 
 ## 設定
 
@@ -21,7 +21,7 @@ runner は、アプリ設定の最上位で指定します。`microvm` は `micr
 | `network.default_domains` | 組み込みの allow 一覧を適用するかどうか。既定は `true`。 |
 | `network.allow` | 追加の宛先。文字列は読み取り専用の host を指し、`{ host: ..., write: true }` はすべての method を許します。先頭の `*.` は subdomain を含みます。 |
 | `network.max_request_mb` | 1 task の VM から外へ送れる合計 MB。既定は 10。 |
-| `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 28800。 |
+| `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 3600。 |
 | `max_concurrent` | 同時に開いてよい launch 数 (`unknown` を含む)。既定 2。 |
 | `monthly_budget_usd` | host 側の月次費用見積もりの上限 (USD)。AWS 費用の hard cap ではありません。 |
 

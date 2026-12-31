@@ -1110,3 +1110,97 @@ fn sigterm_is_a_normal_close_that_waits_for_the_guest_to_confirm_its_stop() {
         bridge.stderr()
     );
 }
+
+/// A worker that really executes: request N runs the shell script `cmd-N`.
+/// The guest agent's reaping can then be tested against real processes.
+const EXECUTING_WORKER: &str = r#"#!/bin/sh
+case " $* " in
+  *" server exec-worker "*) ;;
+  *) echo 'jcode v1.11.7 (632b29e76)'; exit 0 ;;
+esac
+dir=${0%/*}
+n=0
+while IFS= read -r frame; do
+  n=$((n + 1))
+  id=$(printf '%s\n' "$frame" | sed -n 's/^.*"id": *\([0-9][0-9]*\).*$/\1/p')
+  if [ -f "$dir/cmd-$n" ]; then
+    sh "$dir/cmd-$n" >"$dir/out-$n" 2>"$dir/err-$n"
+  fi
+  printf '{"type":"result","id":%s,"output":"","error":null}\n' "$id"
+done
+"#;
+
+/// The guest agent's per-call cleanup spares the driver's tracked detached
+/// jobs and kills anything else a call detached. Runs the real agent against
+/// real processes: the first call detaches a job with the token in its
+/// environment and a stray without one; by the time its result is released
+/// the cleanup has run, and the second call records what survived. The
+/// agent's own teardown must then kill the tracked job too.
+///
+/// Only Linux reaps exactly: elsewhere orphans outside the worker's group are
+/// not found, and the job scan reads `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_detached_job_survives_cleanup_and_the_agent_teardown_kills_it() {
+    let fixture = Fixture::new();
+    write_executable_script(&fixture.guest("jcode"), EXECUTING_WORKER);
+    let jobdir = fixture.workdir().join("jobdir");
+    let dir = jobdir.display();
+    ok(fs::write(
+        fixture.guest("cmd-1"),
+        format!(
+            "mkdir -p {dir}
+setsid env CRUISE_JOB_TOKEN=regression-token sh -c 'echo $$ > {dir}/jobpgid; exec sleep 30' </dev/null >/dev/null 2>&1 &
+setsid sh -c 'echo $$ > {dir}/straypgid; exec sleep 30' </dev/null >/dev/null 2>&1 &
+for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s {dir}/jobpgid ] && [ -s {dir}/straypgid ] && break; sleep 0.2; done
+"
+        ),
+    ));
+    ok(fs::write(
+        fixture.guest("cmd-2"),
+        format!(
+            "if kill -0 $(cat {dir}/jobpgid) 2>/dev/null; then echo alive > {dir}/jobstatus; else echo dead > {dir}/jobstatus; fi
+if kill -0 $(cat {dir}/straypgid) 2>/dev/null; then echo alive > {dir}/straystatus; else echo dead > {dir}/straystatus; fi
+"
+        ),
+    ));
+    let mut bridge = fixture.bridge(&fixture.agent());
+    bridge.send(&fixture.call(1, "bash", json!({"command": "start"})));
+    bridge.result(1);
+    bridge.send(&fixture.call(2, "bash", json!({"command": "check"})));
+    bridge.result(2);
+    assert_eq!(
+        ok(fs::read_to_string(jobdir.join("jobstatus"))).trim(),
+        "alive",
+        "the tracked job must survive the per-call cleanup"
+    );
+    assert_eq!(
+        ok(fs::read_to_string(jobdir.join("straystatus"))).trim(),
+        "dead",
+        "the untracked stray must not survive it"
+    );
+    // The agent's own teardown spares nothing: the tracked job dies with it.
+    drop(bridge.stdin.take());
+    bridge.exit();
+    let jobpgid = ok(fs::read_to_string(jobdir.join("jobpgid")));
+    // The agent process winds down after the bridge closes: the kill lands
+    // within its stop timeout, not necessarily before the bridge exits.
+    let deadline = Instant::now() + LIMIT;
+    while process_is_live(jobpgid.trim()) {
+        assert!(
+            Instant::now() < deadline,
+            "the agent teardown must kill the tracked job"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A zombie is dead: its pid persists only because the container's PID 1
+/// never reaps it.
+#[cfg(target_os = "linux")]
+fn process_is_live(pid: &str) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.split_whitespace().nth(2) != Some("Z")
+}

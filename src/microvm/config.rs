@@ -47,7 +47,7 @@ pub struct MicrovmConfig {
     /// Egress network rules for the task's VMs.
     #[serde(alias = "network", skip_serializing_if = "NetworkConfig::is_default")]
     pub network: NetworkConfig,
-    /// Hard lifetime limit of one VM, in seconds. Default 3600, maximum 28800.
+    /// Hard lifetime limit of one VM, in seconds. Default 3600, maximum 3600 (one 60-minute session token covers it).
     #[serde(
         rename = "max_duration_secs",
         alias = "maxDurationSecs",
@@ -146,7 +146,9 @@ impl AllowEntry {
 
 /// The defaults the DESIGN fixes for a launch.
 pub const DEFAULT_MAX_DURATION_SECS: u64 = 3600;
-pub const MAX_DURATION_CAP_SECS: u64 = 28_800;
+/// The most a launch may run. A session token lives at most 60 minutes, and
+/// the tunnel must outlive no launch, so every launch fits inside one token.
+pub const MAX_DURATION_CAP_SECS: u64 = 3600;
 pub const DEFAULT_MAX_CONCURRENT: usize = 2;
 pub const DEFAULT_MAX_REQUEST_MB: u64 = 10;
 

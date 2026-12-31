@@ -11,7 +11,31 @@ use crate::error::Result;
 use crate::webui::WebState;
 
 /// Hard deadline between the first signal and process exit.
+#[cfg(not(feature = "microvm-experimental"))]
 pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
+/// A running VM is wound down inside the deadline: its tunnel is stopped, and
+/// its terminate call is issued and confirmed. Nothing is collected on shutdown.
+#[cfg(feature = "microvm-experimental")]
+pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(300);
+
+#[cfg(all(test, unix, feature = "microvm-experimental"))]
+mod tests {
+    use super::SHUTDOWN_GRACE_PERIOD;
+    use crate::microvm::lifecycle::{CONTROLLER_TIMEOUT, HOOK_TIMEOUT};
+    use std::time::Duration;
+
+    #[test]
+    fn the_grace_period_covers_a_vm_wind_down() {
+        // A cancelled run stops its tunnel, waits for the agent, and confirms
+        // termination with a get, a terminate and a second get, each bounded.
+        let wind_down: Duration = HOOK_TIMEOUT * 3 + CONTROLLER_TIMEOUT * 3;
+        assert!(
+            SHUTDOWN_GRACE_PERIOD >= wind_down,
+            "the grace period {SHUTDOWN_GRACE_PERIOD:?} must cover {wind_down:?}"
+        );
+    }
+}
 
 const HANGUP: &str = "SIGHUP";
 

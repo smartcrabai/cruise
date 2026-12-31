@@ -188,7 +188,7 @@ fn cruise_its_ancestors_and_init_are_never_targets() {
     let own = std::process::id();
     let processes = [marked(1, 0), marked(own - 1, 1), marked(own, own - 1)];
 
-    assert_eq!(targets(&processes, &[], &[]), Vec::new());
+    assert_eq!(targets(&processes, &[], &[], &HashSet::new()), Vec::new());
 }
 
 #[test]
@@ -207,7 +207,10 @@ fn a_reused_pid_is_a_different_process() {
     };
 
     // The runtime is spared and followed by identity, not by pid alone.
-    assert_eq!(targets(&processes, &[earlier], &[]), Vec::new());
+    assert_eq!(
+        targets(&processes, &[earlier], &[], &HashSet::new()),
+        Vec::new()
+    );
 }
 
 #[test]
@@ -300,6 +303,7 @@ fn a_failed_stop_leaves_nothing_frozen() {
         let result = unix::stop(
             &RUNTIME,
             &[],
+            &HashSet::new(),
             || {
                 lists.set(lists.get() + 1);
                 if failing == "list" && lists.get() > 1 {

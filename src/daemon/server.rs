@@ -296,6 +296,15 @@ async fn run_instance(
     {
         eprintln!("could not open a browser ({error}); open {login_url} manually");
     }
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    tokio::spawn(async {
+        if let Err(error) = crate::microvm_cmd::reconcile_at_start().await {
+            eprintln!(
+                "{}",
+                log::line(&format!("microVM reconcile at start failed: {error}"))
+            );
+        }
+    });
     let watch_registry = registry.clone();
     let watch_id = instance_id.clone();
     let signal = crate::daemon::shutdown::production_signal(signals, receiver, async move {

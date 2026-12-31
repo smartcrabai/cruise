@@ -134,8 +134,18 @@ async fn endpoint_and_token(
         .send()
         .await
         .ok()?;
-    let token = minted.auth_token().get(super::connect::AUTH_HEADER)?;
+    let token = auth_token_value(minted.auth_token())?;
     Some((endpoint.to_owned(), token.to_owned()))
+}
+
+/// The token the SDK returns under its documented key, `X-aws-proxy-auth`. The
+/// key is matched without regard to case, so a spelling change in the SDK's
+/// map cannot silently lose the token.
+pub(crate) fn auth_token_value(tokens: &std::collections::HashMap<String, String>) -> Option<&str> {
+    tokens
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(super::connect::AUTH_HEADER))
+        .map(|(_, token)| token.as_str())
 }
 
 /// The production [`EndpointSource`]: resolves the endpoint through

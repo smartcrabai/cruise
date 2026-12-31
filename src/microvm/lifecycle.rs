@@ -31,6 +31,16 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// unanswered. A launch that times out is `unknown`, a probe is `unreachable`,
 /// a get or terminate is `unknown`, and a list is unavailable.
 pub const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest an interrupted launch collects partial results before it is
+/// terminated regardless.
+pub const INTERRUPT_COLLECT_LIMIT: Duration = Duration::from_secs(90);
+/// The longest any collection runs, whatever the workload's own budget says.
+/// It stays below the settle limit a run waits for, so a collection that
+/// stalls can never hold the process past its wind-down.
+pub const COLLECT_LIMIT: Duration = Duration::from_secs(300);
+/// Seconds after launch within which an accepted VM must prove its identity.
+/// Past it the VM is unproven and is terminated instead of billed to cutoff.
+pub const IDENTITY_PROOF_LIMIT_SECS: u64 = 300;
 
 /// Everything a launch needs from its environment.
 pub struct Env<'a> {
@@ -38,6 +48,17 @@ pub struct Env<'a> {
     pub controller: &'a dyn Controller,
     pub workload: &'a dyn Workload,
     pub clock: &'a dyn Clock,
+    /// Fired when the run is cancelled or the daemon shuts down. A cancelled
+    /// run keeps no results and terminates its VM.
+    pub cancel: Option<crate::cancellation::CancellationToken>,
+}
+
+impl Env<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(crate::cancellation::CancellationToken::is_cancelled)
+    }
 }
 
 /// Unix seconds. Tests inject [`ManualClock`]; production uses [`SystemClock`].
@@ -502,6 +523,16 @@ fn abandons_workflow(state: LaunchState) -> bool {
     )
 }
 
+/// Whether an abandoned launch has done everything a host can do before it may
+/// be left open: its bound VM is confirmed gone. A launch with no bound VM is
+/// not done; its nonce hunt continues until a VM is found and terminated, or
+/// its deadline passes. A launch whose identity was never proven stays open
+/// and flagged until that deadline, by design.
+#[must_use]
+pub fn wound_down(ledger: &Ledger) -> bool {
+    ledger.state == LaunchState::Terminating && !ledger.identity_proven && ledger.vm_terminated
+}
+
 /// Make one persisted transition, or report that the environment must settle first.
 ///
 /// # Errors
@@ -547,7 +578,19 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
                     })?;
                     Ok(Step::Moved)
                 }
-                ProbeOutcome::Unreachable => Ok(Step::Waiting),
+                ProbeOutcome::Unreachable => {
+                    let proof_due = launch
+                        .ledger()
+                        .launch_started_at
+                        .is_some_and(|start| now >= start + IDENTITY_PROOF_LIMIT_SECS);
+                    if proof_due {
+                        // An accepted VM that never proves its identity is not
+                        // ours to keep running until its cutoff.
+                        interrupt(env, launch).await
+                    } else {
+                        Ok(Step::Waiting)
+                    }
+                }
             }
         }
         LaunchState::Verified => match bounded(env.workload.deliver_input(&launch_id)).await {
@@ -568,26 +611,7 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
             }
             Ok(WorkloadPoll::Failed(_)) | Err(_) => interrupt(env, launch).await,
         },
-        LaunchState::WorkflowDone => {
-            match collect(env, &launch_id, launch.ledger().max_lifetime_secs).await {
-                Ok(()) => {
-                    advance(env, launch, |next| next.state = LaunchState::Collected)?;
-                    Ok(Step::Moved)
-                }
-                // The failure is recorded in the same commit that moves the record
-                // on toward termination, so it cannot be lost.
-                Err(HookError(detail)) => {
-                    advance(env, launch, move |next| {
-                        // The text may carry guest output; the record stays small.
-                        next.failure = Some(FailureReason::CollectFailed {
-                            detail: detail.chars().take(500).collect(),
-                        });
-                        next.state = LaunchState::Collected;
-                    })?;
-                    Ok(Step::Moved)
-                }
-            }
-        }
+        LaunchState::WorkflowDone => workflow_done_step(env, launch).await,
         LaunchState::Collected => {
             advance(env, launch, |next| next.state = LaunchState::Terminating)?;
             Ok(Step::Moved)
@@ -602,15 +626,52 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
     }
 }
 
+/// The workflow is over: collect its results, unless the run was cancelled
+/// first, and record a failed collection without stopping the wind-down.
+async fn workflow_done_step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
+    let launch_id = launch.ledger().launch_id.clone();
+    // A run cancelled after its workflow ended keeps no results.
+    let collected = if env.cancelled() {
+        Err(HookError("collection was cancelled".into()))
+    } else {
+        collect(env, &launch_id, launch.ledger().max_lifetime_secs).await
+    };
+    match collected {
+        Ok(()) => {
+            advance(env, launch, |next| next.state = LaunchState::Collected)?;
+            Ok(Step::Moved)
+        }
+        // The failure is recorded in the same commit that moves the record
+        // on toward termination, so it cannot be lost.
+        Err(HookError(detail)) => {
+            advance(env, launch, move |next| {
+                // The text may carry guest output; the record stays small.
+                next.failure = Some(FailureReason::CollectFailed {
+                    detail: detail.chars().take(500).collect(),
+                });
+                next.state = LaunchState::Collected;
+            })?;
+            Ok(Step::Moved)
+        }
+    }
+}
+
 async fn collect(env: &Env<'_>, launch_id: &str, max_lifetime_secs: u64) -> Result<(), HookError> {
     // The VM is gone after its lifetime, so no collect can usefully run longer.
-    bounded_for(
-        env.workload
-            .collect_budget()
-            .min(Duration::from_secs(max_lifetime_secs)),
-        env.workload.collect(launch_id),
-    )
-    .await
+    let budget = env
+        .workload
+        .collect_budget()
+        .min(Duration::from_secs(max_lifetime_secs))
+        .min(COLLECT_LIMIT);
+    let collecting = bounded_for(budget, env.workload.collect(launch_id));
+    match &env.cancel {
+        // Cancellation abandons the results; the VM is still terminated.
+        Some(token) => tokio::select! {
+            result = collecting => result,
+            () = token.cancelled() => Err(HookError("collection was cancelled".into())),
+        },
+        None => collecting.await,
+    }
 }
 
 async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
@@ -637,22 +698,37 @@ async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, Ledg
     }
 }
 
+/// Abandon the workflow of a launch whose workflow has not finished, for a
+/// cancellation the host learned outside the workload. Does nothing once the
+/// workflow is over: collection then runs to completion either way.
+///
+/// # Errors
+///
+/// Returns an error if a write fails.
+pub async fn abandon(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError> {
+    if abandons_workflow(launch.ledger().state) {
+        interrupt(env, launch).await?;
+    }
+    Ok(())
+}
+
 /// Stop the workload and keep its partial results, then move to teardown with
 /// an interruption failure. A VM whose identity was never proven gets no
 /// workload hooks at all: it is not known to be ours.
 async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
-    let (launch_id, proven, max_lifetime_secs) = {
+    let (launch_id, proven) = {
         let ledger = launch.ledger();
-        (
-            ledger.launch_id.clone(),
-            ledger.identity_proven,
-            ledger.max_lifetime_secs,
-        )
+        (ledger.launch_id.clone(), ledger.identity_proven)
     };
     if proven {
-        // Results are best effort. The VM is terminated next either way.
+        // Results are best effort, and a guest may stall any of them. The
+        // collect is capped well below the lifetime, so the VM is terminated
+        // next either way.
         let _ = bounded(env.workload.stop(&launch_id)).await;
-        let _ = collect(env, &launch_id, max_lifetime_secs).await;
+        // A cancelled run keeps no partial results: its VM is terminated at once.
+        if !env.cancelled() {
+            let _ = bounded_for(INTERRUPT_COLLECT_LIMIT, env.workload.collect(&launch_id)).await;
+        }
     }
     advance(env, launch, |next| {
         next.failure = Some(FailureReason::Interrupted);

@@ -136,7 +136,7 @@ pub(super) enum Reply {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Stream {
+pub enum Stream {
     Stdout,
     Stderr,
 }
@@ -332,6 +332,136 @@ pub(super) fn strip_controls(text: &str) -> Cow<'_, str> {
     Cow::Owned(plain)
 }
 
+/// The longest escape sequence held back for its end. Real sequences are far
+/// shorter; a longer one is taken as runaway output and dropped.
+const MAX_HELD_CONTROL: usize = 4096;
+
+/// Removes terminal control sequences from a stream piece by piece. A
+/// sequence split across pieces is held back until the rest of it arrives,
+/// instead of leaking half-parsed bytes into the log.
+pub(crate) struct ControlStrip {
+    hold: String,
+}
+
+impl ControlStrip {
+    pub(crate) fn new() -> Self {
+        Self {
+            hold: String::new(),
+        }
+    }
+
+    /// Strip the complete part of the stream so far. A trailing incomplete
+    /// escape sequence is held for the next piece.
+    pub(crate) fn push(&mut self, text: &str) -> String {
+        let mut joined = std::mem::take(&mut self.hold);
+        joined.push_str(text);
+        let complete = complete_prefix_len(&joined);
+        joined[complete..].clone_into(&mut self.hold);
+        // A sequence that never ends is runaway output. Holding it would grow
+        // without bound and rescan on every piece, so it is dropped instead.
+        if self.hold.len() > MAX_HELD_CONTROL {
+            self.hold.clear();
+        }
+        strip_controls(&joined[..complete]).into_owned()
+    }
+
+    /// Strip whatever is left once the stream is over. An incomplete sequence
+    /// at the very end loses only its control bytes, as before.
+    pub(crate) fn finish(mut self, tail: &str) -> String {
+        let mut joined = std::mem::take(&mut self.hold);
+        joined.push_str(tail);
+        strip_controls(&joined).into_owned()
+    }
+}
+
+/// The length of `text`'s longest prefix that ends no escape sequence halfway.
+fn complete_prefix_len(text: &str) -> usize {
+    let mut consumed = 0;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c.is_control() && !matches!(c, '\n' | '\t' | '\r') {
+            let Some(length) = escape_sequence_len(rest) else {
+                break;
+            };
+            consumed += length;
+            rest = &rest[length..];
+        } else {
+            consumed += c.len_utf8();
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    consumed
+}
+
+/// The length of the escape sequence at the start of `text`, which begins
+/// with a control character. `None` means the sequence continues past the
+/// text. Mirrors the cases `strip_controls` strips.
+fn escape_sequence_len(text: &str) -> Option<usize> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let mut len = first.len_utf8();
+    let introducer = if first == '\u{1b}' {
+        // A lone ESC at the end may begin a sequence.
+        let next = chars.next()?;
+        len += next.len_utf8();
+        match next {
+            // The seven-bit spelling of a C1 control.
+            '@'..='_' => char::from_u32(u32::from(next) + 0x40)?,
+            // Intermediates, then one final character.
+            ' '..='~' => {
+                let mut current = next;
+                loop {
+                    if matches!(current, ' '..='/') {
+                        current = chars.next()?;
+                        len += current.len_utf8();
+                    } else {
+                        // The final character, or a malformed end either way.
+                        return Some(len);
+                    }
+                }
+            }
+            // Anything else ends the sequence after the ESC alone.
+            _ => return Some(len - next.len_utf8()),
+        }
+    } else {
+        first
+    };
+    match introducer {
+        // CSI: parameters and intermediates, then one final character.
+        '\u{9b}' => {
+            let mut current = chars.next()?;
+            loop {
+                if matches!(current, ' '..='?') {
+                    len += current.len_utf8();
+                    current = chars.next()?;
+                } else {
+                    // One final character ends it; anything else is malformed
+                    // and ends it here either way.
+                    if matches!(current, '@'..='~') {
+                        len += current.len_utf8();
+                    }
+                    return Some(len);
+                }
+            }
+        }
+        // DCS, SOS, OSC, PM and APC: everything up to BEL or ST.
+        '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+            let tail = &text[len..];
+            for (at, c) in tail.char_indices() {
+                match c {
+                    '\u{7}' | '\u{9c}' => return Some(len + at + c.len_utf8()),
+                    '\u{1b}' if tail[at + 1..].starts_with('\\') => {
+                        return Some(len + at + 2);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => Some(len),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +593,20 @@ mod tests {
             }));
             assert_eq!(reply["metadata"], expected);
         }
+    }
+
+    #[test]
+    fn a_runaway_escape_sequence_is_dropped_without_growing_the_hold() {
+        let mut strip = ControlStrip::new();
+        let mut shown = String::new();
+        // An operating system command that never ends, in pieces that split it.
+        for _ in 0..3000 {
+            shown.push_str(&strip.push("\u{1b}]0;"));
+            assert!(strip.hold.len() <= MAX_HELD_CONTROL);
+        }
+        assert!(
+            !shown.contains('\u{1b}'),
+            "no part of the runaway sequence reaches the output"
+        );
     }
 }

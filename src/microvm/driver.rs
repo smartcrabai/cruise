@@ -14,14 +14,17 @@
 //! harness's own stdout carries the exit code, because the worker's result
 //! schema belongs to the pinned jcode and is not part of this contract. Output
 //! is reconstructed from the streamed chunks; the final result text is never
-//! parsed for content. The pinned worker promotes a call whose timeout exceeds
-//! ten minutes to a background it cannot report on, so guest command steps are
-//! effectively bounded by that ceiling; it is enforced at admission instead of
-//! being discovered mid-run.
+//! parsed for content. Calls that outlive the worker's per-call timeout are
+//! not theirs to finish, so long-running commands run as tracked detached
+//! jobs: a per-job token in their environment spares them from the guest
+//! agent's per-call cleanup, and the driver polls their control directory —
+//! outside the workspace, where no `git clean` can reach it — until they exit.
 
 use super::egress::{AllowRule, Policy, Rejection, TranslationSettings, UserSettings};
 use super::lifecycle::{HookError, Workload, WorkloadPoll};
-use super::messages::{Reply, Stream};
+use super::messages::Reply;
+
+pub use super::messages::Stream;
 use super::pack::{self, BaseSnapshot, ImportOutcome, Payload};
 use super::proxy::{self, Upstream};
 use super::streams::Streams;
@@ -57,9 +60,24 @@ const READ_CHUNK: u64 = 1024 * 1024;
 const TRANSFER_TIMEOUT_MS: u64 = 120_000;
 /// Time the transport child may take to exit once its input is closed.
 const REAP_GRACE: Duration = Duration::from_secs(10);
-/// The longest bash call the pinned exec-worker reports on. Longer commands
-/// are promoted to an untracked background and are refused at admission.
-pub(crate) const WORKER_MAX_BASH_MS: u64 = 600_000;
+/// The longest a control call may take: starting, polling, stopping or
+/// removing a detached command. None of them does more than a few seconds of
+/// work, and each stays far under the pinned worker's promotion ceiling, so
+/// the worker never promotes a call to its untracked background.
+const CONTROL_TIMEOUT_MS: u64 = 30_000;
+/// How often a running command's output and status files are read.
+const DETACHED_POLL: Duration = Duration::from_secs(1);
+/// Output bytes of one stream one poll reads at most. Base64 of both streams
+/// stays far under the worker's per-call output limit, and a busy command
+/// drains over several polls instead of breaking one.
+const POLL_CHUNK: u64 = 256 * 1024;
+/// Output bytes of one stream the host keeps in total. Beyond it the text is
+/// dropped once noted; the command itself is never truncated.
+const OUTPUT_TOTAL_CAP: usize = 64 * 1024 * 1024;
+/// Guest directories the driver scribbles in. Both live outside the
+/// workspace, so `git clean` or the export's `git add --all` can never reach
+/// them, and a runaway command wiping one is detected as a lost status.
+const JOBS_ROOT: &str = "/tmp/cruise-jobs";
 
 /// Ends a transport once its input stream is closed.
 pub type Reaper = Box<dyn FnOnce() -> BoxFuture<'static, io::Result<()>> + Send>;
@@ -574,6 +592,9 @@ pub struct GuestChannel {
     /// VM freely, but the pack transfer must not interleave with them.
     transfer: Arc<AsyncMutex<()>>,
     workdir: String,
+    /// The transfer scratch directory, outside the workspace so the export's
+    /// `git add --all` never packs it.
+    scratch: String,
 }
 
 impl std::fmt::Debug for GuestChannel {
@@ -590,11 +611,12 @@ impl GuestChannel {
             tunnel: Arc::new(tunnel),
             transfer: Arc::new(AsyncMutex::new(())),
             workdir,
+            scratch: format!("/tmp/cruise-transfer-{}", uuid::Uuid::new_v4().simple()),
         }
     }
 
     fn scratch(&self) -> String {
-        format!("{}/.cruise-transfer", self.workdir.trim_end_matches('/'))
+        self.scratch.clone()
     }
 
     /// One bash call with the marker harness. `command` runs as `sh -c` inside
@@ -769,12 +791,9 @@ impl GuestChannel {
     }
 
     /// Export the workspace in the guest and import it on the host.
-    pub(crate) async fn collect_pack(
-        &self,
-        repo: &Path,
-        base: &BaseSnapshot,
-        reference: &str,
-    ) -> Result<ImportOutcome> {
+    /// Fetch the guest workspace's export. Nothing is imported here: the caller
+    /// imports once the VM is confirmed gone, so the import never holds a VM up.
+    pub(crate) async fn fetch_pack(&self, base: &BaseSnapshot) -> Result<FetchedPack> {
         let _guard = self.transfer.lock().await;
         let scratch = self.scratch();
         let pack_path = format!("{scratch}/export.pack");
@@ -842,20 +861,10 @@ impl GuestChannel {
                 encoded.len()
             )));
         }
-        let pack_bytes = STANDARD.decode(&encoded).map_err(|_| {
+        let pack = STANDARD.decode(&encoded).map_err(|_| {
             CruiseError::Other("microVM guest: the export is not valid base64".into())
         })?;
-        pack::import_export(
-            repo,
-            base,
-            Payload {
-                tree: &tree,
-                pack: &pack_bytes,
-                sha256: &sha256,
-            },
-            reference,
-            false,
-        )
+        Ok(FetchedPack { tree, sha256, pack })
     }
 
     /// The tree object id of the guest workspace's current contents.
@@ -914,6 +923,249 @@ impl GuestChannel {
         self.bash(command, env, timeout_ms, None).await
     }
 
+    /// Start `command` detached in the guest workspace and return its control
+    /// directory. The starter returns only once the wrapper has written its
+    /// process group id: the guest agent's per-call cleanup runs only while
+    /// no call is open, so every started job is registered before any cleanup
+    /// could scan. The wrapper carries `CRUISE_JOB_TOKEN` in its environment
+    /// from the moment it is exec'd, which is how the agent tells a tracked
+    /// job from a command's leftover processes and spares it. There is no
+    /// per-command ceiling; the run's remaining VM lifetime is the bound.
+    async fn start_detached(
+        &self,
+        command: &str,
+        env: &HashMap<String, String>,
+    ) -> std::result::Result<String, GuestError> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let dir = format!("{JOBS_ROOT}/{token}");
+        let quoted_dir = shell_quote(&dir);
+        let env_prefix = env
+            .iter()
+            .map(|(key, value)| shell_quote(&format!("{key}={value}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let env_word = if env_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("env {env_prefix} ")
+        };
+        // The setsid'd shell is a session leader, so its pid is its process
+        // group: the kill call uses it as the group. `cd` is part of the
+        // condition, so its failure still ends in a written status.
+        let wrapper = format!(
+            "echo $$ >{quoted_dir}/pgid\ncd {workdir} && {env_word}sh -c {command} >{quoted_dir}/out 2>{quoted_dir}/err\ncode=$?\necho $code >{quoted_dir}/status\n",
+            workdir = shell_quote(&self.workdir),
+            command = shell_quote(command),
+        );
+        // The token is in the environment from exec, before the wrapper's
+        // first instruction, so the agent's reaper never sees the job
+        // unprotected. The wait keeps the starter call open until the pgid is
+        // registered, closing the race with a parallel call's cleanup.
+        let starter = format!(
+            "mkdir -p {quoted_dir} {workdir} && (setsid env CRUISE_JOB_TOKEN={token} sh -c {wrapper} </dev/null >/dev/null 2>&1 &) && for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s {quoted_dir}/pgid ] && break; sleep 0.2; done; [ -s {quoted_dir}/pgid ] && echo started",
+            workdir = shell_quote(&self.workdir),
+            wrapper = shell_quote(&wrapper),
+        );
+        let outcome = self
+            .bash(&starter, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
+            .await?;
+        if outcome.exit_code != 0 || !outcome.stdout.lines().any(|line| line == "started") {
+            return Err(GuestError::Tool(format!(
+                "the command could not be started: {}",
+                outcome.stderr.lines().next().unwrap_or("unknown error")
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Read the status and the new output of a detached command. The answer
+    /// is three lines: `S` plus the exit code once written (`LOST` when the
+    /// wrapper is gone without one), and `O` and `E` plus the base64 of at
+    /// most [`POLL_CHUNK`] output bytes after the 1-based `out_pos`/`err_pos`.
+    /// Reading is capped per poll so one busy command can never break the
+    /// worker's per-call output limit.
+    async fn poll_detached(
+        &self,
+        dir: &str,
+        out_pos: u64,
+        err_pos: u64,
+    ) -> std::result::Result<DetachedPoll, GuestError> {
+        let quoted_dir = shell_quote(dir);
+        // The wrapper writes its status before it exits, so once the wrapper
+        // is seen dead the status file is final and is read again.
+        let poll = format!(
+            "pgid=$(cat {quoted_dir}/pgid 2>/dev/null); st=$(cat {quoted_dir}/status 2>/dev/null | tr -d '\\n'); if [ -z \"$st\" ] && {{ [ -z \"$pgid\" ] || [ ! -r /proc/$pgid/stat ] || grep -q ') Z ' /proc/$pgid/stat; }}; then st=$(cat {quoted_dir}/status 2>/dev/null | tr -d '\\n'); [ -n \"$st\" ] || st=LOST; fi; printf 'S%s\\n' \"$st\"; printf 'O'; tail -c +{out_pos} {quoted_dir}/out 2>/dev/null | head -c {POLL_CHUNK} | base64 | tr -d '\\n'; printf '\\nE'; tail -c +{err_pos} {quoted_dir}/err 2>/dev/null | head -c {POLL_CHUNK} | base64 | tr -d '\\n'; printf '\\n'",
+        );
+        let outcome = self
+            .bash(&poll, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
+            .await?;
+        if outcome.exit_code != 0 {
+            return Err(GuestError::Tool(
+                "reading the command's status failed".into(),
+            ));
+        }
+        let mut lines = outcome.stdout.split('\n');
+        let (Some(status), Some(out), Some(err)) = (lines.next(), lines.next(), lines.next())
+        else {
+            return Err(GuestError::Transport(
+                "the status answer is missing its lines".into(),
+            ));
+        };
+        let decode = |line: &str, tag: char| {
+            let bytes = line
+                .strip_prefix(tag)
+                .and_then(|rest| STANDARD.decode(rest).ok())
+                .ok_or_else(|| GuestError::Transport("a malformed status answer".into()))?;
+            // The guest's share of a poll is bounded; anything more is not ours.
+            if bytes.len() as u64 > POLL_CHUNK {
+                return Err(GuestError::Transport(
+                    "a status answer carries more output than one poll allows".into(),
+                ));
+            }
+            Ok(bytes)
+        };
+        let status = status
+            .strip_prefix('S')
+            .ok_or_else(|| GuestError::Transport("a malformed status answer".into()))?;
+        let code = match status {
+            "" => None,
+            "LOST" => {
+                return Err(GuestError::Tool(
+                    "the command ended without writing its status: its outcome is unknown".into(),
+                ));
+            }
+            code => Some(
+                code.trim()
+                    .parse()
+                    .map_err(|_| GuestError::Transport("a malformed exit status".into()))?,
+            ),
+        };
+        Ok(DetachedPoll {
+            code,
+            out: decode(out, 'O')?,
+            err: decode(err, 'E')?,
+        })
+    }
+
+    /// Stop a detached command and remove its control directory. The process
+    /// group is asked, then killed; whatever escaped the group still carries
+    /// the job's token in its environment and is killed by that mark. Best
+    /// effort: the VM's teardown is the final control.
+    async fn stop_detached(&self, dir: &str) {
+        let quoted_dir = shell_quote(dir);
+        let token = dir.rsplit('/').next().unwrap_or_default();
+        let kill = format!(
+            "pgid=$(cat {quoted_dir}/pgid 2>/dev/null); if [ -n \"$pgid\" ]; then kill -TERM -\"$pgid\" 2>/dev/null && sleep 2; kill -KILL -\"$pgid\" 2>/dev/null; fi; if [ -d /proc ]; then for proc in /proc/[0-9]*; do if tr '\\0' '\\n' <\"$proc/environ\" 2>/dev/null | grep -qx 'CRUISE_JOB_TOKEN={token}'; then kill -KILL \"${{proc#/proc/}}\" 2>/dev/null; fi; done; fi; rm -rf {quoted_dir}; true"
+        );
+        let _ = self
+            .bash(&kill, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
+            .await;
+    }
+
+    /// Run one step command in the guest. There is no per-command ceiling:
+    /// the worker only ever runs the short starter, poll and stop calls, so
+    /// its promotion ceiling never applies, and the command itself runs
+    /// detached until it exits, `timeout` passes, or `cancel_token` fires. The
+    /// exit code is always the command's own, read from the status file the
+    /// harness writes.
+    ///
+    /// # Errors
+    /// Returns a `GuestError` when the command cannot be started or its status
+    /// cannot be read; the outcome is then unknown.
+    pub async fn run_detached(
+        &self,
+        command: &str,
+        env: &HashMap<String, String>,
+        timeout: Option<Duration>,
+        mut on_output: Option<ChunkSink<'_>>,
+        cancel_token: Option<&crate::cancellation::CancellationToken>,
+    ) -> std::result::Result<BashOutcome, GuestError> {
+        let dir = self.start_detached(command, env).await?;
+        let started = std::time::Instant::now();
+        let mut out_pos = 1_u64;
+        let mut err_pos = 1_u64;
+        let mut out = StreamText::new(Stream::Stdout);
+        let mut err = StreamText::new(Stream::Stderr);
+        let exit = loop {
+            if cancel_token.is_some_and(crate::cancellation::CancellationToken::is_cancelled) {
+                break CommandEnd::Cancelled;
+            }
+            if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                break CommandEnd::TimedOut;
+            }
+            let poll_call = self.poll_detached(&dir, out_pos, err_pos);
+            tokio::pin!(poll_call);
+            let polled = match cancel_token {
+                Some(token) => tokio::select! {
+                    result = &mut poll_call => result,
+                    () = token.cancelled() => break CommandEnd::Cancelled,
+                },
+                None => poll_call.await,
+            };
+            let poll = match polled {
+                Ok(poll) => poll,
+                Err(error) => {
+                    self.stop_detached(&dir).await;
+                    return Err(error);
+                }
+            };
+            out_pos += poll.out.len() as u64;
+            err_pos += poll.err.len() as u64;
+            out.absorb(&poll.out, &mut on_output);
+            err.absorb(&poll.err, &mut on_output);
+            if let Some(code) = poll.code {
+                // The files are final once the status exists. Keep reading
+                // until each stream is drained, its cap is reached, or the
+                // read budget is spent. A short read means the file ended.
+                let drained = |more: bool, full: bool, pos: u64| {
+                    !more || full || pos > OUTPUT_TOTAL_CAP as u64
+                };
+                let out_more = poll.out.len() as u64 == POLL_CHUNK;
+                let err_more = poll.err.len() as u64 == POLL_CHUNK;
+                if drained(out_more, out.full, out_pos) && drained(err_more, err.full, err_pos) {
+                    break CommandEnd::Exited(code);
+                }
+                continue;
+            }
+            let wait = tokio::time::sleep(DETACHED_POLL);
+            match cancel_token {
+                Some(token) => {
+                    tokio::select! {
+                        () = wait => {}
+                        () = token.cancelled() => break CommandEnd::Cancelled,
+                    }
+                }
+                None => wait.await,
+            }
+        };
+        self.stop_detached(&dir).await;
+        let stdout = out.finish();
+        let stderr = err.finish();
+        match exit {
+            CommandEnd::Exited(exit_code) => Ok(BashOutcome {
+                exit_code,
+                stdout,
+                stderr,
+            }),
+            CommandEnd::TimedOut => Ok(BashOutcome {
+                exit_code: -1,
+                stdout,
+                stderr: format!(
+                    "{stderr}{}cruise: microVM command timed out; the processes it started were signalled to stop",
+                    if stderr.is_empty() { "" } else { "\n" }
+                ),
+            }),
+            CommandEnd::Cancelled => Ok(BashOutcome {
+                exit_code: -1,
+                stdout,
+                stderr: format!(
+                    "{stderr}{}cruise: microVM command cancelled; the processes it started were signalled to stop",
+                    if stderr.is_empty() { "" } else { "\n" }
+                ),
+            }),
+        }
+    }
+
     /// End the session.
     pub(crate) async fn close(&self) {
         self.tunnel.close().await;
@@ -923,6 +1175,111 @@ impl GuestChannel {
     pub(crate) fn cancel(&self) {
         self.tunnel.cancel_open();
     }
+}
+
+/// One poll of a detached command: its exit code once written, the new
+/// output bytes of each stream and the output files' sizes.
+struct DetachedPoll {
+    code: Option<i32>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+/// Why a detached command ended.
+enum CommandEnd {
+    Exited(i32),
+    TimedOut,
+    Cancelled,
+}
+
+/// Decode `bytes` as one piece of an incremental UTF-8 stream. An incomplete
+/// trailing sequence stays in `carry` for the next piece.
+/// One output stream of a detached command: the text kept for the caller,
+/// bounded by [`OUTPUT_TOTAL_CAP`], with the control sequences stripped and
+/// the UTF-8 split across polls held back. Output past the cap is neither
+/// kept nor forwarded.
+struct StreamText {
+    stream: Stream,
+    carry: Vec<u8>,
+    strip: super::messages::ControlStrip,
+    text: String,
+    /// What the kept output costs against [`OUTPUT_TOTAL_CAP`]: its bytes, and
+    /// a line overhead for each newline, since every line is logged on its own.
+    spent: usize,
+    full: bool,
+}
+
+/// What one logged line costs beyond its bytes: its stream tag and timestamp.
+const LINE_LOG_OVERHEAD: usize = 64;
+
+impl StreamText {
+    fn new(stream: Stream) -> Self {
+        Self {
+            stream,
+            carry: Vec::new(),
+            strip: super::messages::ControlStrip::new(),
+            text: String::new(),
+            spent: 0,
+            full: false,
+        }
+    }
+
+    fn absorb(&mut self, bytes: &[u8], on_output: &mut Option<ChunkSink<'_>>) {
+        let piece = self.strip.push(&decode_piece(&mut self.carry, bytes));
+        self.keep(&piece, on_output);
+    }
+
+    fn keep(&mut self, piece: &str, on_output: &mut Option<ChunkSink<'_>>) {
+        if self.full || piece.is_empty() {
+            return;
+        }
+        let remaining = OUTPUT_TOTAL_CAP.saturating_sub(self.spent);
+        let whole = piece.len() + LINE_LOG_OVERHEAD * piece.matches('\n').count();
+        let (end, used) = if whole <= remaining {
+            (piece.len(), whole)
+        } else {
+            self.full = true;
+            let (mut end, mut used) = (0, 0);
+            for (at, ch) in piece.char_indices() {
+                let next = used + ch.len_utf8() + if ch == '\n' { LINE_LOG_OVERHEAD } else { 0 };
+                if next > remaining {
+                    break;
+                }
+                (end, used) = (at + ch.len_utf8(), next);
+            }
+            (end, used)
+        };
+        let kept = &piece[..end];
+        self.spent += used;
+        self.text.push_str(kept);
+        if !kept.is_empty()
+            && let Some(on_output) = on_output.as_deref_mut()
+        {
+            on_output(self.stream, kept);
+        }
+        if self.full {
+            self.text
+                .push_str("\ncruise: microVM output beyond the 64 MiB limit is dropped");
+        }
+    }
+
+    fn finish(mut self) -> String {
+        let tail = std::mem::replace(&mut self.strip, super::messages::ControlStrip::new())
+            .finish(&String::from_utf8_lossy(&self.carry));
+        self.keep(&tail, &mut None);
+        self.text
+    }
+}
+
+fn decode_piece(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes);
+    let valid = match std::str::from_utf8(carry) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => carry.len(),
+    };
+    let piece = String::from_utf8_lossy(&carry[..valid]).into_owned();
+    carry.drain(..valid);
+    piece
 }
 
 impl From<GuestError> for CruiseError {
@@ -937,11 +1294,6 @@ impl crate::step_workspace::GuestWorkspace for GuestChannel {
         request: crate::step_workspace::GuestCommand<'a>,
     ) -> BoxFuture<'a, Result<crate::step::command::CommandResult>> {
         Box::pin(async move {
-            let timeout_ms = request
-                .timeout
-                .and_then(|timeout| u64::try_from(timeout.as_millis()).ok())
-                .unwrap_or(WORKER_MAX_BASH_MS)
-                .clamp(1, WORKER_MAX_BASH_MS);
             let mut log = |stream: Stream, data: &str| {
                 if let Some(on_step_log) = request.on_step_log {
                     let name = match stream {
@@ -953,21 +1305,16 @@ impl crate::step_workspace::GuestWorkspace for GuestChannel {
                     }
                 }
             };
-            let call = self.bash(request.command, request.env, timeout_ms, Some(&mut log));
-            tokio::pin!(call);
-            // A cancelled run stops every open call of the VM: the run is being
-            // abandoned, and the worker answers the cancel with the call's end.
-            let outcome = match request.cancel_token {
-                None => call.await,
-                Some(token) => tokio::select! {
-                    outcome = &mut call => outcome,
-                    () = token.cancelled() => {
-                        self.cancel();
-                        call.await
-                    }
-                },
-            }
-            .map_err(|error| CruiseError::Other(format!("microVM guest: {error}")))?;
+            let outcome = self
+                .run_detached(
+                    request.command,
+                    request.env,
+                    request.timeout,
+                    Some(&mut log),
+                    request.cancel_token,
+                )
+                .await
+                .map_err(|error| CruiseError::Other(format!("microVM guest: {error}")))?;
             Ok(crate::step::command::CommandResult {
                 success: outcome.exit_code == 0,
                 stderr: outcome.stderr,
@@ -1066,8 +1413,17 @@ pub struct MicrovmWorkload {
     settings: Mutex<WorkloadSettings>,
     executor: Mutex<Option<Execution>>,
     state: AsyncMutex<Option<LaunchState>>,
+    /// The export `collect` fetched, waiting for its import.
+    fetched: Mutex<Option<FetchedPack>>,
     /// The import's result, for the runner once the launch is collected.
     imported: Mutex<Option<ImportOutcome>>,
+}
+
+/// A guest workspace export, fetched and not yet imported.
+pub(crate) struct FetchedPack {
+    tree: String,
+    sha256: String,
+    pack: Vec<u8>,
 }
 
 impl MicrovmWorkload {
@@ -1085,16 +1441,63 @@ impl MicrovmWorkload {
             settings: Mutex::new(settings),
             executor: Mutex::new(executor),
             state: AsyncMutex::new(None),
+            fetched: Mutex::new(None),
             imported: Mutex::new(None),
         }
     }
 
-    /// The import outcome once `collect` succeeded.
+    /// The import outcome once [`MicrovmWorkload::import_collected`] ran.
     pub fn imported(&self) -> Option<ImportOutcome> {
         self.imported
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Import what `collect` fetched. The caller runs this only after the VM
+    /// is confirmed terminated; the git work runs off the async executor, so
+    /// no timeout can leave the VM up behind it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the import itself fails.
+    pub async fn import_collected(&self) -> Result<Option<ImportOutcome>> {
+        let Some(fetched) = self
+            .fetched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(None);
+        };
+        let (repo, base, reference) = {
+            let settings = self.settings();
+            (
+                settings.repo.clone(),
+                settings.base.clone(),
+                settings.reference.clone(),
+            )
+        };
+        let outcome = tokio::task::spawn_blocking(move || {
+            pack::import_export(
+                &repo,
+                &base,
+                Payload {
+                    tree: &fetched.tree,
+                    pack: &fetched.pack,
+                    sha256: &fetched.sha256,
+                },
+                &reference,
+                false,
+            )
+        })
+        .await
+        .map_err(|error| CruiseError::Other(format!("microVM import stopped: {error}")))??;
+        self.imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(outcome.clone());
+        Ok(Some(outcome))
     }
 
     /// Open the tunnel and build the channel. Idempotent inside one process.
@@ -1357,28 +1760,12 @@ impl Workload for MicrovmWorkload {
                     "no tunnel session exists; the results are lost".into(),
                 ));
             };
-            let (repo, base, reference) = {
-                let settings = self.settings();
-                (
-                    settings.repo.clone(),
-                    settings.base.clone(),
-                    settings.reference.clone(),
-                )
-            };
-            let outcome = channel
-                .collect_pack(&repo, &base, &reference)
-                .await
-                .map_err(hook_error)?;
-            if let ImportOutcome::WorkflowChangesStopped { paths } = &outcome {
-                return Err(HookError(format!(
-                    "the export changes .github/ ({}); nothing was imported",
-                    paths.join(", ")
-                )));
-            }
-            self.imported
+            let base = self.settings().base.clone();
+            let fetched = channel.fetch_pack(&base).await.map_err(hook_error)?;
+            self.fetched
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(outcome);
+                .replace(fetched);
             Ok(())
         })
     }
@@ -1476,5 +1863,40 @@ mod tests {
         let calls = u32::try_from(1 + read_calls(largest)).unwrap_or(u32::MAX);
         assert!(collect_time_limit() >= per_call * calls);
         assert!(collect_time_limit() > HOOK_TIMEOUT);
+    }
+
+    #[test]
+    fn output_past_the_cap_is_neither_kept_nor_forwarded() {
+        let mut stream = StreamText::new(Stream::Stdout);
+        let mut forwarded = 0_usize;
+        let mut forward = |_: Stream, text: &str| forwarded += text.len();
+        let mut on_output: Option<ChunkSink<'_>> = Some(&mut forward);
+        let piece = vec![b'x'; 4 << 20];
+        for _ in 0..(OUTPUT_TOTAL_CAP / piece.len() + 2) {
+            stream.absorb(&piece, &mut on_output);
+        }
+        assert!(stream.full, "the cap was reached");
+        assert!(
+            forwarded <= OUTPUT_TOTAL_CAP,
+            "forwarded {forwarded} bytes past the cap"
+        );
+        assert!(stream.text.len() <= OUTPUT_TOTAL_CAP + 128);
+    }
+
+    #[test]
+    fn a_flood_of_newlines_is_capped_by_its_logged_cost_not_its_bytes() {
+        let mut stream = StreamText::new(Stream::Stdout);
+        let mut lines = 0_usize;
+        let mut forward = |_: Stream, text: &str| lines += text.matches('\n').count();
+        let mut on_output: Option<ChunkSink<'_>> = Some(&mut forward);
+        let piece = vec![b'\n'; 4 << 20];
+        for _ in 0..(OUTPUT_TOTAL_CAP / piece.len() + 2) {
+            stream.absorb(&piece, &mut on_output);
+        }
+        assert!(stream.full, "the cap was reached");
+        assert!(
+            lines * LINE_LOG_OVERHEAD <= OUTPUT_TOTAL_CAP,
+            "forwarded {lines} lines past the logged budget"
+        );
     }
 }

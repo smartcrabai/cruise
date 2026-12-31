@@ -1,6 +1,8 @@
 //! Guest end of the experimental tool boundary. It starts the pinned
 //! `jcode server exec-worker`, relays its messages, and holds back every tool
-//! result until no process started for a tool is left. It runs no model.
+//! result until the call's leftover processes are stopped. Tracked detached
+//! jobs, which carry the job token, are the one exception: they outlive the
+//! call until the driver stops them. It runs no model.
 //!
 //! It also offers the host's egress relay to guest programs as an HTTP proxy on
 //! the loopback address.
@@ -426,7 +428,14 @@ fn start_worker(args: &GuestArgs, proxy: &Proxy) -> io::Result<Child> {
 /// too. An error means that something may still run.
 async fn stop_work(worker: u32, spare_worker: bool) -> io::Result<()> {
     spawn_blocking(move || {
-        let stopped = reap::stop_descendants(worker, spare_worker);
+        // The per-call cleanup spares the tracked jobs; the final teardown
+        // spares nothing, so nothing outlives the agent.
+        let spared = if spare_worker {
+            spared_job_pids()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let stopped = reap::stop_descendants(worker, spare_worker, &spared);
         #[cfg(target_os = "linux")]
         reap_orphans(worker);
         stopped
@@ -434,6 +443,43 @@ async fn stop_work(worker: u32, spare_worker: bool) -> io::Result<()> {
     .await
     .map_err(io::Error::other)?
     .map_err(io::Error::other)
+}
+
+/// The processes of the driver's tracked detached jobs. Each carries
+/// `CRUISE_JOB_TOKEN` in its environment from the moment it is exec'd, and so
+/// does everything it starts. They are spared by the per-call cleanup that
+/// kills a call's own leftovers, and only the driver's stop call or the
+/// agent's final teardown (which spares nothing) kills them.
+#[cfg(target_os = "linux")]
+fn spared_job_pids() -> std::collections::HashSet<u32> {
+    let mut spared = std::collections::HashSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return spared;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let marked = std::fs::read(entry.path().join("environ")).is_ok_and(|environ| {
+            environ
+                .split(|byte| *byte == 0)
+                .any(|variable| variable.starts_with(b"CRUISE_JOB_TOKEN="))
+        });
+        if marked {
+            spared.insert(pid);
+        }
+    }
+    spared
+}
+
+/// Tracked detached jobs exist only on a Linux guest.
+#[cfg(not(target_os = "linux"))]
+fn spared_job_pids() -> std::collections::HashSet<u32> {
+    std::collections::HashSet::new()
 }
 
 /// Collect dead orphans, which have no other parent. The worker is left to the

@@ -368,6 +368,16 @@ impl Workload for LostWorkload {
     }
 }
 
+/// Reconcile when the daemon starts, if the microVM runner is configured. A VM
+/// an earlier daemon left running is found and terminated before new work
+/// starts, rather than when someone runs `cruise microvm reap`.
+pub(crate) async fn reconcile_at_start() -> Result<()> {
+    if AppConfig::load_runtime()?.runner != crate::microvm::config::Runner::Microvm {
+        return Ok(());
+    }
+    reap().await
+}
+
 /// `cruise microvm reap`: reconcile every record left on disk, sweep VMs that
 /// no record claims, then remove the homes of closed records.
 async fn reap() -> Result<()> {
@@ -383,6 +393,8 @@ async fn reap() -> Result<()> {
         controller: &controller,
         workload: &workload,
         clock: &SystemClock,
+        // A reconcile is not a run: nothing cancels it.
+        cancel: None,
     };
     let report = reconcile::reconcile(&env)
         .await
