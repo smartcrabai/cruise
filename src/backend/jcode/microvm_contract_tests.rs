@@ -14,6 +14,10 @@ const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/microvm_isolation/probe.py"
 );
+const GUEST_SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/microvm_isolation/guest_contract.py"
+);
 
 pub(super) fn observe_launch(options: &LaunchOptions) {
     let Some(log) = std::env::var_os("MICROVM_TEST_LAUNCH_LOG") else {
@@ -354,4 +358,37 @@ fn microvm_fails_a_step_whose_bash_ran_in_the_background() {
 #[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
 fn microvm_worker_start_failure_has_no_host_effect() {
     verify("microvm-worker-failure");
+}
+
+/// The launches above use a recording worker. This one runs the tools in a
+/// Docker guest behind the real bridge and resumes the session in a second one.
+#[test]
+#[ignore = "requires Docker and pinned jcode; run scripts/check_microvm_isolation.sh"]
+fn docker_launch_runs_and_resumes_a_step_in_the_guest() {
+    let binary = std::env::current_exe().unwrap_or_else(|error| panic!("fixture binary: {error}"));
+    let mut command = Command::new("python3");
+    command
+        .args(["-EB", GUEST_SCRIPT, "--launch-test"])
+        .arg(binary)
+        .arg(CHILD);
+    for (option, name) in [
+        ("--host", "MICROVM_JCODE_HOST"),
+        ("--guest", "MICROVM_JCODE_GUEST"),
+        ("--runtime", "MICROVM_CRUISE_RUNTIME"),
+        ("--guest-runtime", "CRUISE_MICROVM_GUEST_RUNTIME"),
+        ("--image", "MICROVM_GUEST_IMAGE"),
+        ("--platform", "MICROVM_GUEST_PLATFORM"),
+    ] {
+        let value = std::env::var_os(name).unwrap_or_else(|| {
+            panic!("BLOCKED: {name} is not set; run scripts/check_microvm_isolation.sh")
+        });
+        command.arg(option).arg(value);
+    }
+    let status = command
+        .status()
+        .unwrap_or_else(|error| panic!("start the Docker launch fixture: {error}"));
+    assert!(
+        status.success(),
+        "MicroVM Docker launch contract failed: {status}"
+    );
 }

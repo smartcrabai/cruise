@@ -182,7 +182,7 @@ fn attempt_child() {
 }
 
 #[test]
-#[ignore = "requires pinned jcode; run scripts/check_microvm_conversation.sh"]
+#[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
 fn pinned_microvm_leaves_a_host_conversation_to_the_host() {
     let binary = std::env::current_exe().unwrap_or_else(|error| panic!("{error}"));
     let status = Command::new("python3")

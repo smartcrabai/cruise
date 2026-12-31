@@ -2,6 +2,10 @@
 //! worker. It forwards workspace tool calls to the guest agent and never runs,
 //! repeats or redirects one itself.
 
+#[cfg(test)]
+#[path = "bridge_tests.rs"]
+mod tests;
+
 use super::egress::{Policy, Rejection};
 use super::messages::{Reply, Request, WORKSPACE_TOOLS, refusal, strip_controls};
 use super::proxy;
@@ -66,7 +70,7 @@ pub(crate) fn run(args: BridgeArgs) -> i32 {
             return 1;
         }
     };
-    let result = runtime.block_on(serve(args));
+    let result = runtime.block_on(serve(args, proxy::Upstream::system(), show_refusals()));
     // A read of the real stdin cannot be cancelled, so do not wait for it.
     runtime.shutdown_background();
     match result {
@@ -78,13 +82,13 @@ pub(crate) fn run(args: BridgeArgs) -> i32 {
     }
 }
 
-async fn serve(args: BridgeArgs) -> io::Result<()> {
+async fn serve(
+    args: BridgeArgs,
+    upstream: proxy::Upstream,
+    record: proxy::Record,
+) -> io::Result<()> {
     let records = Recorder::from_env()?;
-    let proxy = proxy::Relay::new(
-        args.relay.policy()?,
-        proxy::Upstream::system(),
-        show_refusals(),
-    )?;
+    let proxy = proxy::Relay::new(args.relay.policy()?, upstream, record)?;
     let mut guest = start_guest(&args.command)?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (guest.stdin.take(), guest.stdout.take(), guest.stderr.take())

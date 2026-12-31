@@ -39,6 +39,10 @@ const CERTIFICATE_VARIABLES: [&str; 6] = [
     "NODE_EXTRA_CA_CERTS",
     "CARGO_HTTP_CAINFO",
 ];
+/// Rebuilds the system's trust store on Debian and Alpine from its own
+/// certificates and the ones an administrator added.
+const TRUST_STORE_TOOL: &str = "update-ca-certificates";
+const ADDED_CERTIFICATE: &str = "/usr/local/share/ca-certificates/cruise-egress.crt";
 
 #[derive(clap::Args, Debug)]
 pub struct GuestArgs {
@@ -139,6 +143,11 @@ impl Proxy {
         };
         std::fs::create_dir(&proxy.directory)?;
         std::fs::write(proxy.certificate(), certificate)?;
+        extend_trust_store(certificate).await.map_err(|error| {
+            io::Error::other(format!(
+                "could not extend the system's trust store: {error}"
+            ))
+        })?;
         tokio::spawn(streams.listen(listener));
         Ok(proxy)
     }
@@ -161,6 +170,32 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
     }
+}
+
+/// Let programs that ignore the variables above trust the proxy too. Only root
+/// can do that, and a guest without the tool has no store to extend.
+async fn extend_trust_store(certificate: &[u8]) -> io::Result<()> {
+    let installed = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(TRUST_STORE_TOOL).is_file())
+    });
+    // SAFETY: geteuid has no preconditions.
+    if !installed || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    std::fs::write(ADDED_CERTIFICATE, certificate)?;
+    // This process's own stdin and stdout carry the tunnel.
+    let result = Command::new(TRUST_STORE_TOOL)
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if result.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{TRUST_STORE_TOOL}: {}: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    )))
 }
 
 fn start_worker(args: &GuestArgs, proxy: &Proxy) -> io::Result<Child> {

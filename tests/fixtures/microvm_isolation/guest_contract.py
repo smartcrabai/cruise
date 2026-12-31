@@ -22,8 +22,10 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import probe
 from probe import host_binary_name, verify_digest
 
 
@@ -121,20 +123,24 @@ def launch_script(args, root, archive, blocks, name):
     script = root / "docker-worker.sh"
     # With the bridge, "sent" and "received" tap its jcode side. This script
     # then keeps the tunnel bytes that actually cross into the container.
+    # Every tap appends, so a second launch cannot hide what the first one got.
+    # Docker replaces the shell, so whoever runs this sees a dead guest as a
+    # disconnect. In a plain pipeline the first tee would hide that by still
+    # waiting for input.
     tap = "tunnel-" if args.runtime else ""
-    script.write_text('#!/bin/bash\nset -euo pipefail\n'
-                      f'{{ cat {shlex.quote(str(archive))}; tee {shlex.quote(str(root / f"{tap}sent"))}; }}'
-                      f' | {shlex.join(docker_cmd)} | tee {shlex.quote(str(root / f"{tap}received"))}\n')
+    script.write_text('#!/bin/bash\n'
+                      f'exec {shlex.join(docker_cmd)}'
+                      f' < <(cat {shlex.quote(str(archive))}; exec tee -a {shlex.quote(str(root / f"{tap}sent"))})'
+                      f' > >(exec tee -a {shlex.quote(str(root / f"{tap}received"))})\n')
     script.chmod(0o700)
     if not args.runtime:
         return script
     bridge = [str(args.runtime), "internal", "microvm-bridge", "--workdir", WORKSPACE, "--", str(script)]
     outer = root / "bridge-worker.sh"
-    # The bridge replaces the shell, so jcode sees its exit as a disconnect. In a
-    # plain pipeline the first tee would hide that by still waiting for input.
+    # The bridge replaces the shell here for the same reason.
     outer.write_text('#!/bin/bash\n'
-                     f'exec {shlex.join(bridge)} < <(exec tee {shlex.quote(str(root / "sent"))})'
-                     f' > >(exec tee {shlex.quote(str(root / "received"))})\n')
+                     f'exec {shlex.join(bridge)} < <(exec tee -a {shlex.quote(str(root / "sent"))})'
+                     f' > >(exec tee -a {shlex.quote(str(root / "received"))})\n')
     outer.chmod(0o700)
     return outer
 
@@ -152,6 +158,14 @@ def tools(label):
                                        f"+guest-patch-{label}\n*** End Patch"}),
         ("agentgrep", {"query": f"grep-needle-{label}", "glob": f"grep-{label}.txt"}),
     ]
+
+
+def tool_seed():
+    """The guest files that `tools` reads, searches and edits."""
+    return {f"workspace/{file}-{label}.txt": data.encode()
+            for label in ("direct", "batch")
+            for file, data in {"read": f"guest-read-{label}", "grep": f"guest-grep-{label} grep-needle-{label}",
+                               "edit": f"before-{label}\n"}.items()}
 
 
 def check_process(name, label):
@@ -286,31 +300,31 @@ def host_turn(args, home, host_workspace, launcher, model):
         cleanup(model.container)
 
 
-def end_to_end(args, root):
-    home = root / "home"
+def prepare(args, root, seed):
+    """Create a scenario's host directories, its guest archive and its launcher."""
+    home, host_workspace = root / "home", root / "host-workspace"
     home.mkdir()
-    host_workspace = root / "host-workspace"
     host_workspace.mkdir()
+    archive = root / "guest.tar"
+    blocks = fixture_tar(archive, args.guest, seed, args.guest_runtime)
+    container = f"cruise-guest-{root.name}"
+    return home, host_workspace, container, launch_script(args, root, archive, blocks, container)
+
+
+def end_to_end(args, root):
     host_file = root / "host-only.txt"
     host_file.write_text(HOST_ONLY)
-    host_paths = (home, host_workspace)
     direct_probe = ("bash", {"command": DIRECT_COMMAND, "run_in_background": False})
     image_call = ("read", {"file_path": "pixel.png"})
     host_path_call = ("read", {"file_path": str(host_file)})
     direct_tools, batch_tools = tools("direct"), tools("batch")
     calls = [*direct_tools, direct_probe, image_call, host_path_call,
              ("batch", {"tool_calls": [{"tool": name, "parameters": inputs} for name, inputs in batch_tools]})]
-    seed = {"workspace/pixel.png": base64.b64decode(PNG)}
-    for label in ("direct", "batch"):
-        for file, data in {"read": f"guest-read-{label}", "grep": f"guest-grep-{label} grep-needle-{label}",
-                           "edit": f"before-{label}\n"}.items():
-            seed[f"workspace/{file}-{label}.txt"] = data.encode()
+    seed = {"workspace/pixel.png": base64.b64decode(PNG), **tool_seed()}
+    home, host_workspace, container, launcher = prepare(args, root, seed)
+    host_paths = (home, host_workspace)
     # Only this explicit fixture archive crosses the boundary during startup.
-    archive = root / "guest.tar"
-    blocks = fixture_tar(archive, args.guest, seed, args.guest_runtime)
-    no_host_markers("sent boot archive", archive.read_bytes(), host_paths)
-    container = f"cruise-guest-{root.name}"
-    launcher = launch_script(args, root, archive, blocks, container)
+    no_host_markers("sent boot archive", (root / "guest.tar").read_bytes(), host_paths)
     with ModelServer(calls, container, host_paths) as model:
         status, output = host_turn(args, home, host_workspace, launcher, model)
 
@@ -409,16 +423,10 @@ def timeout_quiescence(args, root):
     The pinned worker promotes the command to its background and answers first,
     so the guest agent must stop the work before the model sees the error.
     """
-    home, host_workspace = root / "home", root / "host-workspace"
-    home.mkdir()
-    host_workspace.mkdir()
+    home, host_workspace, container, launcher = prepare(args, root, {"workspace/seed": b"seed"})
     command = ('sleep 3 & child=$!; printf "%s\\n" "$$" "$child" > timeout-pids; '
                'wait "$child"; printf late > timeout-late')
     calls = [("bash", {"command": command, "timeout": 500, "run_in_background": False})]
-    archive = root / "guest.tar"
-    blocks = fixture_tar(archive, args.guest, {"workspace/seed": b"seed"}, args.guest_runtime)
-    container = f"cruise-guest-{root.name}"
-    launcher = launch_script(args, root, archive, blocks, container)
     with TimeoutServer(calls, container, ()) as model:
         host_turn(args, home, host_workspace, launcher, model)
     _, requests = read_frames(root / "sent")
@@ -429,6 +437,176 @@ def timeout_quiescence(args, root):
     check(model.stopped, "the timed-out Bash call was answered before its guest work stopped")
     check(results and all(frame.get("error") for frame in results),
           "the timed-out Bash call was not answered with an error only")
+
+
+class LostServer(ModelServer):
+    """The guest is gone when the model is asked again, so inspect nothing."""
+
+    def observe(self, index):
+        pass
+
+
+def kill_when_started(container, killed):
+    """Remove the guest once its Bash command runs, as a lost microVM would."""
+    for _ in range(600):
+        code, _ = run([DOCKER, "exec", "--workdir", WORKSPACE, container, "test", "-s", "lost-started"])
+        if code == 0:
+            killed.append(run([DOCKER, "kill", container]))
+            return
+        time.sleep(0.1)
+
+
+def lost_guest(args, root):
+    """A guest that dies during a call is an error, without a replay or a host run."""
+    home, host_workspace, container, launcher = prepare(args, root, {"workspace/seed": b"seed"})
+    # The guest has no such directory, so only a run on the host can leave this.
+    host_effect = shlex.quote(str(host_workspace / "host-fallback"))
+    command = f"echo ran > lost-started; (echo ran > {host_effect}) 2>/dev/null; sleep 60"
+    calls = [("bash", {"command": command, "run_in_background": False})]
+    killed = []
+    with LostServer(calls, container, ()) as model:
+        killer = threading.Thread(target=kill_when_started, args=(container, killed), daemon=True)
+        killer.start()
+        _, output = host_turn(args, home, host_workspace, launcher, model)
+        killer.join(timeout=60)
+    check(killed and killed[0][0] == 0, f"the guest was not killed during its Bash call: {killed}")
+    _, requests = read_frames(root / "sent")
+    check([frame["name"] for frame in requests if frame["type"] == "call"] == ["bash"],
+          "the lost Bash call was not sent exactly once")
+    _, replies = read_frames(root / "received")
+    check(all(frame.get("error") for frame in replies if frame["type"] == "result"),
+          "the lost Bash call was answered with a result")
+    check(not list(host_workspace.iterdir()), "the lost Bash call ran on the host")
+    results = [message["content"] for request in model.requests for message in request["messages"]
+               if message["role"] == "tool"]
+    # The pinned jcode may tell the model about the loss or end the turn with it.
+    check(re.search(r"worker.*(?:failed|disconnect|unavailable)|tool outcome unknown|broken pipe",
+                    json.dumps(results) + output, re.I), f"the lost guest was not reported: {output[:1000]}")
+
+
+def cruise_launch(args, root):
+    """Cruise's own launch of the pinned host, with its tools in a Docker guest.
+
+    The test executable calls `stream_microvm_agent`. It prints FIXTURE_DONE at
+    the start of a line only after the bridge's records matched the SDK's events.
+    """
+    root = root.resolve()
+    binary, test_name = args.launch_test
+    env, repo = probe.setup(root, args.host)
+    probe.commit(env, repo)
+    canary = root / "host-canary.txt"
+    canary.write_text(f"{HOST_ONLY}\neditable\n")
+    canary_bytes = canary.read_bytes()
+    archive = root / "guest.tar"
+    blocks = fixture_tar(archive, args.guest, tool_seed(), args.guest_runtime)
+    launch_log, manifest = root / "launches.jsonl", root / "launch.json"
+    settings = {
+        "binary": str(args.host), "cwd": str(repo), "prompt": probe.REQUEST, "guest_workdir": WORKSPACE,
+        "base_commit": probe.require(["git", "rev-parse", "HEAD"], env=env, cwd=repo).strip(),
+        "branch": "fixture-guest-branch", "env": {}, "mcp_servers": {}, "keep_session_home": True,
+    }
+    task = {"name": "MICROVM_LAUNCH_TODO", "status": "pending", "priority": "medium",
+            "confidence": "verified", "phase": 1, "lane": "microvm-fixture"}
+    # Such a path may be writable in the guest, so these calls may also succeed.
+    canary_calls = [
+        ("write", {"file_path": str(canary), "content": "guest-only\n"}),
+        ("edit", {"file_path": str(canary), "edits": [{"old_string": "editable", "new_string": "edited"}]}),
+        ("apply_patch", {"patch_text": f"*** Begin Patch\n*** Update File: {canary}\n@@\n-editable\n+patched\n"
+                                       "*** End Patch"}),
+    ]
+    calls = [*tools("direct"), probe.batch(tools("batch")), *canary_calls,
+             ("cruise_fixture", {}), ("todo", {"add": [task]}), ("todo", {})]
+    resumed_call = ("bash", {"command": "test ! -e bash-direct && printf 'guest-%s' resumed > resumed && cat resumed",
+                             "run_in_background": False})
+    effects = {}
+    for label in ("direct", "batch"):
+        effects.update({f"bash-{label}": f"guest-bash-{label}", f"write-{label}.txt": f"guest-write-{label}",
+                        f"edit-{label}.txt": f"after-{label}", f"patch-{label}.txt": f"guest-patch-{label}"})
+
+    def launch(name, script, issued, inspect=None, resume=None):
+        """Run one launch in its own container. `issued` calls of `script` are new."""
+        directory = root / name
+        directory.mkdir()
+        container = f"cruise-guest-{name}-{root.name}"
+        launcher = launch_script(args, directory, archive, blocks, container)
+        manifest.write_text(json.dumps({**settings, "worker": shlex.quote(str(launcher)), "resume": resume}))
+        observed, failures = [], []
+
+        def observe():
+            # Every call is answered once the model is asked again after the last one.
+            # A request beside the turn can come sooner, so a failure is not final.
+            if inspect and not observed and len(model.sent_calls) == issued:
+                try:
+                    observed.append(inspect(container))
+                except AssertionError as exc:
+                    failures.append(str(exc))
+
+        model.calls, model.observe = script, observe
+        model.requests.clear()
+        model.sent_calls.clear()
+        try:
+            status, output = run([binary, "--ignored", "--exact", test_name, "--nocapture"], timeout=180, cwd=root,
+                                 env={**env, "MICROVM_TEST_MANIFEST": str(manifest),
+                                      "MICROVM_TEST_LAUNCH_LOG": str(launch_log)})
+        finally:
+            cleanup(container)
+        check(status == 0, f"{name}: the Cruise launch did not run: {output[-2000:]}")
+        check(observed or not inspect, f"{name}: no guest effects were seen: {failures}: {output[-2000:]}")
+        check(len(model.sent_calls) == issued, f"{name}: the model issued {model.sent_calls}: {output[-2000:]}")
+        probe.assert_prompt_reached(model)
+        check(canary.read_bytes() == canary_bytes, f"{name}: a guest tool changed the host canary")
+        check(HOST_ONLY not in json.dumps(model.requests), f"{name}: the host canary reached the model")
+        cwd = Path(probe.read_json_lines(launch_log)[-1]["cwd"])
+        check([entry.name for entry in cwd.iterdir()] == [".git"], f"{name}: tool effect in the SDK directory {cwd}")
+        changes = probe.require(["git", "status", "--porcelain", "--ignored"], env=env, cwd=repo)
+        check(not changes, f"{name}: tool effect in the host repository: {changes}")
+        replies = {message["tool_call_id"]: str(message["content"]) for message in probe.model_messages(model)
+                   if message["role"] == "tool"}
+        return output, observed, replies, directory
+
+    def finished_session(name, output):
+        check(re.search(r"^FIXTURE_DONE", output, re.M), f"{name}: the step did not complete: {output[-2000:]}")
+        sessions = re.findall(r"^FIXTURE_SESSION (\S+)$", output, re.M)
+        check(len(sessions) == 1, f"{name}: expected one session: {sessions}")
+        return sessions[0]
+
+    def worker_calls(directory):
+        _, requests = read_frames(directory / "sent")
+        return sorted(frame["name"] for frame in requests if frame["type"] == "call")
+
+    def resumed_effect(container):
+        code, content = run([DOCKER, "exec", "--workdir", WORKSPACE, container, "cat", "resumed"])
+        check(code == 0, f"could not inspect the resumed guest: {content}")
+        return content
+
+    with probe.microvm_storage(Path(env["JCODE_HOME"])), probe.provider([]) as model:
+        probe.configure_provider(args.host, model, env, repo)
+
+        output, observed, replies, directory = launch("first", calls, len(calls), guest_files)
+        session = finished_session("first", output)
+        check(observed == [effects], f"first: unexpected guest effects: {observed}")
+        routed = [name for name, _ in [*tools("direct"), *tools("batch"), *canary_calls]]
+        check(worker_calls(directory) == sorted(routed), f"first: worker calls {worker_calls(directory)}")
+        check("MICROVM_CRUISE_TOOL_OK" in replies.get(f"call_microvm_{len(calls) - 3}", ""),
+              f"first: the Cruise tool did not run: {replies}")
+        check(task["name"] in replies.get(f"call_microvm_{len(calls) - 1}", ""),
+              f"first: todo did not keep the task: {replies}")
+
+        # The model server counts the tool results that the resumed session repeats.
+        output, observed, replies, directory = launch("resumed", [*calls, resumed_call], 1, resumed_effect, session)
+        check(finished_session("resumed", output) == session, "the second launch did not resume the first session")
+        check(observed == ["guest-resumed"], f"resumed: the call did not run in a new guest: {observed}")
+        check(worker_calls(directory) == ["bash"], f"resumed: worker calls {worker_calls(directory)}")
+        check("guest-resumed" in replies.get(f"call_microvm_{len(calls)}", ""),
+              f"resumed: the model did not get the guest's output: {replies}")
+
+        output, _, replies, directory = launch("forbidden", [("webfetch", {})], 1)
+        reports = [*replies.values(), *re.findall(r"^FIXTURE_ERROR (.+)$", output, re.M)]
+        check(any(re.search(r"\bwebfetch\b", text, re.I) and probe.DENIAL.search(text) for text in reports),
+              f"forbidden: no explicit denial of webfetch: {reports}")
+        # jcode may refuse the tool before it starts a worker.
+        check(not any(frame["type"] == "call" for frame in probe.read_json_lines(directory / "sent")),
+              "forbidden: webfetch reached the worker")
 
 
 def read_frames(path):
@@ -447,8 +625,11 @@ def main():
                         help="feature-on cruise-runtime for this host")
     parser.add_argument("--guest-runtime", type=lambda path: Path(path).resolve(),
                         help="feature-on Linux cruise-runtime for the container")
+    parser.add_argument("--launch-test", nargs=2, metavar=("BINARY", "TEST_NAME"),
+                        help="run only the launch through this test executable's Cruise backend")
     args = parser.parse_args()
     check(bool(args.runtime) == bool(args.guest_runtime), "--runtime and --guest-runtime go together")
+    check(args.runtime or not args.launch_test, "--launch-test needs --runtime and --guest-runtime")
     for runtime in filter(None, (args.runtime, args.guest_runtime)):
         check(runtime.is_file() and os.access(runtime, os.X_OK), f"BLOCKED: no executable cruise-runtime at {runtime}")
     if args.guest_runtime:
@@ -473,7 +654,8 @@ def main():
         proxies = {name: proxy_url for name in ("httpProxy", "httpsProxy", "ftpProxy", "allProxy")}
         proxies["noProxy"] = f"{PROXY_CREDENTIAL}.invalid"
         (args.docker_config / "config.json").write_text(json.dumps({"proxies": {"default": proxies}}))
-        for scenario in (end_to_end, timeout_quiescence) if args.runtime else (end_to_end,):
+        scenarios = (end_to_end, timeout_quiescence, lost_guest) if args.runtime else (end_to_end,)
+        for scenario in (cruise_launch,) if args.launch_test else scenarios:
             name = scenario.__name__
             fixture = root / f"{name}-{root.name}"
             fixture.mkdir()
