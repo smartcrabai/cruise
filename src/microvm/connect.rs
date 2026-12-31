@@ -255,6 +255,8 @@ pub fn probe_identity<'a>(
         let Ok(client) = reqwest::Client::builder()
             .timeout(PROBE_DEADLINE)
             .redirect(reqwest::redirect::Policy::none())
+            // Loopback probes must not leak the token to a proxy.
+            .no_proxy()
             .build()
         else {
             return ProbeOutcome::Unreachable;
