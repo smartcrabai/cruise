@@ -38,6 +38,15 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 pub(super) const CHUNK: usize = 64 * 1024;
 /// The run hook's payload is at most 16,384 bytes.
 const MAX_RUN_PAYLOAD: usize = 16 * 1024;
+/// Where the platform POSTs the `/run` lifecycle hook.
+const RUN_HOOK_PATH: &str = "/aws/lambda-microvms/runtime/v1/run";
+
+/// The body of the `/run` hook. Other fields, such as `microvmId`, are ignored.
+#[derive(serde::Deserialize)]
+struct RunHook {
+    #[serde(rename = "runHookPayload")]
+    run_hook_payload: String,
+}
 
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
@@ -85,7 +94,7 @@ async fn serve(args: &ServeArgs) -> io::Result<()> {
 fn router(state: Arc<Endpoint>) -> Router {
     Router::new()
         .route("/identity", get(identity))
-        .route("/run", post(run_hook))
+        .route(RUN_HOOK_PATH, post(run_hook))
         .route("/tunnel", get(tunnel))
         .layer(DefaultBodyLimit::max(MAX_RUN_PAYLOAD))
         .with_state(state)
@@ -109,16 +118,17 @@ async fn run_hook(State(state): State<Arc<Endpoint>>, body: Bytes) -> StatusCode
     accept_run_hook(&state.nonce, &body)
 }
 
-/// Stores the launch nonce that the `/run` lifecycle hook delivers as its body.
+/// Stores the launch nonce that the `/run` lifecycle hook delivers as
+/// `runHookPayload`.
 ///
-/// DESIGN §10 leaves this delivery unverified on AWS, and this function is the
-/// only place that depends on it. R1 must check three things: the platform
-/// POSTs the hook to `/run` on this port, the body is exactly the nonce sent at
-/// launch, and a resumed VM gets the same body again. A repeat with the same
-/// nonce is accepted; a different one is refused, because the nonce identifies
-/// the launch.
+/// Whether a resumed VM gets the same body again is unverified on AWS. A repeat
+/// with the same nonce is accepted; a different one is refused, because the
+/// nonce identifies the launch.
 fn accept_run_hook(slot: &Mutex<Option<String>>, body: &[u8]) -> StatusCode {
-    let Ok(nonce) = std::str::from_utf8(body) else {
+    let Ok(RunHook {
+        run_hook_payload: nonce,
+    }) = serde_json::from_slice(body)
+    else {
         return StatusCode::BAD_REQUEST;
     };
     if nonce.is_empty() {
@@ -127,7 +137,7 @@ fn accept_run_hook(slot: &Mutex<Option<String>>, body: &[u8]) -> StatusCode {
     let mut stored = slot.lock().unwrap_or_else(PoisonError::into_inner);
     match stored.as_deref() {
         None => {
-            *stored = Some(nonce.to_owned());
+            *stored = Some(nonce.clone());
             StatusCode::OK
         }
         Some(current) if current == nonce => StatusCode::OK,
@@ -321,9 +331,24 @@ mod tests {
     #[test]
     fn the_first_hook_sets_the_nonce_and_a_repeat_must_match_it() {
         let slot = slot();
-        assert_eq!(accept_run_hook(&slot, b"nonce-a"), StatusCode::OK);
-        assert_eq!(accept_run_hook(&slot, b"nonce-a"), StatusCode::OK);
-        assert_eq!(accept_run_hook(&slot, b"nonce-b"), StatusCode::CONFLICT);
+        assert_eq!(
+            accept_run_hook(
+                &slot,
+                br#"{"microvmId":"mvm-1","runHookPayload":"nonce-a"}"#
+            ),
+            StatusCode::OK
+        );
+        assert_eq!(
+            accept_run_hook(
+                &slot,
+                br#"{"microvmId":"mvm-1","runHookPayload":"nonce-a"}"#
+            ),
+            StatusCode::OK
+        );
+        assert_eq!(
+            accept_run_hook(&slot, br#"{"runHookPayload":"nonce-b"}"#),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             slot.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -335,7 +360,10 @@ mod tests {
     #[test]
     fn an_empty_or_non_utf8_hook_is_refused_and_stores_nothing() {
         let slot = slot();
-        assert_eq!(accept_run_hook(&slot, b""), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            accept_run_hook(&slot, br#"{"runHookPayload":""}"#),
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(
             accept_run_hook(&slot, &[0xff, 0xfe]),
             StatusCode::BAD_REQUEST
