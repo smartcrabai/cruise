@@ -10,9 +10,13 @@ use crate::error::CruiseError;
 use crate::error::Result;
 use crate::webui::WebState;
 
-/// Hard deadline between the first signal and process exit. A running VM is
-/// wound down inside it: its tunnel is stopped, and its terminate call is
-/// issued and confirmed. Results are not collected on shutdown.
+/// Hard deadline between the first signal and process exit.
+#[cfg(not(feature = "microvm-experimental"))]
+pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
+/// A running VM is wound down inside the deadline: its tunnel is stopped, and
+/// its terminate call is issued and confirmed. Nothing is collected on shutdown.
+#[cfg(feature = "microvm-experimental")]
 pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(300);
 
 #[cfg(all(test, feature = "microvm-experimental"))]

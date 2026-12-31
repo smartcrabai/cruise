@@ -554,8 +554,12 @@ mod platform {
     #[cfg(not(unix))]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
         let system = system()?;
-        for identity in super::targets(&processes(&system, marker), runtime, known, &HashSet::new())
-        {
+        for identity in super::targets(
+            &processes(&system, marker),
+            runtime,
+            known,
+            &std::collections::HashSet::new(),
+        ) {
             if let Some(process) = system.process(Pid::from_u32(identity.pid))
                 && process.start_time() == identity.start
             {
