@@ -443,6 +443,7 @@ async fn run_plan_prompt_template_with_conversation(
                 isolate: false,
                 inputs: Vec::with_capacity(2),
                 output_file: None,
+                ..Default::default()
             };
             let writes_plan_file = register_plan_tools && !plan_tools_enabled;
             if writes_plan_file {

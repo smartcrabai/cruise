@@ -104,8 +104,13 @@ fn reap_call(_marker: &str) {}
 /// A guest that answers `bash` and `write` tool calls as the exec-worker does:
 /// streamed output chunks, then one result. It runs commands on this host, so
 /// it is a test double for the guest, not for its isolation.
-async fn fake_guest<R, W>(mut input: R, mut output: W, bin_dir: PathBuf, root: Option<PathBuf>)
-where
+async fn fake_guest<R, W>(
+    mut input: R,
+    mut output: W,
+    bin_dir: PathBuf,
+    root: Option<PathBuf>,
+    frames: Frames,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -116,11 +121,28 @@ where
         let length = input.read_u32().await.must("frame length");
         let mut payload = vec![0; usize::try_from(length).must("length fits")];
         input.read_exact(&mut payload).await.must("frame payload");
+        frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(String::from_utf8_lossy(&payload).into_owned());
         if channel != TOOL_CHANNEL {
             continue;
         }
         let request: Value = serde_json::from_slice(&payload).must("tool request");
         let id = request["id"].as_u64().must("request id");
+        if request["type"] == "probe_env" {
+            let info = json!({"os": "linux", "arch": "aarch64", "working_dir": "/workspace"});
+            send_reply(
+                &mut output,
+                json!({"type": "env_info", "id": id, "info": info}),
+            )
+            .await;
+            continue;
+        }
+        if request["type"] == "cancel" {
+            // Like the worker, which drops a cancelled call without an answer.
+            continue;
+        }
         let input_value = &request["input"];
         match request["name"].as_str() {
             Some("bash") => {
@@ -197,6 +219,9 @@ where
     }
 }
 
+/// The payload of every frame the host sent, in order, before any path mapping.
+pub type Frames = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
 /// Opens an in-memory tunnel and starts a fake guest on the far end.
 pub struct DuplexTransport {
     pub bin_dir: PathBuf,
@@ -204,6 +229,7 @@ pub struct DuplexTransport {
     /// `/workspace` is mapped onto it, so a session's guest paths never reach
     /// the host's own repository. `None` keeps paths literal.
     pub root: Option<PathBuf>,
+    pub frames: Frames,
 }
 
 /// Map the guest's `/workspace` prefix onto the host `root`, when there is one.
@@ -243,6 +269,7 @@ impl Transport for DuplexTransport {
                 guest_write,
                 self.bin_dir.clone(),
                 self.root.clone(),
+                self.frames.clone(),
             ));
             Ok(TransportSession {
                 read: Box::new(host_read),

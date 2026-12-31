@@ -34,6 +34,7 @@ use crate::backend::tool::CruiseTool;
 use crate::cancellation::CancellationToken;
 use crate::error::{CruiseError, Result};
 use crate::provider_install::release::JCODE_MIN_VERSION;
+use crate::step_workspace::ToolPlacement;
 
 mod credential_sync;
 pub(crate) use credential_sync::OAuthStore;
@@ -178,6 +179,9 @@ pub(crate) struct SandboxAccess {
     pub(crate) isolate: bool,
     pub(crate) inputs: Vec<PathBuf>,
     pub(crate) output_file: Option<PathBuf>,
+    /// Where the prompt's tools run. Anything but the host needs no sandbox:
+    /// the model then has no tool that acts on this host.
+    pub(crate) tools: ToolPlacement,
 }
 
 /// Cruise's `provider/model[:effort]` syntax, parsed once for each fallback
@@ -217,7 +221,30 @@ pub(crate) fn stream_agent(
     config: JcodeRunnerConfig,
     prompt: String,
 ) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
-    stream_attempt(config, prompt, LaunchMode::Default)
+    // The only place that picks a mode, so no caller can send a guest's prompt
+    // to a model with host tools.
+    let mode = match &config.sandbox_access.tools {
+        ToolPlacement::Host => LaunchMode::Default,
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        ToolPlacement::Guest(guest) => LaunchMode::MicroVm(microvm::Guest::attached(
+            guest
+                .open_prompt()
+                .map_err(crate::executor::PromptAttemptError::Stop)?,
+        )),
+        #[cfg(not(all(unix, feature = "microvm-experimental")))]
+        ToolPlacement::Guest(_) => {
+            return Err(crate::executor::PromptAttemptError::Stop(
+                CruiseError::InvalidStepConfig(
+                    "this build of cruise cannot run a prompt's tools in a microVM".into(),
+                ),
+            ));
+        }
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        ToolPlacement::Nowhere(release) => {
+            LaunchMode::MicroVm(microvm::Guest::without_tools(release.clone()))
+        }
+    };
+    stream_attempt(config, prompt, mode)
 }
 
 enum LaunchMode {
@@ -243,7 +270,11 @@ impl LaunchMode {
 fn stream_attempt(
     mut config: JcodeRunnerConfig,
     prompt: String,
-    mode: LaunchMode,
+    #[cfg_attr(
+        not(all(unix, feature = "microvm-experimental")),
+        expect(unused_mut, reason = "only a MicroVM attempt has something to finish")
+    )]
+    mut mode: LaunchMode,
 ) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
     let (tx, rx) = sync_channel(0);
     let context = crate::telemetry::capture_jcode_context();
@@ -256,42 +287,17 @@ fn stream_attempt(
                 .map_err(|error| error.to_string())
                 .and_then(|prompt| run_attempt(&mut config, &prompt, &tx, &mode)),
         };
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        let result = match &mut mode {
+            LaunchMode::Default => result,
+            LaunchMode::MicroVm(guest) => guest.finish(result, &tx),
+        };
         let terminal = result.unwrap_or_else(StreamChunk::Error);
         let _ = tx.send(terminal);
     }) {
         Ok(_worker) => Ok(rx),
         Err(error) => Err(thread_spawn_attempt_error(&error)),
     }
-}
-
-/// Start an isolated SDK attempt with a pinned host release and a trusted
-/// guest worker command supplied by the internal caller.
-#[cfg(all(unix, feature = "microvm-experimental"))]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "fixtures call the backend directly; hidden admission rejects before SDK or worker startup"
-    )
-)]
-pub(crate) fn stream_microvm_agent(
-    config: JcodeRunnerConfig,
-    prompt: String,
-    worker_command: String,
-    guest_workdir: String,
-    base_commit: String,
-    branch: String,
-) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
-    stream_attempt(
-        config,
-        prompt,
-        LaunchMode::MicroVm(microvm::Guest {
-            worker_command,
-            workdir: guest_workdir,
-            base_commit,
-            branch,
-        }),
-    )
 }
 
 #[cfg(all(test, unix, feature = "microvm-experimental"))]
@@ -411,12 +417,12 @@ fn run_attempt(
                 &mut turn,
             );
             #[cfg(all(unix, feature = "microvm-experimental"))]
-            let result = match (result, &runtime.staged_host) {
-                (Ok(done @ StreamChunk::Done(_)), Some(staged)) => {
-                    microvm::check_tool_calls(config, &turn.tool_calls, &staged.records())
+            let result = match (result, &runtime.staged_host, mode) {
+                (Ok(done @ StreamChunk::Done(_)), Some(staged), LaunchMode::MicroVm(guest)) => {
+                    microvm::check_tool_calls(config, guest, &turn.tool_calls, &staged.records())
                         .map(|()| done)
                 }
-                (result, _) => result,
+                (result, ..) => result,
             };
             if result.is_err() {
                 record_failure(
@@ -713,13 +719,8 @@ fn launch_client(
     }
     let binary = config.binary.clone();
     #[cfg(all(unix, feature = "microvm-experimental"))]
-    let (staged_host, binary) = if matches!(mode, LaunchMode::MicroVm(_)) {
-        let (staged, binary) = microvm::StagedHostRelease::new(
-            binary
-                .as_deref()
-                .ok_or("missing verified MicroVM host jcode path")?,
-            &home.storage_root,
-        )?;
+    let (staged_host, binary) = if let LaunchMode::MicroVm(guest) = mode {
+        let (staged, binary) = microvm::StagedHostRelease::new(&guest.release, &home.storage_root)?;
         // Only the verified private copy may touch the user's credential store.
         credential_sync::refresh_ahead(config, &home.source_home, Some(&binary)).inspect_err(
             |_| record_failure(failure_recorded, "session", "credential_refresh_failed"),
@@ -1361,8 +1362,8 @@ fn run_client_turn(
             continue;
         };
         #[cfg(all(unix, feature = "microvm-experimental"))]
-        if matches!(mode, LaunchMode::MicroVm(_)) {
-            tool_calls.observe(&event, permission_disabled_tools(config.permission))?;
+        if let LaunchMode::MicroVm(guest) = mode {
+            microvm::observe_tool_call(config, guest, tool_calls, &event)?;
         }
         match event {
             ApiEvent::TokenUsage {

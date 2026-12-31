@@ -1063,6 +1063,7 @@ async fn step_loop_iteration(
                     &merged_env,
                     ctx.working_dir,
                     ctx.cancel_token,
+                    &workspace,
                 )
                 .await?
                 .map(|failure| (failure, gate_config.stop_exit_codes.as_deref()));
@@ -1089,7 +1090,9 @@ async fn step_loop_iteration(
                     current_step,
                     attempt,
                     ctx.max_retries.saturating_add(1),
-                    vars.artifacts_root(),
+                    // The guest cannot read a log file on this host.
+                    vars.artifacts_root()
+                        .filter(|_| matches!(workspace, Workspace::Local)),
                 );
                 if self_retry_spent < ctx.max_retries {
                     gate_feedback = Some(feedback);
@@ -1443,6 +1446,7 @@ async fn execute_step_kind_inner(
                     .as_ref()
                     .map(crate::instruction_inbox::Lease::block_text),
                 ctx.ask_handler,
+                workspace,
             ))
             .await;
             finish_instruction_lease(ctx, lease, current_step, &result);
@@ -1852,8 +1856,10 @@ pub(crate) async fn run_prompt_step(
     allow_commit: bool,
     delivered: Option<&str>,
     ask_handler: Option<&Arc<dyn crate::ask_handler::AskHandler>>,
+    workspace: &Workspace,
 ) -> Result<(Option<String>, Option<String>)> {
     let config = compiled.steps.get(timeout_step_name);
+    let tools_on_host = matches!(workspace, Workspace::Local);
     let require_bubblewrap = config.is_some_and(|config| config.require_bubblewrap);
     let advisor = config.is_some_and(|config| config.advisor);
     let (on_step_log, console_output) = match output {
@@ -1861,6 +1867,11 @@ pub(crate) async fn run_prompt_step(
         PromptStepOutput::Redirect(log) => (Some(log), false),
     };
     if advisor {
+        if !tools_on_host {
+            return Err(CruiseError::InvalidStepConfig(format!(
+                "step '{timeout_step_name}': an advisor reviews the host's worktree, which a microVM run does not change"
+            )));
+        }
         let output_file = step.output_file.as_deref().ok_or_else(|| {
             CruiseError::InvalidStepConfig(format!(
                 "step '{timeout_step_name}' with advisor requires output_file"
@@ -1902,12 +1913,19 @@ pub(crate) async fn run_prompt_step(
     } else {
         step.permission.unwrap_or(compiled.permission)
     };
-    let tool_policy = crate::tool_policy::ToolPolicy::for_prompt_step(
+    let mut tool_policy = crate::tool_policy::ToolPolicy::for_prompt_step(
         &compiled.disallowed_tools,
         &step.disallowed_tools,
         allow_commit,
         permission,
     );
+    if !tools_on_host {
+        // The commit guard protects the host's branch. Only the guest's files
+        // come back, so a commit made there changes nothing.
+        tool_policy
+            .shell_rules
+            .retain(|rule| rule.source != crate::tool_policy::RuleSource::AllowCommit);
+    }
     let mcp_servers = if advisor {
         crate::config::McpServers::default()
     } else {
@@ -1950,7 +1968,7 @@ pub(crate) async fn run_prompt_step(
         executor.candidate_object_command_chain(step.model.as_deref(), role_model);
     let computer_use = step.computer_use.unwrap_or(compiled.computer_use);
 
-    let commit_guard = if allow_commit {
+    let commit_guard = if allow_commit || !tools_on_host {
         None
     } else {
         crate::commit_guard::CommitGuard::prepare(working_dir, env)?
@@ -2005,6 +2023,7 @@ pub(crate) async fn run_prompt_step(
                 isolate: false,
                 inputs: Vec::with_capacity(3),
                 output_file: None,
+                tools: workspace.tool_placement(),
             };
             if let Some(plan_path) = vars.named_file(crate::session::PLAN_VAR) {
                 if plan_path.is_file() {
@@ -2028,6 +2047,7 @@ pub(crate) async fn run_prompt_step(
         {
             crate::backend::jcode::SandboxAccess {
                 require_bubblewrap,
+                tools: workspace.tool_placement(),
                 ..Default::default()
             }
         }
@@ -3071,6 +3091,7 @@ steps:
             false,
             None,
             None,
+            &Workspace::Local,
         )
         .await
         .unwrap_or_else(|error| panic!("guarded prompt failed: {error}"));
@@ -3093,6 +3114,7 @@ steps:
             true,
             None,
             None,
+            &Workspace::Local,
         )
         .await
         .unwrap_or_else(|error| panic!("allowed prompt failed: {error}"));

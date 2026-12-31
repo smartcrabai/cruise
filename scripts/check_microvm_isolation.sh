@@ -19,7 +19,7 @@ export XDG_DATA_HOME="$stage/data"
 mkdir -p "$XDG_DATA_HOME"
 
 checks=(feature-off-build feature-off-cli host-fixture ordinary-hooks ordinary-process ordinary-mcp
-        feature-on-build launch conversation sdk-worker formal docker-fixture docker-guest docker-bridge
+        feature-on-build launch conversation prompt-session sdk-worker formal docker-fixture docker-guest docker-bridge
         docker-launch docker-network worker-quiescence docker-egress)
 next_check=0
 
@@ -135,6 +135,8 @@ run_check launch rustup run 1.99.1 cargo test --frozen --all-features --lib \
   backend::jcode::microvm_contract_tests::microvm_ -- --ignored --nocapture
 run_check conversation rustup run 1.99.1 cargo test --frozen --all-features --lib \
   backend::jcode::step_conversation::tests::microvm:: -- --include-ignored --skip attempt_child --nocapture
+run_check prompt-session rustup run 1.99.1 cargo test --frozen --all-features --test microvm_prompt \
+  the_pinned_release_ -- --ignored --nocapture
 run_check sdk-worker rustup run 1.99.1 cargo test --frozen --all-features --test microvm_worker_sdk -- --ignored --nocapture
 run_check formal bash scripts/check_microvm_formal.sh
 run_check docker-fixture docker_fixture

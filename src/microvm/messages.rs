@@ -57,6 +57,23 @@ pub(super) enum Request {
 }
 
 impl Request {
+    pub(super) fn id(&self) -> u64 {
+        match self {
+            Self::Call { id, .. } | Self::Cancel { id } | Self::ProbeEnv { id, .. } => *id,
+        }
+    }
+
+    pub(super) fn set_id(&mut self, new: u64) {
+        match self {
+            Self::Call { id, .. } | Self::Cancel { id } | Self::ProbeEnv { id, .. } => *id = new,
+        }
+    }
+
+    /// Whether this is a tool call that can do more than read files.
+    pub(super) fn may_change_something(&self) -> bool {
+        matches!(self, Self::Call { name, .. } if !matches!(name.as_str(), "read" | "agentgrep"))
+    }
+
     /// Confine the request to the guest, or say why it cannot be sent there.
     pub(super) fn confine(&mut self, guest_dir: &str) -> Result<(), &'static str> {
         match self {
@@ -160,6 +177,27 @@ pub(super) struct EnvInfo {
 }
 
 impl Reply {
+    pub(super) fn id(&self) -> u64 {
+        match self {
+            Self::OutputChunk { id, .. } | Self::Result { id, .. } | Self::EnvInfo { id, .. } => {
+                *id
+            }
+        }
+    }
+
+    pub(super) fn set_id(&mut self, new: u64) {
+        match self {
+            Self::OutputChunk { id, .. } | Self::Result { id, .. } | Self::EnvInfo { id, .. } => {
+                *id = new;
+            }
+        }
+    }
+
+    /// Whether the call is over once this answer arrived.
+    pub(super) fn is_last(&self) -> bool {
+        !matches!(self, Self::OutputChunk { .. })
+    }
+
     /// Parse a guest message. Errors never quote it.
     pub(super) fn parse(payload: &[u8]) -> Result<Self, &'static str> {
         serde_json::from_slice(payload).map_err(|_| "the guest sent an unsupported message")
@@ -269,7 +307,7 @@ fn clean(text: &mut String, limit: usize) {
 
 /// Remove terminal control sequences and every control character except
 /// newline, tab and carriage return.
-pub(super) fn strip_controls(text: &str) -> Cow<'_, str> {
+pub(crate) fn strip_controls(text: &str) -> Cow<'_, str> {
     let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\t' | '\r');
     if text.chars().all(kept) {
         return Cow::Borrowed(text);

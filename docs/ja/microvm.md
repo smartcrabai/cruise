@@ -4,7 +4,9 @@ MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成�
 
 ## 状態
 
-`runner: microvm` は session の command step を MicroVM 内で実行します。run ごとに launch を 1 つ起動し、driver が決着させ、結果は `refs/microvm/<session>/<launch>` として取り込まれます (launch ごとに 1 つの reference。re-run が前回の attempt と衝突しません)。VM で動くのは command step だけです。command step には 1 command あたりの時間上限がなく、終了するか VM の残り寿命が尽きるまで動きます。host に依存する step (prompt step、`when.exists`、after-pr step、`option`、workflow の `env`、`mcp_servers`) は run の開始前に拒否されます。
+`runner: microvm` は session の prompt step と command step を MicroVM 内で実行します。run ごとに launch を 1 つ起動し、driver が決着させ、結果は `refs/microvm/<session>/<launch>` として取り込まれます (launch ごとに 1 つの reference。re-run が前回の attempt と衝突しません)。pull request を作る run は、取り込んだ結果を公開します。host の worktree は最後まで base commit のままです。host に依存する step は run の開始前に[拒否されます](#拒否される-run)。
+
+この経路は、AWS と VM の代役を使って test しています。AWS 上ではまだ動かしていません。
 
 ## 設定
 
@@ -21,15 +23,40 @@ runner は、アプリ設定の最上位で指定します。`microvm` は `micr
 | `network.default_domains` | 組み込みの allow 一覧を適用するかどうか。既定は `true`。 |
 | `network.allow` | 追加の宛先。文字列は読み取り専用の host を指し、`{ host: ..., write: true }` はすべての method を許します。先頭の `*.` は subdomain を含みます。 |
 | `network.max_request_mb` | 1 task の VM から外へ送れる合計 MB。既定は 10。 |
+| `host_jcode` | host にある固定版 jcode v1.11.7 の絶対パス。省略時は `cruise install jcode` が管理する release を使います。 |
 | `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 3600。 |
 | `max_concurrent` | 同時に開いてよい launch 数 (`unknown` を含む)。既定 2。 |
 | `monthly_budget_usd` | host 側の月次費用見積もりの上限 (USD)。AWS 費用の hard cap ではありません。 |
+
+## MicroVM 内の step
+
+**prompt step** は jcode を host で、その tool をすべて VM 内で実行します。jcode は固定版の v1.11.7 に限ります。digest は VM の起動前と jcode の起動ごとに検査し、`PATH` は探しません。`cruise install jcode` は常に最新の release を入れるため、それが新しい version なら v1.11.7 を GitHub release から入手して `microvm.host_jcode` を設定してください。retry と fallback model を含むすべての model attempt が同じ動きをします。VM を通らなかった tool があれば step は失敗します。
+
+- provider の login は host に残ります。認証情報、環境変数、host のパスは VM に送りません。
+- 使える tool は `bash`、`read`、`write`、`edit`、`apply_patch`、`agentgrep`、`batch`、`todo` です。model の `bash` は 1 回あたり最長 10 分で、foreground でだけ動きます。
+- host にある jcode の MCP server、hook、skill は使いません。`AGENTS.md` は base commit のものを使います。
+- `{plan}` は VM 内に置いた plan の複製のパスです。
+- quality gate は VM 内で動きます。
+- VM を変更した可能性がある attempt の後に、同じ prompt を送り直すことはありません。
+
+**command step** に個別の時間上限はありません。終了するか VM の残り寿命が尽きるまで動きます。
+
+最後の run が MicroVM だった session は、`runner: local` に戻した場合も、必ず最初の step からやり直します。
+
+## pull request
+
+run が成功すると、Cruise は取り込んだ結果を push し、draft の pull request を作ります。最後の run が MicroVM だった session では、現在の `runner` の設定に関係なく、WebUI と CLI の `Create PR` も同じ動きをします。結果を host に checkout することはなく、そのために Git の hook、filter、diff driver が動くこともありません。
+
+- commit は利用者の Git identity を使い、run の base commit を親に持ちます。`refs/microvm/<session>/<launch>.pr` として残り、再試行では同じ commit を push します。
+- title と説明は、workflow の model が plan と変更内容から tool なしで書きます。workflow に jcode の model がない場合、固定版がない場合、model が説明を返さない場合は、session の title を使います。
+- `.github/` 以下を変更した run は停止します。何も push しません。その変更は自分で行ってください。
+- 変更がない run は pull request を作りません。
 
 ## operator command
 
 `cruise microvm` で operator command を実行します。`doctor` と `status` は読み取りだけを行います。
 
-- `doctor`: 設定、認証情報、image、権限を読み取りだけで確認します。
+- `doctor`: 設定、host の jcode、認証情報、image、権限を読み取りだけで確認します。
 - `build-image [--append FILE] [--tag TAG]`: 手元の Docker daemon で `linux/arm64` の guest image を build します。既定の tag は `cruise-microvm-guest:latest` です。`--append` は repository の guest image Dockerfile の後ろに指示を追加します。
 - `status`: 記録されているすべての launch と費用見積もり、および record に属さない稼働中の VM を表示します。
 - `reap`: 開いている launch を照合し、ledger が所有する VM や説明できない VM を終了させます。
@@ -41,14 +68,17 @@ runner は、アプリ設定の最上位で指定します。`microvm` は `micr
 
 admission は workspace を作る前に run の形を検査します。対応できない機能はすべて一度に理由付きで挙げます。次を使う run は拒否されます。
 
-- `devin` または `command` backend。model または command が MicroVM の外で動くため。
+- `devin` または `command` backend (step 単位の指定と fallback を含む)。model または command が MicroVM の外で動くため。
 - `current-branch` workspace mode。MicroVM の run は base commit の複製で作業するため。
 - `exec` mode。local worktree を必要とするため。
-- after-pr step または pull request。local worktree と CI の待ちを必要とするため。
+- after-pr step、または既存の pull request を対象とする run。local worktree と CI の待ちを必要とするため。
+- 添付ファイル。host に残るため。
+- Cruise Manager の task。Manager は local worktree を統合し、host 上の model が task の失敗理由を読むため。
 - feature evidence。local worktree を操作するため。
-- workflow の `env`。host の command 環境に届いてしまうため。
+- workflow または prompt step の `env`。host の command 環境に届いてしまうため。
 - workflow の `mcp_servers`。host 上で動くため。
-- prompt step。model が host で動き、そのツールが VM の session を必要とするため。MicroVM で動けるのは command step だけです。
+- `advisor` step と `computer_use`。host 上で動作するため。
+- `disallowed_tools` の shell rule。VM では適用されないため。
 - `when.exists`。host のファイルを読むため。
 - `option` step。host 上の user の選択を待つため。
 
@@ -119,7 +149,5 @@ AWS 上で未検証の未決事項。isolation を主張する前に AWS で必�
 - `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` が image ARN と VM ARN のどちらで認可されるか。policy は image ARN を使っています。
 - run で `NO_INGRESS` の指定が必要か、build が `/aws/lambda-microvms/<image 名>` に書くか。
 - connector operator role の trust policy と IAM action 全体。
-
-operator command は上のものが使えます。MicroVM での task 実行は、session runtime が launch 経路に接続されるまで拒否されます。それまでこの節の手順で task は起動しません。
 
 この変更で行った検査: mock provider に対する `terraform fmt`、`validate`、`test` です (AWS 認証情報なし)。Dockerfile は一度も build していません。AWS へは何も適用していません。

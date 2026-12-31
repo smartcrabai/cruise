@@ -189,6 +189,38 @@ fn no_isolatable_candidate_error() -> CruiseError {
     )
 }
 
+/// Refuse a request that a run without host tools cannot serve, before any
+/// backend starts. Only jcode can send its tools elsewhere; every other backend
+/// would run them on this host.
+fn ensure_leaves_host_alone(req: &PromptRun<'_>, candidates: &ModelCandidates) -> Result<()> {
+    let refuse = |what: &str| {
+        Err(CruiseError::InvalidStepConfig(format!(
+            "{what} cannot be used by a prompt of a microVM run"
+        )))
+    };
+    if candidates
+        .iter()
+        .any(|candidate| candidate.backend != Sdk::Jcode.into())
+    {
+        return refuse("a model that does not run through jcode");
+    }
+    if !req.env.is_empty() {
+        return refuse("a step's or workflow's `env`");
+    }
+    if !req.mcp_servers.is_empty() {
+        return refuse("`mcp_servers`");
+    }
+    if req.computer_use {
+        return refuse("`computer_use`");
+    }
+    if req.resume.is_some() || step_conversation::current().is_some_and(|c| c.is_pending()) {
+        return refuse(
+            "a saved jcode conversation from this host (reset the session to start the step over)",
+        );
+    }
+    Ok(())
+}
+
 /// Under strict isolation keep only candidates Bubblewrap can confine, after
 /// checking the original chain; otherwise return the chain unchanged.
 fn isolatable_candidates(candidates: ModelCandidates, strict: bool) -> Result<ModelCandidates> {
@@ -577,8 +609,10 @@ impl Executor {
     ) -> Result<(PromptOutcome, bool)> {
         const GUARD: &str = "read-only";
 
-        let isolation_requested =
-            sandbox_access.require_bubblewrap || crate::backend::jcode::bubblewrap_requested();
+        let on_host = sandbox_access.tools.on_host();
+        // Bubblewrap confines host tools. Without any there is nothing to confine.
+        let isolation_requested = on_host
+            && (sandbox_access.require_bubblewrap || crate::backend::jcode::bubblewrap_requested());
         let strict_isolation = candidate_object_command && sandbox_access.require_bubblewrap;
         if (isolation_requested || self.is_sdk() || self.uses_candidate_backends(req.model))
             && req
@@ -590,6 +624,10 @@ impl Executor {
 
         if let Some(model) = req.model {
             model.validate("model")?;
+        }
+        if !on_host && !matches!(self, Self::Unsupported { .. }) {
+            let candidates = resolve_candidates(req.model, self.default_backend());
+            ensure_leaves_host_alone(&req, &candidates)?;
         }
         let has_candidate_backends = (self.uses_candidate_backends(req.model)
             || candidate_object_command)
@@ -687,6 +725,7 @@ impl Executor {
         sandbox_access.isolate = isolated_jcode;
 
         let command_prompt = command_alternative.prompt();
+        let guarded_workspace = sandbox_access.tools.workspace();
         let guard_root = (req.permission == crate::config::PermissionMode::ReadOnly).then(|| {
             req.working_dir
                 .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf)
@@ -710,12 +749,17 @@ impl Executor {
             return dispatch.await;
         };
         // Detection only (not a sandbox or rollback).
-        let mut tracker = crate::file_tracker::FileTracker::with_root(root);
-        tracker.take_snapshot(GUARD).map_err(|error| {
+        let mut tracker = crate::file_tracker::FileTracker::with_workspace(root, guarded_workspace);
+        tracker.snapshot_workspace(GUARD).await.map_err(|error| {
             CruiseError::ReadOnlyVerificationFailed(format!("before execution: {error}"))
         })?;
         let result = dispatch.await;
-        if tracker.has_files_changed(GUARD).map_err(|error| {
+        // A cancelled run closes the guest, so its files cannot be read again,
+        // and they are not kept either.
+        if !on_host && matches!(result, Err(CruiseError::Interrupted)) {
+            return result;
+        }
+        if tracker.files_changed_since(GUARD).await.map_err(|error| {
             CruiseError::ReadOnlyVerificationFailed(format!("after execution: {error}"))
         })? {
             return Err(CruiseError::ReadOnlyWorkspaceChanged);
@@ -1282,7 +1326,7 @@ async fn run_with_candidates(
         policy,
         candidates,
         command_prompt,
-        false,
+        (false, true),
         |sdk, model, _| start(sdk, model),
     )
     .await
@@ -1298,7 +1342,7 @@ async fn run_with_candidates_inner(
     policy: Option<Arc<RetryPolicy>>,
     candidates: Option<PreparedCandidates>,
     command_prompt: Option<&str>,
-    strict_isolation: bool,
+    (strict_isolation, on_host): (bool, bool),
     mut start: impl FnMut(
         Sdk,
         Option<&str>,
@@ -1385,6 +1429,14 @@ async fn run_with_candidates_inner(
         }
         attempt_number += 1;
         let backend = engine.backend().clone();
+        // The candidates were checked already. This holds for whatever a
+        // fallback chain adds to them.
+        if !on_host && backend != Sdk::Jcode.into() {
+            return Err(CruiseError::InvalidStepConfig(
+                "a prompt of a microVM run can only fall back to models that run through jcode"
+                    .into(),
+            ));
+        }
         let label = backend.label();
         let model = engine.model().map(str::to_string);
         let attempt = crate::telemetry::Operation::attempt(attempt_number, label, model.as_deref());
@@ -1853,7 +1905,10 @@ async fn run_sdk(
                 .iter()
                 .all(|candidate| candidate.backend == Sdk::Jcode.into())
         });
-    let conversation = step_conversation::current().filter(|_| jcode_only);
+    // A guest's conversation is never saved: `ensure_leaves_host_alone` refused
+    // one that already exists.
+    let on_host = sandbox_access.tools.on_host();
+    let conversation = step_conversation::current().filter(|_| jcode_only && on_host);
     // Boxed: the retry state machine is large and `run_sdk` is nested in many futures.
     Box::pin(run_with_candidates_inner(
         &req,
@@ -1861,7 +1916,7 @@ async fn run_sdk(
         retry::active_policy(),
         candidates,
         command_prompt,
-        strict_isolation,
+        (strict_isolation, on_host),
         |sdk, model_ref, cooldown_model| {
             if sandbox_access.require_bubblewrap
                 && req
@@ -1893,7 +1948,17 @@ async fn run_sdk(
                 model_ref,
                 subagent_model,
                 &sandbox_access,
-                resolve_for_request,
+                |provider, req| {
+                    if on_host {
+                        return resolve_for_request(provider, req);
+                    }
+                    // The placement names the pinned release. Nothing that the
+                    // environment or `PATH` offers may replace it.
+                    Ok(crate::provider_install::Resolved {
+                        program: std::path::PathBuf::new(),
+                        source: crate::provider_install::Source::Override,
+                    })
+                },
             )
             .map_err(PromptAttemptError::Stop)?;
             config.conversation.clone_from(&conversation);
@@ -2782,6 +2847,7 @@ mod tests {
             isolate: true,
             inputs: vec![Path::new("/trusted/input").to_path_buf()],
             output_file: Some(Path::new("/trusted/output").to_path_buf()),
+            ..Default::default()
         };
         let config = super::build_jcode_config_with_access(
             &req,

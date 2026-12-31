@@ -4,7 +4,9 @@ MicroVM isolation is an experimental, unfinished feature behind the `microvm-exp
 
 ## Status
 
-`runner: microvm` runs a session's command steps in a MicroVM. Each run starts one launch, which the driver settles and whose results are imported as `refs/microvm/<session>/<launch>` (one reference per launch, so a re-run never collides with a previous attempt). Only command steps run in the VM. Command steps run without a per-command time limit, so a step runs until it exits or the VM's remaining lifetime ends. Steps that need the host (prompt steps, `when.exists`, after-pr steps, `option`, workflow `env`, `mcp_servers`) are refused before the run starts.
+`runner: microvm` runs a session's prompt and command steps in a MicroVM. Each run starts one launch, which the driver settles and whose results are imported as `refs/microvm/<session>/<launch>` (one reference per launch, so a re-run never collides with a previous attempt). A run that creates a pull request then publishes the imported result. The host's worktree stays at the base commit throughout. Steps that need the host are [refused](#refusals) before the run starts.
+
+This path is tested with a stand-in for AWS and its VM. It has not run on AWS.
 
 ## Configuration
 
@@ -21,15 +23,40 @@ Set the runner at the top level of the app configuration. `microvm` is available
 | `network.default_domains` | Whether the built-in allow list applies. Default `true`. |
 | `network.allow` | Extra destinations. A string names a read-only host, and `{ host: ..., write: true }` allows every method. A leading `*.` covers subdomains. |
 | `network.max_request_mb` | Total megabytes one task may send out of its VMs. Default 10. |
+| `host_jcode` | Absolute path to the pinned jcode v1.11.7 on the host. Without it, the release that `cruise install jcode` manages is used. |
 | `max_duration_secs` | Hard lifetime of one VM, in seconds. Default 3600, maximum 3600. |
 | `max_concurrent` | Open launches, including `unknown` ones, allowed at once. Default 2. |
 | `monthly_budget_usd` | Host-side monthly cost estimate cap in USD. It is not a hard cap on AWS spend. |
+
+## Steps in the MicroVM
+
+**Prompt steps** run jcode on the host, and all of its tools in the VM. jcode must be the pinned v1.11.7 release. Its digest is checked before a VM starts and again for each launch, and `PATH` is not searched. `cruise install jcode` always installs the latest release, so when that is a newer one, download v1.11.7 from its GitHub release and set `microvm.host_jcode`. Every model attempt, including a retry and a fallback model, works this way. A step fails when a tool did not go through the VM.
+
+- The model keeps your provider login on the host. No credential, environment variable or host path is sent to the VM.
+- The available tools are `bash`, `read`, `write`, `edit`, `apply_patch`, `agentgrep`, `batch` and `todo`. One `bash` call of the model runs for at most 10 minutes, in the foreground.
+- jcode's MCP servers, hooks and skills on the host are not used. `AGENTS.md` comes from the base commit.
+- `{plan}` is the path of a copy of the plan in the VM.
+- Quality gates run in the VM.
+- After an attempt that may have changed the VM, the prompt is not sent again.
+
+**Command steps** have no time limit of their own. A step runs until it exits or the VM's remaining lifetime ends.
+
+A session whose last run used a MicroVM always starts again from its first step, also with `runner: local`.
+
+## Pull requests
+
+After a successful run Cruise pushes the imported result and creates a draft pull request. `Create PR` in the WebUI and the CLI does the same for a session whose last run used a MicroVM, whatever `runner` is set to now. The result is never checked out on the host, and no Git hook, filter or diff driver runs for it.
+
+- The commit has your Git identity and the run's base commit as its parent. It is kept as `refs/microvm/<session>/<launch>.pr`, and a retry pushes it again.
+- The workflow's model writes the title and the description from the plan and the changes, without any tools. The session's title is used when the workflow has no jcode model, the pinned release is missing, or the model gives no description.
+- A run that changes anything below `.github/` is stopped. Nothing is pushed. Make such changes yourself.
+- A run without changes creates no pull request.
 
 ## Operator commands
 
 `cruise microvm` runs the operator commands. `doctor` and `status` only read.
 
-- `doctor`: checks the configuration, credentials, image and permissions with reads only.
+- `doctor`: checks the configuration, the host's jcode, credentials, image and permissions with reads only.
 - `build-image [--append FILE] [--tag TAG]`: builds the guest image with the local Docker daemon for `linux/arm64`. The default tag is `cruise-microvm-guest:latest`. `--append` adds Dockerfile instructions after the repository's guest image Dockerfile.
 - `status`: lists every launch on record with its cost estimate, and any live VM that no record claims.
 - `reap`: reconciles open launches, and terminates the VMs the ledger owns or cannot account for.
@@ -41,14 +68,17 @@ Set the runner at the top level of the app configuration. `microvm` is available
 
 Admission checks a run's shape before the workspace exists. Every unsupported feature is listed at once, each with its reason. A run is refused if it uses:
 
-- the `devin` or `command` backend. Their model or command runs outside a MicroVM.
+- the `devin` or `command` backend, also as the backend of one step or as a fallback. Their model or command runs outside a MicroVM.
 - `current-branch` workspace mode. A MicroVM run works on a copy of the base commit.
 - `exec` mode. It needs a local worktree.
-- after-pr steps or pull requests. They need the local worktree and CI waits.
+- after-pr steps or an existing pull request as the target. They need the local worktree and CI waits.
+- attached files. They stay on the host.
+- a Cruise Manager task. Manager integrates the local worktree, and its model on the host reads why a task failed.
 - feature evidence. It drives the local worktree.
-- workflow `env`. It would reach the host's command environment.
+- `env` of the workflow or of a prompt step. It would reach the host's command environment.
 - workflow `mcp_servers`. They run on the host.
-- prompt steps. The model would run on the host, and its tools need the VM's session. Only command steps can run in a MicroVM.
+- `advisor` steps and `computer_use`. They act on the host.
+- shell rules in `disallowed_tools`. The VM does not enforce them.
 - `when.exists`. It reads the host's files.
 - `option` steps. They wait for a choice from a user on the host.
 
@@ -121,7 +151,5 @@ Open items, unverified on AWS. They MUST be checked on AWS before any isolation 
 - Whether the platform delivers the `/run` hook to port 8080 at `/run` with the nonce as its body, as the AWS SDK documents for `run_hook_payload`. The endpoint refuses a different nonce for a VM that already has one.
 - The WebSocket's lifetime, the token's expiry, and whether a session survives them.
 - The connector operator role's trust policy, and the IAM actions as a whole.
-
-The operator commands above exist. Running a task in a MicroVM is refused until the session runtime is connected to the launch path, so nothing in this section starts a task yet.
 
 Checks run for this change: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The endpoint and the host relay were run as the real binaries in a privileged Linux container, with a stand-in for the worker, and the guest's isolation checks passed inside the namespaces. The Dockerfile was never built. Nothing was started on AWS.

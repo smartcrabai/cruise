@@ -1,6 +1,10 @@
 //! Host side of the experimental jcode execution boundary. The worker is an
 //! internal command selected by the caller, never by workflow settings.
+//!
+//! The same private mode also runs a prompt without any tool of jcode's own,
+//! for text that a guest wrote once no guest is left.
 
+use super::StreamChunk;
 use super::{
     JCODE_CHECK_UPDATES_ENV, JCODE_CONFIG_FILE, JCODE_DISABLED_TOOLS_ENV, JCODE_MODEL_ENV,
     JCODE_PROVIDER_ENV, JcodeRunnerConfig, MaterializedExternalCredential, NO_TELEMETRY_ENV,
@@ -10,14 +14,16 @@ use super::{
     sha256_hex, short_home_alias_root, source_app_config_dir,
 };
 use crate::error::{CruiseError, Result};
+use crate::microvm::host_release::HostRelease;
 use crate::microvm::records::RECORDS_ENV;
-use sha2::{Digest, Sha256};
+use crate::step_workspace::{EndAttempt, GuestPrompt};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
-use std::{fs, io, io::Read as _};
+use std::sync::mpsc::SyncSender;
+use std::{fs, io};
 
 mod prompt;
 mod tool_calls;
@@ -90,14 +96,94 @@ const HOOKS: &[&str] = &[
     "JCODE_HOOK_TURN_END",
 ];
 
+/// Every tool of the pinned jcode that this mode ever offers, for a prompt that
+/// may use none of them.
+const NO_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "agentgrep",
+    "batch",
+    "todo",
+];
+
 pub(super) struct Guest {
-    /// The bridge invocation that jcode runs as its worker. It names the guest
-    /// command by a 0600 file (`--command-file`). Transport secrets go in that
-    /// file's `env`, never in argv, the worker environment or a tool error.
+    pub(super) release: HostRelease,
+    /// The bridge invocation that jcode runs as its worker. Nothing secret may
+    /// go into it: it is visible in the process table and in tool errors.
     pub(super) worker_command: String,
     pub(super) workdir: String,
-    pub(super) base_commit: String,
+    /// What the prompt says about the guest's workspace. Without it the model
+    /// gets no tool of jcode's own.
+    pub(super) base: Option<Base>,
+    /// Ends the attempt's work in the guest.
+    pub(super) end: Option<EndAttempt>,
+}
+
+pub(super) struct Base {
+    pub(super) commit: String,
     pub(super) branch: String,
+}
+
+impl Guest {
+    /// Run the tools in a launch's guest.
+    pub(super) fn attached(prompt: GuestPrompt) -> Self {
+        Self {
+            release: prompt.release,
+            worker_command: prompt.worker_command,
+            workdir: prompt.workdir,
+            base: Some(Base {
+                commit: prompt.base_commit,
+                branch: prompt.branch,
+            }),
+            end: Some(prompt.end),
+        }
+    }
+
+    /// Run the model with only the request's own tools. The worker always
+    /// fails, so even a workspace tool that jcode did not refuse could not act.
+    pub(super) fn without_tools(release: HostRelease) -> Self {
+        Self {
+            release,
+            worker_command: "false".into(),
+            workdir: "/nonexistent".into(),
+            base: None,
+            end: None,
+        }
+    }
+
+    fn denied_tools(&self, config: &JcodeRunnerConfig) -> &'static [&'static str] {
+        if self.base.is_some() {
+            permission_disabled_tools(config.permission)
+        } else {
+            NO_TOOLS
+        }
+    }
+
+    /// Finish an attempt with `result`. The original prompt must not be sent
+    /// again after one that may have changed the guest, or whose commands may
+    /// still run there.
+    pub(super) fn finish(
+        &mut self,
+        result: std::result::Result<StreamChunk, String>,
+        tx: &SyncSender<StreamChunk>,
+    ) -> std::result::Result<StreamChunk, String> {
+        let Some(end) = self.end.take() else {
+            return result;
+        };
+        let ended = end();
+        let done = matches!(result, Ok(StreamChunk::Done(_)));
+        if ended.is_err() || (!done && ended == Ok(true)) {
+            let _ = tx.send(StreamChunk::RetryBarrier);
+        }
+        match (result, ended) {
+            (result, Ok(_)) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(message), Err(error)) => Err(format!("{message}; {error}")),
+        }
+    }
 }
 
 pub(super) fn prepare_prompt(
@@ -117,23 +203,21 @@ pub(super) fn prepare_prompt(
             "workflow mcp_servers are not supported in MicroVM mode".into(),
         ));
     }
-    if !permission_disabled_tools(config.permission).contains(&"bash")
-        && !config.tool_policy.shell_rules.is_empty()
-    {
+    if !guest.denied_tools(config).contains(&"bash") && !config.tool_policy.shell_rules.is_empty() {
         return Err(CruiseError::InvalidStepConfig(
             "shell rules are not supported when Bash is enabled in MicroVM mode".into(),
         ));
     }
-    let Some(binary) = config.binary.as_deref().filter(|path| {
-        path.is_absolute()
-            && !guest.worker_command.trim().is_empty()
-            && Path::new(&guest.workdir).is_absolute()
-    }) else {
+    if !guest.release.path().is_absolute()
+        || guest.worker_command.trim().is_empty()
+        || !Path::new(&guest.workdir).is_absolute()
+    {
         return Err(CruiseError::InvalidStepConfig(
             "MicroVM mode requires an absolute path to the pinned host binary, a nonempty worker command, and an absolute guest workdir".into(),
         ));
-    };
-    config.binary = Some(verify_host_release(binary).map_err(CruiseError::Other)?);
+    }
+    let release = guest.release.verify().map_err(CruiseError::Other)?;
+    config.binary = Some(release.path().to_path_buf());
     let repo = config.cwd.as_deref().ok_or_else(|| {
         CruiseError::InvalidStepConfig(
             "MicroVM mode requires a repository working directory".into(),
@@ -142,67 +226,17 @@ pub(super) fn prepare_prompt(
     config.env.clear();
     config.subagent_model = None;
     config.subagent_provider = None;
-    prompt::guest_prompt(
-        repo,
-        &guest.base_commit,
-        &guest.workdir,
-        &guest.branch,
-        prompt,
-    )
-}
-
-fn verify_host_release(binary: &Path) -> std::result::Result<PathBuf, String> {
-    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "jcode-macos-aarch64",
-        ("macos", "x86_64") => "jcode-macos-x86_64",
-        ("linux", "aarch64") => "jcode-linux-aarch64",
-        ("linux", "x86_64") => "jcode-linux-x86_64",
-        _ => return Err("MicroVM mode has no pinned host jcode release for this platform".into()),
+    let Some(base) = &guest.base else {
+        return Ok(prompt.to_owned());
     };
-    let verify = |file: &Path, name: &str| -> std::result::Result<(), String> {
-        let expected = include_str!("../../../tests/fixtures/microvm_isolation/jcode.sha256")
-            .lines()
-            .filter_map(|line| line.split_once("  "))
-            .find_map(|(digest, filename)| (filename == name).then_some(digest))
-            .ok_or_else(|| format!("missing MicroVM host jcode SHA-256 pin for {name}"))?;
-        let digest = (|| -> io::Result<String> {
-            if !fs::metadata(file)?.is_file() {
-                return Err(io::Error::other("not a regular file"));
-            }
-            let mut file = fs::File::open(file)?;
-            let mut hasher = Sha256::new();
-            let mut chunk = [0; 16 * 1024];
-            loop {
-                let read = file.read(&mut chunk)?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..read]);
-            }
-            Ok(crate::http_download::hex_digest(&hasher.finalize()))
-        })()
-        .map_err(|error| format!("cannot verify MicroVM host jcode artifact {name}: {error}"))?;
-        if digest != expected {
-            return Err(format!("MicroVM host jcode SHA-256 mismatch for {name}"));
-        }
-        Ok(())
-    };
-    let binary = fs::canonicalize(binary)
-        .map_err(|error| format!("cannot resolve MicroVM host jcode executable: {error}"))?;
-    verify(&binary, asset)?;
-    if asset == "jcode-linux-x86_64" {
-        let mut companion = binary.as_os_str().to_os_string();
-        companion.push(".bin");
-        verify(Path::new(&companion), "jcode-linux-x86_64.bin")?;
-    }
-    Ok(binary)
+    prompt::guest_prompt(repo, &base.commit, &guest.workdir, &base.branch, prompt)
 }
 
 pub(super) struct StagedHostRelease(PathBuf);
 
 impl StagedHostRelease {
     pub(super) fn new(
-        binary: &Path,
+        release: &HostRelease,
         storage_root: &Path,
     ) -> std::result::Result<(Self, PathBuf), String> {
         // This validated root is outside the repository. The release is a
@@ -213,27 +247,9 @@ impl StagedHostRelease {
             .mode(0o700)
             .create(&stage)
             .map_err(stage_error)?;
-        let release = Self(stage);
-        let name = binary
-            .file_name()
-            .ok_or("missing MicroVM host jcode filename")?;
-        let staged = release.0.join(name);
-        let copy = |source: &Path, destination: &Path| -> io::Result<()> {
-            fs::copy(source, destination)?;
-            fs::set_permissions(destination, fs::Permissions::from_mode(0o700))
-        };
-        copy(binary, &staged).map_err(stage_error)?;
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            let mut companion = name.to_os_string();
-            companion.push(".bin");
-            copy(
-                &binary.with_file_name(&companion),
-                &release.0.join(&companion),
-            )
-            .map_err(stage_error)?;
-        }
-        let staged = verify_host_release(&staged)?;
-        Ok((release, staged))
+        let staged = Self(stage);
+        let binary = release.copy_into(&staged.0)?.path().to_path_buf();
+        Ok((staged, binary))
     }
 
     /// The bridge's records for this attempt, removed with the release.
@@ -246,12 +262,23 @@ impl StagedHostRelease {
 /// reported, and the guest confirmed that all of their processes stopped.
 pub(super) fn check_tool_calls(
     config: &JcodeRunnerConfig,
+    guest: &Guest,
     calls: &ToolCalls,
     records: &Path,
 ) -> std::result::Result<(), String> {
     let records = crate::microvm::records::read(records)
         .map_err(|error| format!("could not read the MicroVM bridge records: {error}"))?;
-    calls.check(&records, permission_disabled_tools(config.permission))
+    calls.check(&records, guest.denied_tools(config))
+}
+
+/// See [`ToolCalls::observe`].
+pub(super) fn observe_tool_call(
+    config: &JcodeRunnerConfig,
+    guest: &Guest,
+    calls: &mut ToolCalls,
+    event: &jcode_sdk::ApiEvent,
+) -> std::result::Result<(), String> {
+    calls.observe(event, guest.denied_tools(config))
 }
 
 impl Drop for StagedHostRelease {
@@ -768,7 +795,7 @@ pub(super) fn launch_environment(
     trusted_sources: &str,
     records: &Path,
 ) -> HashMap<OsString, OsString> {
-    let denied_tools = permission_disabled_tools(config.permission);
+    let denied_tools = guest.denied_tools(config);
     let tools = BASE_TOOLS
         .split(',')
         .chain(config.tools.iter().map(|tool| tool.name.as_str()))
