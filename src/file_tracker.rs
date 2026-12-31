@@ -7,6 +7,7 @@ use std::process::Command;
 use walkdir::WalkDir;
 
 use crate::error::Result;
+use crate::step_workspace::Workspace;
 
 /// Compute the SHA-256 digest of arbitrary bytes.
 pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
@@ -32,6 +33,13 @@ pub struct FileTracker {
 
     /// Per-step snapshots keyed by step name.
     snapshots: HashMap<String, Snapshot>,
+
+    /// Where the evidence is read from.
+    workspace: Workspace,
+
+    /// Guest tree ids keyed by step name. Not persisted with the checkpoint yet.
+    #[cfg(test)]
+    tree_snapshots: HashMap<String, String>,
 }
 
 /// Directories excluded from scanning.
@@ -40,18 +48,77 @@ const EXCLUDED_DIRS: &[&str] = &[".git", "target", "node_modules"];
 impl FileTracker {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            root: PathBuf::from("."),
-            snapshots: HashMap::new(),
-        }
+        Self::with_root(PathBuf::from("."))
     }
 
     #[must_use]
     pub fn with_root(root: PathBuf) -> Self {
+        Self::with_workspace(root, Workspace::Local)
+    }
+
+    #[must_use]
+    pub(crate) fn with_workspace(root: PathBuf, workspace: Workspace) -> Self {
         Self {
             root,
             snapshots: HashMap::new(),
+            workspace,
+            #[cfg(test)]
+            tree_snapshots: HashMap::new(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    /// Snapshot the evidence for `step_name` in the tracker's workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the local scan fails or the guest cannot report its tree.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the guest arm awaits"
+        )
+    )]
+    pub(crate) async fn snapshot_workspace(&mut self, step_name: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Workspace::Guest(guest) = &self.workspace {
+            let guest = guest.clone();
+            let tree = guest.tree_id().await?;
+            self.tree_snapshots.insert(step_name.to_string(), tree);
+            return Ok(());
+        }
+        self.take_snapshot(step_name)
+    }
+
+    /// Whether the evidence in the tracker's workspace changed since
+    /// [`Self::snapshot_workspace`] for `step_name`. `false` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the local scan fails or the guest cannot report its tree.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the guest arm awaits"
+        )
+    )]
+    pub(crate) async fn files_changed_since(&self, step_name: &str) -> Result<bool> {
+        #[cfg(test)]
+        if let Workspace::Guest(guest) = &self.workspace {
+            let Some(before) = self.tree_snapshots.get(step_name) else {
+                return Ok(false);
+            };
+            return Ok(*before != guest.tree_id().await?);
+        }
+        self.has_files_changed(step_name)
     }
 
     /// Capture a snapshot of the root directory and associate it with `step_name`.

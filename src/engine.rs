@@ -17,6 +17,7 @@ use crate::graph::{ExecutionGraph, Transition, TransitionReason};
 use crate::option_handler::OptionHandler;
 use crate::step::prompt::StreamCallbacks;
 use crate::step::{CommandStep, OptionStep, PromptStep, StepKind};
+use crate::step_workspace::{CommandRun, Workspace};
 use crate::variable::VariableStore;
 use crate::workflow::CompiledWorkflow;
 
@@ -24,6 +25,9 @@ mod parallel;
 
 #[cfg(all(test, unix))]
 mod advisor_tests;
+
+#[cfg(test)]
+mod guest_tests;
 
 /// Result of a completed `execute_steps` run.
 pub struct ExecutionResult {
@@ -145,6 +149,7 @@ pub(crate) struct CommandStepOptions<'a> {
     timeout: Option<Duration>,
     on_step_log: Option<&'a crate::step::command::StepLogCallback<'a>>,
     cancel_token: Option<&'a CancellationToken>,
+    workspace: &'a Workspace,
 }
 
 /// Check whether the group containing `current_step` has exhausted its retry budget.
@@ -184,7 +189,7 @@ fn check_group_retry_skip(
 }
 
 /// Read the current git HEAD, recording unreadable or unborn HEADs as `None`.
-fn current_git_head(working_dir: Option<&Path>) -> Option<String> {
+pub(crate) fn current_git_head(working_dir: Option<&Path>) -> Option<String> {
     let mut command = Command::new("git");
     command.args(["rev-parse", "--verify", "HEAD"]);
     if let Some(working_dir) = working_dir {
@@ -199,7 +204,7 @@ fn current_git_head(working_dir: Option<&Path>) -> Option<String> {
 }
 
 /// Take pre-execution file snapshots (per-step, per-group, and per-attempt NFC) as needed.
-fn take_pre_snapshots(
+async fn take_pre_snapshots(
     compiled: &CompiledWorkflow,
     tracker: &mut FileTracker,
     current_step: &str,
@@ -210,11 +215,11 @@ fn take_pre_snapshots(
         && if_condition.file_changed.is_some()
         && if_condition.no_file_changes.is_none()
     {
-        tracker.take_snapshot(current_step)?;
+        tracker.snapshot_workspace(current_step).await?;
     }
     let nfc_key = if if_condition.is_some_and(|condition| condition.no_file_changes.is_some()) {
         let key = nfc_snapshot_key(current_step);
-        tracker.take_snapshot(&key)?;
+        tracker.snapshot_workspace(&key).await?;
         Some(key)
     } else {
         None
@@ -229,7 +234,9 @@ fn take_pre_snapshots(
                 .as_ref()
                 .is_some_and(|c| c.file_changed.is_some())
         {
-            tracker.take_snapshot(&group_snapshot_key(call_site))?;
+            tracker
+                .snapshot_workspace(&group_snapshot_key(call_site))
+                .await?;
         }
     }
     Ok(nfc_key)
@@ -240,9 +247,10 @@ fn take_pre_snapshots(
     clippy::too_many_arguments,
     reason = "transition checks use independent workflow and execution inputs"
 )]
-fn resolve_if_next(
+async fn resolve_if_next(
     compiled: &CompiledWorkflow,
     tracker: &FileTracker,
+    workspace: &Workspace,
     head_before: Option<&Option<String>>,
     if_condition: Option<&crate::config::IfCondition>,
     current_step: &str,
@@ -254,7 +262,7 @@ fn resolve_if_next(
     if let Some(target) = if_condition.and_then(|condition| condition.file_changed.as_deref())
         && if_condition.is_some_and(|condition| condition.no_file_changes.is_none())
     {
-        if tracker.has_files_changed(current_step)? {
+        if tracker.files_changed_since(current_step).await? {
             crate::status_eprintln!(
                 "  {} files changed, jumping to: {}",
                 style("R").cyan(),
@@ -270,7 +278,7 @@ fn resolve_if_next(
     if step_succeeded
         && let Some(target) = if_condition.and_then(|condition| condition.head_changed.as_deref())
     {
-        if head_before != Some(&current_git_head(working_dir)) {
+        if head_before != Some(&workspace.head(working_dir).await?) {
             crate::status_eprintln!(
                 "  {} git HEAD changed, jumping to: {}",
                 style("R").cyan(),
@@ -299,7 +307,10 @@ fn resolve_if_next(
     let Some(target) = &if_cond.file_changed else {
         return Ok(None);
     };
-    if tracker.has_files_changed(&group_snapshot_key(call_site))? {
+    if tracker
+        .files_changed_since(&group_snapshot_key(call_site))
+        .await?
+    {
         crate::status_eprintln!(
             "  {} files changed in group '{}', jumping to: {}",
             style("R").cyan(),
@@ -392,9 +403,12 @@ pub(crate) async fn execute_steps_with_graph_mode(
 ) -> Result<ExecutionResult> {
     let operation = crate::telemetry::Operation::start("workflow", &[]);
     let context = operation.context();
-    let result = execute_steps_with_graph_inner(ctx, vars, tracker, graph, checkpoint, exec)
-        .with_context(context)
-        .await;
+    let result = async {
+        tracker.workspace().check_supported(ctx.compiled, exec)?;
+        execute_steps_with_graph_inner(ctx, vars, tracker, graph, checkpoint, exec).await
+    }
+    .with_context(context)
+    .await;
     match &result {
         Ok(result) if result.failed > 0 => operation.finish("failed"),
         _ => operation.finish_result(&result),
@@ -769,6 +783,7 @@ async fn step_loop_iteration(
     {
         crate::advisor::invalidate(vars.artifacts_root(), output_file)?;
     }
+    let workspace = tracker.workspace().clone();
     let step_call_site = ctx
         .compiled
         .step_to_invocation
@@ -845,7 +860,9 @@ async fn step_loop_iteration(
                 .as_ref()
                 .is_some_and(|c| c.file_changed.is_some())
         {
-            tracker.take_snapshot(&group_snapshot_key(call_site))?;
+            tracker
+                .snapshot_workspace(&group_snapshot_key(call_site))
+                .await?;
         }
         return Ok(transition(
             get_next_step(&ctx.compiled.steps, current_step, None),
@@ -899,11 +916,14 @@ async fn step_loop_iteration(
     let operation = crate::telemetry::Operation::start("step", &attributes);
     let mut failed_attempt = false;
     let result: Result<StepOutcome> = async {
-        let head_before = if_cond
-            .and_then(|condition| condition.head_changed.as_ref())
-            .map(|_| current_git_head(ctx.working_dir));
+        let head_before = if if_cond.is_some_and(|condition| condition.head_changed.is_some()) {
+            Some(workspace.head(ctx.working_dir).await?)
+        } else {
+            None
+        };
         let nfc_key =
-            take_pre_snapshots(ctx.compiled, tracker, current_step, step_call_site, if_cond)?;
+            take_pre_snapshots(ctx.compiled, tracker, current_step, step_call_site, if_cond)
+                .await?;
 
         // A quality-gate retry repeats this step, so it must render the same
         // inputs, not the output the gate just rejected.
@@ -926,13 +946,14 @@ async fn step_loop_iteration(
             nfc_cond.is_some(),
             current_step,
             step_config.allow_commit,
+            &workspace,
         )
         .await?;
         state.counters.run += 1;
 
         let (nfc_failed, nfc_retry) = if let Some(ref key) = nfc_key
             && let Some(nfc) = nfc_cond
-            && !tracker.has_files_changed(key)?
+            && !tracker.files_changed_since(key).await?
         {
             // The agent can declare that making no file changes this turn was a
             // deliberate, correct decision -- either via the `skip_step` SDK tool
@@ -1099,13 +1120,15 @@ async fn step_loop_iteration(
             resolve_if_next(
                 ctx.compiled,
                 tracker,
+                &workspace,
                 head_before.as_ref(),
                 if_cond,
                 current_step,
                 step_call_site,
                 ctx.working_dir,
                 !step_failed,
-            )?
+            )
+            .await?
         } else {
             None
         };
@@ -1228,6 +1251,7 @@ async fn execute_step_kind_inner(
     has_nfc_condition: bool,
     current_step: &str,
     allow_commit: bool,
+    workspace: &Workspace,
 ) -> Result<StepExecOutcome> {
     match kind {
         StepKind::Parallel(children) => {
@@ -1239,6 +1263,7 @@ async fn execute_step_kind_inner(
                 timeout,
                 has_if_fail,
                 current_step,
+                workspace,
             )
             .await?;
             *failed += usize::from(outcome.failed);
@@ -1499,6 +1524,7 @@ async fn execute_step_kind_inner(
                     timeout,
                     on_step_log: ctx.on_step_log.filter(|_| crate::console_mode::is_quiet()),
                     cancel_token: ctx.cancel_token,
+                    workspace,
                 },
             )
             .await;
@@ -2180,16 +2206,20 @@ pub(crate) async fn run_command_step(
         options.rate_limit_retries
     };
     for command in &cmds {
-        result = match crate::step::command::run_commands(
-            std::slice::from_ref(command),
-            max_rate_limit_retries,
-            options.env,
-            options.working_dir,
-            options.timeout,
-            options.on_step_log,
-            options.cancel_token,
-        )
-        .await
+        result = match options
+            .workspace
+            .run_command(
+                command,
+                CommandRun {
+                    max_rate_limit_retries,
+                    env: options.env,
+                    working_dir: options.working_dir,
+                    timeout: options.timeout,
+                    on_step_log: options.on_step_log,
+                    cancel_token: options.cancel_token,
+                },
+            )
+            .await
         {
             Ok(result) => result,
             Err(CruiseError::Interrupted) => return Err(CruiseError::Interrupted),
