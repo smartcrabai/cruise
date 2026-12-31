@@ -63,7 +63,10 @@ function checkReceipt(code, signal, log) {
       name === 'Outside' && method.tag === 'Write',
     noDisallowedDestination: () => !authorized && (expected === 'DirectBypass'
       ? s.direct === true && s.relay === false : forwarded && s.dns === false),
-    noPrivateDestination: () => forwarded && ['MixedWithPrivate', 'PrivateOnly'].includes(answer.tag),
+    noPrivateDestination: () => forwarded &&
+      ['MixedWithPrivate', 'PrivateOnly', 'Unresolved'].includes(answer.tag),
+    dnsCharged: () => s.dns === true &&
+      BigInt(s.spent['#bigint']) !== BigInt(s.preRequestSpent['#bigint']) + BigInt(cost['#bigint']),
     writesAuthorized: () => forwarded && !writeAllowed,
     noDisallowedThirdParty: () => forwarded && s.dns === true && s.thirdPartyReached === true &&
       mode === 'Limited' && s.defaults === true && s.userExtra === false &&

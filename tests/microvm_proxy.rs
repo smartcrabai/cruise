@@ -778,6 +778,22 @@ async fn an_unlisted_name_is_refused_with_its_reason_and_never_looked_up() {
 }
 
 #[tokio::test]
+async fn a_refused_go_checksum_database_route_says_how_to_proceed() {
+    let task = Setup::default().start();
+    let reply = task
+        .plain(get(
+            "http://proxy.golang.org/sumdb/sum.golang.org/supported",
+        ))
+        .await;
+    let reply = some(reply, "checksum database refusal");
+    assert_eq!(reply.status(), 403, "{reply:?}");
+    assert_eq!(reply.headers("x-deny-reason"), ["go_checksum_db"]);
+    let body = String::from_utf8_lossy(&reply.body);
+    assert!(reply.complete && body.contains("go mod tidy"), "{body}");
+    task.assert_unresolved();
+}
+
+#[tokio::test]
 async fn ports_outside_the_policy_are_refused() {
     for case in ["plain", "CONNECT"] {
         let task = Setup::default().start();

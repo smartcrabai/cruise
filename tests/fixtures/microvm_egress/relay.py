@@ -164,14 +164,13 @@ with (
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as output:
             run_driver([
                 "--no-default-domains", "--allow", "nat64-96-public.example",
-            ], output, input=json.dumps({"scheme": "http", "method": "GET",
-                                         "hostname": "nat64-96-public.example",
-                                         "port": 80, "path_and_query": "/read?proof=guest"}) + "\n",
+            ], output, input=json.dumps("GET http://nat64-96-public.example/read?proof=guest HTTP/1.1\r\n"
+                                        "Host: nat64-96-public.example\r\n\r\n") + "\n",
                 text=True, check=True, timeout=10)
             output.seek(0)
             unknown = output.read()
-        check(json.loads(unknown) == {"type": "rejected", "reason": "private_address",
-                                      "hostname": "nat64-96-public.example"}, unknown)
+        reply = json.loads(unknown)
+        check(reply.startswith("HTTP/1.1 403 ") and "\r\nx-deny-reason: private_address\r\n" in reply, reply)
     finally:
         for server in servers:
             server.shutdown()

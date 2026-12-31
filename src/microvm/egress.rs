@@ -6,6 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use url::{Host, Position, Url};
 
 pub(super) const REQUEST_BUDGET: usize = 10_000_000;
+/// The refusal of a Go checksum database route under the default rules.
+pub(super) const GO_CHECKSUM_DB: &str = "go_checksum_db";
 const DEFAULT_HOSTS: &[&str] = &[
     "github.com",
     "codeload.github.com",
@@ -209,7 +211,6 @@ pub(super) struct Checked {
     #[cfg(unix)]
     url: Url,
     port: u16,
-    cost: usize,
 }
 
 struct Grant {
@@ -276,7 +277,8 @@ impl Policy {
         })
     }
 
-    /// Return a checked socket address and charge the admitted request to this task.
+    /// Return a checked socket address. A request that reaches DNS is charged to
+    /// this task, whatever the answer is.
     ///
     /// # Errors
     /// Rejects requests outside the launch policy, protocol limits, or remaining budget,
@@ -342,8 +344,11 @@ impl Policy {
         })
     }
 
-    /// Everything about a request that can be decided without its addresses.
-    pub(super) fn check(&self, request: Request<'_>) -> Result<Checked, Rejection> {
+    /// Everything about a request that can be decided without its addresses, and
+    /// its charge. The charge precedes DNS: the name itself can carry data, so a
+    /// lookup that fails or returns a refused address costs as much as one that
+    /// succeeds.
+    pub(super) fn check(&mut self, request: Request<'_>) -> Result<Checked, Rejection> {
         let Destination {
             name,
             explicitly_named,
@@ -402,7 +407,14 @@ impl Policy {
             && !explicitly_named
             && matches!(name.as_str(), "proxy.golang.org" | "sum.golang.org")
         {
-            let go = normalized_path(path).filter(|path| permits_go_module(&name, path));
+            let go = normalized_path(path);
+            if go
+                .as_deref()
+                .is_some_and(|path| is_go_checksum_db(&name, path))
+            {
+                return Err(deny(GO_CHECKSUM_DB));
+            }
+            let go = go.filter(|path| permits_go_module(&name, path));
             Some(go.ok_or_else(|| deny("relay_path"))?)
         } else {
             None
@@ -413,31 +425,26 @@ impl Policy {
         // The HTTP client adds Host from this exact authority, not the guest's headers.
         let host_header = "host: \r\n".len() + url[Position::BeforeHost..Position::AfterPort].len();
         let cost = header_and_body.saturating_add(url.as_str().len() + host_header);
-        if cost > self.remaining {
-            return Err(deny("request_budget"));
-        }
+        self.remaining = self
+            .remaining
+            .checked_sub(cost)
+            .ok_or_else(|| deny("request_budget"))?;
         Ok(Checked {
             name,
             #[cfg(unix)]
             url,
             port: request.port,
-            cost,
         })
     }
 
-    /// Check the only DNS answers this request may use, and charge it.
+    /// Check the only DNS answers this request may use.
     pub(super) fn admit(
-        &mut self,
+        &self,
         checked: Checked,
         host_networks: &[(IpAddr, u8)],
         answers: &[IpAddr],
     ) -> Result<Target, Rejection> {
         let deny = |reason| reject(reason, Some(&checked.name));
-        // Another request may have been charged since this one was checked.
-        let remaining = self
-            .remaining
-            .checked_sub(checked.cost)
-            .ok_or_else(|| deny("request_budget"))?;
         let first = *answers.first().ok_or_else(|| deny("not_allowed"))?;
         let translation = self.translation.as_deref();
         if answers
@@ -446,7 +453,6 @@ impl Policy {
         {
             return Err(deny("private_address"));
         }
-        self.remaining = remaining;
         Ok(Target {
             #[cfg(unix)]
             url: checked.url,
@@ -595,6 +601,20 @@ fn normalized_path(path: &str) -> Option<String> {
         path.push('/');
     }
     Some(path)
+}
+
+/// The checksum database's own routes, which name no module. Module lookups are
+/// judged like any other module route.
+fn is_go_checksum_db(name: &str, path: &str) -> bool {
+    let path = if name == "proxy.golang.org" {
+        let Some(path) = path.strip_prefix("/sumdb/sum.golang.org") else {
+            return false;
+        };
+        path
+    } else {
+        path
+    };
+    matches!(path, "/supported" | "/latest") || path.starts_with("/tile/")
 }
 
 fn permits_go_module(name: &str, path: &str) -> bool {

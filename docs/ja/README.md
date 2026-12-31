@@ -25,6 +25,7 @@ Cruise は宣言型ワークフローに沿って計画 → 承認 → テスト
 - [ワークフロー例](workflow-examples.md) — 全開発フローとシンプルな自動 commit フロー。
 - [GitHub Actions](github-actions.md) — Action のセットアップ、コマンド、provider、セキュリティ、トラブルシューティング。
 - [Telemetry](telemetry.md) — OpenTelemetry の設定、export 内容、プライバシー上の注意。
+- [MicroVM 隔離 (experimental)](microvm.md) — 実験的な隔離モードの通信規則。
 
 <a id="development-build"></a>
 

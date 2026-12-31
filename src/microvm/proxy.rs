@@ -6,7 +6,8 @@
 //! redirect.
 
 use super::egress::{
-    Policy, REQUEST_BUDGET, Rejection, Request, Target, lock, normalize_name, reject,
+    GO_CHECKSUM_DB, Policy, REQUEST_BUDGET, Rejection, Request, Target, lock, normalize_name,
+    reject,
 };
 use super::http1::{Body, connection_has, number, read_head};
 use super::relay::{MAX_RESPONSE, host_networks, lookup, reserved_header};
@@ -38,6 +39,10 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, crypto};
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector, server::TlsStream};
 use url::Position;
 
+/// What the guest's program and the host's user are told about `GO_CHECKSUM_DB`.
+pub(super) const GO_CHECKSUM_DB_HELP: &str = "cruise: the default microVM egress rules do not \
+allow the Go checksum database, so go.sum must already list every module that is downloaded. \
+Run `go mod tidy` outside the microVM and commit go.sum.\n";
 /// Time for one whole request to arrive, including the wait for its start.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 /// Time to reach an upstream, and then again until its response head is there.
@@ -271,11 +276,6 @@ impl Relay {
         &self.authority.certificate_pem
     }
 
-    /// The policy with this task's budget, for the task's other relay channel.
-    pub(super) fn policy(&self) -> Arc<Mutex<Policy>> {
-        self.policy.clone()
-    }
-
     /// Serve one guest proxy connection until it ends.
     pub fn serve(&self, guest: Box<dyn ByteStream>) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
@@ -332,6 +332,7 @@ impl Relay {
         guest: &mut (impl AsyncBufRead + AsyncWrite + Send + Unpin),
         tunnel: Option<&Origin>,
     ) -> io::Result<Next> {
+        let mut body = "";
         let head = match self.answer(guest, tunnel).await {
             Ok(next) => return Ok(next),
             Err(Failure::Lost(error)) => return Err(error),
@@ -343,10 +344,21 @@ impl Relay {
                     .or_else(|| tunnel.map(|origin| origin.name.clone()));
                 let reason = rejection.reason;
                 (self.record)(rejection);
+                if reason == GO_CHECKSUM_DB {
+                    // Go prints a plain text error body to its user.
+                    body = GO_CHECKSUM_DB_HELP;
+                }
                 format!("HTTP/1.1 403 Forbidden\r\nx-deny-reason: {reason}\r\n")
             }
         };
-        let reply = format!("{head}content-length: 0\r\nconnection: close\r\n\r\n");
+        let kind = if body.is_empty() {
+            ""
+        } else {
+            "content-type: text/plain; charset=utf-8\r\n"
+        };
+        let length = body.len();
+        let reply =
+            format!("{head}{kind}content-length: {length}\r\nconnection: close\r\n\r\n{body}");
         tell(guest, reply.as_bytes()).await?;
         Ok(Next::Close)
     }

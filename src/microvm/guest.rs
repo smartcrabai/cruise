@@ -6,22 +6,19 @@
 //! the loopback address.
 
 use super::streams::Streams;
-use super::tunnel::{
-    Channel, Frame, MAX_RELAY_FRAME, read_frames, read_line, read_lines, write_frames,
-};
+use super::tunnel::{Channel, Frame, read_frames, read_lines, write_frames};
 use crate::backend::jcode::reap;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use tokio::io::{AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
 const QUEUE: usize = 16;
@@ -52,10 +49,6 @@ pub struct GuestArgs {
     /// Workspace directory inside the guest.
     #[arg(long)]
     workdir: PathBuf,
-    /// Unix socket for the host's egress relay: one JSON request and one JSON
-    /// reply per line.
-    #[arg(long)]
-    relay_socket: Option<PathBuf>,
 }
 
 /// Serve the bridge on stdin and stdout until it disconnects. Returns the exit
@@ -99,16 +92,7 @@ async fn serve(args: &GuestArgs) -> io::Result<()> {
     let pid = worker
         .id()
         .ok_or_else(|| io::Error::other("the jcode worker already exited"))?;
-    let result = exchange(
-        args,
-        &mut worker,
-        pid,
-        from_host,
-        to_host,
-        outgoing,
-        streams,
-    )
-    .await;
+    let result = exchange(&mut worker, pid, from_host, to_host, outgoing, streams).await;
     // Whatever ended the exchange, leave nothing running.
     let stopped = stop_work(pid, false).await;
     result.and(stopped)
@@ -258,7 +242,6 @@ struct Head {
 }
 
 async fn exchange(
-    args: &GuestArgs,
     worker: &mut Child,
     pid: u32,
     mut from_host: mpsc::Receiver<io::Result<Frame>>,
@@ -284,12 +267,6 @@ async fn exchange(
     });
     let (replies, mut from_worker) = mpsc::channel(1);
     tokio::spawn(read_lines(BufReader::new(worker_stdout), replies));
-    let relay = args
-        .relay_socket
-        .as_deref()
-        .map(|path| start_relay(path, to_host.clone()))
-        .transpose()?;
-
     // Requests the worker may still be working on.
     let mut open = HashSet::new();
     // The worker drops a cancelled call, but cannot stop processes the command
@@ -314,14 +291,6 @@ async fn exchange(
                         .send(payload)
                         .await
                         .map_err(|_| io::Error::other("the jcode worker stopped"))?;
-                }
-                Some(Frame { channel: Channel::Relay, payload }) => {
-                    if let Some(relay) = &relay {
-                        relay
-                            .send(payload)
-                            .await
-                            .map_err(|_| io::Error::other("the relay socket stopped"))?;
-                    }
                 }
                 Some(Frame { channel: Channel::Proxy, payload }) => {
                     streams.receive_from_host(&payload)?;
@@ -371,53 +340,4 @@ async fn send(to_host: &mpsc::Sender<Frame>, payload: Vec<u8>) -> io::Result<()>
         })
         .await
         .map_err(|_| io::Error::other("the bridge connection was lost"))
-}
-
-/// Offer the relay channel to guest programs. Returns where its replies go.
-fn start_relay(path: &Path, to_host: mpsc::Sender<Frame>) -> io::Result<mpsc::Sender<Vec<u8>>> {
-    let listener = UnixListener::bind(path)?;
-    let (replies, chunks) = mpsc::channel(QUEUE);
-    let chunks = Arc::new(Mutex::new(chunks));
-    tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            tokio::spawn(serve_relay_client(client, to_host.clone(), chunks.clone()));
-        }
-    });
-    Ok(replies)
-}
-
-async fn serve_relay_client(
-    client: UnixStream,
-    to_host: mpsc::Sender<Frame>,
-    replies: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
-) {
-    let (input, mut output) = client.into_split();
-    let mut input = BufReader::new(input);
-    // The relay counts the newline and stops for everyone on a longer request.
-    while let Ok(Some(mut request)) = read_line(&mut input, super::relay::MAX_FRAME - 1).await {
-        request.push(b'\n');
-        // The relay answers in order, so one exchange at a time. Its reply is
-        // read to the end before anything is written to a client that may stall.
-        let mut replies = replies.lock().await;
-        for chunk in request.chunks(MAX_RELAY_FRAME) {
-            let frame = Frame {
-                channel: Channel::Relay,
-                payload: chunk.to_vec(),
-            };
-            if to_host.send(frame).await.is_err() {
-                return;
-            }
-        }
-        let mut reply = Vec::new();
-        while !reply.ends_with(b"\n") {
-            let Some(chunk) = replies.recv().await else {
-                return;
-            };
-            reply.extend(chunk);
-        }
-        drop(replies);
-        if output.write_all(&reply).await.is_err() {
-            return;
-        }
-    }
 }

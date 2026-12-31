@@ -66,6 +66,52 @@ fn no_dns(policy: &mut Policy, request: Request<'_>) -> Result<SocketAddr, Rejec
     })
 }
 
+/// The name itself can carry data, so a lookup is charged whatever it answers.
+#[test]
+fn a_refused_or_missing_answer_still_spends_the_budget() {
+    // A little over half of the budget, so a second request cannot fit.
+    let padding = "x".repeat(5_100_000);
+    let headers = [("x-pad", padding.as_str())];
+    let request = || Request {
+        headers: &headers,
+        ..get("pypi.org")
+    };
+    for (answers, reason) in [
+        (Vec::new(), "not_allowed"),
+        (vec![IpAddr::from([10, 0, 0, 1])], "private_address"),
+    ] {
+        let mut policy = policy(None, true, &[]);
+        let first = policy.decide(request(), &[], |_| answers);
+        rejected(first, reason, "first lookup");
+        rejected(no_dns(&mut policy, request()), "request_budget", reason);
+    }
+}
+
+/// The checksum database gets its own reason, so the user can be told why.
+#[test]
+fn go_checksum_database_routes_are_refused_by_name_under_the_default_rules() {
+    for (host, path) in [
+        ("proxy.golang.org", "/sumdb/sum.golang.org/supported"),
+        ("proxy.golang.org", "/sumdb/sum.golang.org/latest"),
+        ("proxy.golang.org", "/sumdb/sum.golang.org/tile/8/0/001"),
+        ("sum.golang.org", "/latest"),
+        ("sum.golang.org", "/tile/8/0/001"),
+    ] {
+        let request = Request {
+            path_and_query: path,
+            ..get(host)
+        };
+        let mut default = policy(None, true, &[]);
+        rejected(no_dns(&mut default, request), "go_checksum_db", path);
+    }
+    let request = Request {
+        path_and_query: "/latest",
+        ..get("sum.golang.org")
+    };
+    let mut explicit = policy(None, true, &[("sum.golang.org", false)]);
+    assert!(decide(&mut explicit, request).is_ok());
+}
+
 #[test]
 fn omitted_mode_uses_the_exact_read_only_default_catalog() {
     let mut policy = policy(None, true, &[]);

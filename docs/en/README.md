@@ -27,6 +27,7 @@ All locale editions use the same topic filenames. Keep guide changes synchronize
 - [Workflow examples](workflow-examples.md) — complete development flow and simple automatic commit flow.
 - [GitHub Actions](github-actions.md) — Action setup, commands, providers, security, and troubleshooting.
 - [Telemetry](telemetry.md) — OpenTelemetry configuration, exported data, and privacy notes.
+- [MicroVM isolation (experimental)](microvm.md) — network rules of the experimental isolated mode.
 
 <a id="development-build"></a>
 ## Development build
