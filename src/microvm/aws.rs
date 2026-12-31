@@ -27,7 +27,7 @@ use aws_sdk_lambdamicrovms::{
     config::{Builder as ClientConfigBuilder, retry::RetryConfig, timeout::TimeoutConfig},
     error::SdkError,
     operation::{get_microvm::GetMicrovmError, run_microvm::RunMicrovmError},
-    types::{IdlePolicy, MicrovmState},
+    types::{IdlePolicy, MicrovmState, PortSpecification},
 };
 use futures::future::BoxFuture;
 use std::sync::Arc;
@@ -130,6 +130,9 @@ async fn endpoint_and_token(
     let minted = client
         .create_microvm_auth_token()
         .microvm_identifier(vm_id)
+        // `allowedPorts` is required by the API. Scope the token to the
+        // endpoint's port alone: the guest serves only 8080.
+        .allowed_ports(PortSpecification::Port(8080))
         .expiration_in_minutes(minutes)
         .send()
         .await
