@@ -1652,6 +1652,40 @@ fn private_daemon_without_registry_is_stopped_by_its_socket_identity() {
     );
 }
 #[test]
+fn private_daemon_is_stopped_under_a_pinned_release_filename() {
+    use std::os::unix::process::CommandExt as _;
+
+    for release in [
+        "jcode-macos-aarch64",
+        "jcode-macos-x86_64",
+        "jcode-linux-aarch64",
+        "jcode-linux-x86_64",
+        "jcode-linux-x86_64.bin",
+    ] {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let socket = temp.path().join("run/jcode.sock");
+        fs::create_dir_all(socket.parent().unwrap_or_else(|| panic!("socket parent")))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .arg0(format!("{release} --socket {} serve", socket.display()));
+        let mut daemon = command.spawn().unwrap_or_else(|error| panic!("{error}"));
+
+        let cleanup = stop_private_daemons(std::slice::from_ref(&socket));
+        let stopped = daemon
+            .try_wait()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .is_some();
+        if !stopped {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        cleanup.unwrap_or_else(|error| panic!("{error}"));
+        assert!(stopped, "the {release} daemon should be recognized");
+    }
+}
+#[test]
 fn relative_jcode_home_is_resolved_against_the_run_working_directory() {
     let _process_lock = crate::test_support::lock_process();
     let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));

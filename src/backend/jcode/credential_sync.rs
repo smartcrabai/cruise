@@ -12,7 +12,7 @@
 //! rotation a private runtime performed anyway.
 
 use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +119,7 @@ impl OAuthStore {
 pub(super) fn refresh_ahead(
     config: &JcodeRunnerConfig,
     source_home: &Path,
+    binary: Option<&Path>,
 ) -> std::result::Result<(), String> {
     let Some(store) = config
         .provider
@@ -140,7 +141,7 @@ pub(super) fn refresh_ahead(
         return Ok(());
     }
     let provider = store.login_provider();
-    let detail = match run_auth_test(config, source_home, store) {
+    let detail = match run_auth_test(config, source_home, store, binary) {
         Ok(None) => return Ok(()),
         Ok(Some(detail)) => detail,
         // jcode never reported a refresh outcome; let the runtime try instead.
@@ -186,15 +187,13 @@ fn run_auth_test(
     config: &JcodeRunnerConfig,
     source_home: &Path,
     store: OAuthStore,
+    binary: Option<&Path>,
 ) -> std::result::Result<Option<String>, String> {
     let cwd = config.cwd.as_deref().unwrap_or(source_home);
     crate::trust::check_with(Some(cwd), config.trust_workspace)
         .map_err(|error| error.to_string())?;
-    let binary = config
-        .binary
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("jcode"));
-    let mut command = Command::new(&binary);
+    let binary = binary.unwrap_or_else(|| Path::new("jcode"));
+    let mut command = Command::new(binary);
     command
         .args([
             "auth-test",

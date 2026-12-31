@@ -1308,6 +1308,32 @@ async fn limited_mode_removes_guest_cookies_and_basic_credentials() {
 }
 
 #[tokio::test]
+async fn limited_mode_removes_method_override_headers() {
+    let overrides = "X-HTTP-Method-Override: PUT\r\nX-HTTP-Method: DELETE\r\nx-method-override: PATCH\r\nX-Kept: kept\r\n\r\n";
+    let task = Setup::default().start();
+    let reply = task
+        .plain(format!(
+            "GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n{overrides}"
+        ))
+        .await;
+    assert_eq!(some(reply, "response").status(), 200);
+    let requests = task.requests();
+    assert_eq!(requests.len(), 1);
+    for name in [
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+    ] {
+        assert!(
+            requests[0].headers(name).is_empty(),
+            "{name}: {:?}",
+            requests[0]
+        );
+    }
+    assert_eq!(requests[0].headers("x-kept"), ["kept"]);
+}
+
+#[tokio::test]
 async fn proxy_credentials_never_go_upstream() {
     let task = Setup::default().start();
     task.plain(format!(
