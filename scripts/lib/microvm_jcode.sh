@@ -14,10 +14,16 @@ require_commands() {
 
 verify() {
   local name=$1 dir=$2
-  local pin
+  local pin list status=0
   pin=$(awk -v name="$name" '$2 == name { print }' "$pins")
   [[ -n "$pin" ]] || { echo "Missing SHA-256 pin for $name" >&2; return 1; }
-  (cd "$dir" && printf '%s\n' "$pin" | shasum -a 256 -c -)
+  # A file, not a pipe: a checker that exits before reading would make the
+  # writer fail with SIGPIPE, which pipefail reports as a failed check.
+  list=$(mktemp "$dir/pin.XXXXXX") || return
+  printf '%s\n' "$pin" > "$list"
+  (cd "$dir" && shasum -a 256 -c "${list##*/}") || status=$?
+  rm -f -- "$list"
+  return "$status"
 }
 
 install_fixture() {

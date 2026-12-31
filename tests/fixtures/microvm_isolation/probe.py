@@ -303,7 +303,7 @@ def write_command_file(path, command):
         path.unlink()
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as file:
-        json.dump(list(command), file)
+        json.dump({"argv": list(command), "env": {}}, file)
     return path
 
 

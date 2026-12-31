@@ -69,7 +69,8 @@ fn write_command_file(path: &std::path::Path, command: &[OsString]) {
         .create_new(true)
         .mode(0o600)
         .open(path));
-    ok(file.write_all(&ok(serde_json::to_vec(&arguments))));
+    let command = json!({ "argv": arguments, "env": {} });
+    ok(file.write_all(&ok(serde_json::to_vec(&command))));
 }
 
 struct Fixture {

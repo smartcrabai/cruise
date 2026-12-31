@@ -14,8 +14,7 @@ use super::relay;
 use super::streams::Streams;
 use super::tunnel::{Channel, Frame, HEARTBEAT_INTERVAL, read_frames, read_lines, write_frames};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -57,11 +56,22 @@ pub struct BridgeArgs {
     workdir: String,
     #[command(flatten)]
     relay: relay::Args,
-    /// JSON array of strings naming the host command whose stdin and stdout
-    /// reach the guest agent. The bridge deletes the file once it has read it.
-    /// Arguments stay out of argv, where other local users could read them.
+    /// JSON object `{"argv": [...], "env": {...}}` naming the host command whose
+    /// stdin and stdout reach the guest agent. Secrets belong in `env` only:
+    /// `argv` is visible to other local users in the process table. The bridge
+    /// deletes the file once it has read it.
     #[arg(long)]
     command_file: PathBuf,
+}
+
+/// The guest command as the launcher writes it. Its `env` reaches the transport
+/// child; its `argv` must hold no secret.
+#[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct GuestCommand {
+    argv: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 /// Serve jcode on stdin and stdout until it disconnects. Returns the exit code.
@@ -148,7 +158,7 @@ async fn serve(
 
 /// Reads the guest command, then deletes the file that held it. Only this user
 /// may own it, and no error repeats its contents.
-fn take_guest_command(path: &Path) -> io::Result<Vec<OsString>> {
+fn take_guest_command(path: &Path) -> io::Result<GuestCommand> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -170,12 +180,12 @@ fn take_guest_command(path: &Path) -> io::Result<Vec<OsString>> {
     if text.len() as u64 > MAX_COMMAND_FILE {
         return Err(io::Error::other("the guest command file is too large"));
     }
-    let command: Vec<String> = serde_json::from_slice(&text)
-        .map_err(|_| io::Error::other("the guest command file is not a JSON array of strings"))?;
-    if command.is_empty() {
+    let command: GuestCommand = serde_json::from_slice(&text)
+        .map_err(|_| io::Error::other("the guest command file is not a valid command object"))?;
+    if command.argv.is_empty() {
         return Err(io::Error::other("the guest command file names no program"));
     }
-    Ok(command.into_iter().map(OsString::from).collect())
+    Ok(command)
 }
 
 /// The host's liveness signal. The guest agent stops its work when it misses
@@ -194,15 +204,18 @@ async fn send_heartbeats(to_guest: mpsc::Sender<Frame>) {
     }
 }
 
-/// The command crosses the boundary, so it gets none of the host's environment.
-fn start_guest(command: &[OsString]) -> io::Result<Child> {
+/// The command crosses the boundary, so it gets none of the host's environment,
+/// only the file's `env`.
+fn start_guest(command: &GuestCommand) -> io::Result<Child> {
     let (program, arguments) = command
+        .argv
         .split_first()
         .ok_or_else(|| io::Error::other("missing guest command"))?;
     Command::new(program)
         .args(arguments)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .envs(&command.env)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
