@@ -194,7 +194,10 @@ async fn session(socket: WebSocket, launch: &GuestLaunch) -> io::Result<()> {
         // The host cannot see the VM's logs; without the guest's own error the
         // close is undiagnosable. Close reasons are at most 123 bytes.
         let detail = guest_stderr.await.unwrap_or_default();
-        (1011, format!("guest failed: {}", &detail[..detail.len().min(100)]))
+        (
+            1011,
+            format!("guest failed: {}", &detail[..detail.len().min(100)]),
+        )
     };
     // When the host closed first, the socket refuses this send, and the close
     // reply it already queued is what `close` then flushes.
