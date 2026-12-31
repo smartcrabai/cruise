@@ -15,7 +15,7 @@ use super::streams::Streams;
 use super::tunnel::{Channel, Frame, HEARTBEAT_INTERVAL, read_frames, read_lines, write_frames};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -59,7 +59,8 @@ pub struct BridgeArgs {
     /// JSON object `{"argv": [...], "env": {...}}` naming the host command whose
     /// stdin and stdout reach the guest agent. Secrets belong in `env` only:
     /// `argv` is visible to other local users in the process table. The bridge
-    /// deletes the file once it has read it.
+    /// only reads the file: the launcher owns it and removes it when the attempt
+    /// ends, so every launch of the same worker command can read it again.
     #[arg(long)]
     command_file: PathBuf,
 }
@@ -156,8 +157,8 @@ async fn serve(
     }
 }
 
-/// Reads the guest command, then deletes the file that held it. Only this user
-/// may own it, and no error repeats its contents.
+/// Reads the guest command. Only this user may own the file, and no error
+/// repeats its contents.
 fn take_guest_command(path: &Path) -> io::Result<GuestCommand> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -175,8 +176,6 @@ fn take_guest_command(path: &Path) -> io::Result<GuestCommand> {
         .take(MAX_COMMAND_FILE + 1)
         .read_to_end(&mut text)?;
     drop(file);
-    // Failing to delete it fails the bridge, so the arguments never outlive it.
-    std::fs::remove_file(path)?;
     if text.len() as u64 > MAX_COMMAND_FILE {
         return Err(io::Error::other("the guest command file is too large"));
     }
@@ -243,7 +242,13 @@ async fn show_diagnostics(mut stderr: impl AsyncRead + Unpin) {
     let mut bounded = (&mut stderr).take(MAX_DIAGNOSTICS);
     if bounded.read_to_end(&mut text).await.is_ok() && !text.is_empty() {
         let text = String::from_utf8_lossy(&text);
-        eprintln!("cruise: guest: {}", strip_controls(&text).trim_end());
+        // Diagnostics are best effort: jcode may not keep this stderr open, and
+        // a failed write must not end the bridge and the turn with it.
+        let _ = writeln!(
+            io::stderr(),
+            "cruise: guest: {}",
+            strip_controls(&text).trim_end()
+        );
     }
     // Keep the pipe open and empty, or the guest side could block or fail.
     let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -255,9 +260,13 @@ fn show_refusals() -> proxy::Record {
     Box::new(move |Rejection { reason, hostname }| {
         if shown.fetch_add(1, Ordering::Relaxed) < MAX_SHOWN_REFUSALS {
             let hostname = hostname.as_deref().unwrap_or("an unnamed destination");
-            eprintln!("cruise: microVM egress to {hostname} refused: {reason}");
+            let mut stderr = io::stderr();
+            let _ = writeln!(
+                stderr,
+                "cruise: microVM egress to {hostname} refused: {reason}"
+            );
             if reason == GO_CHECKSUM_DB {
-                eprint!("{GO_CHECKSUM_DB_HELP}");
+                let _ = write!(stderr, "{GO_CHECKSUM_DB_HELP}");
             }
         }
     })

@@ -5,7 +5,9 @@
 //! These results do not show that an AWS microVM has no direct route. Docker's
 //! `--network none` removes the route here. AWS needs its own check.
 
-use super::{BridgeArgs, COMMAND_FILE_REFUSED, proxy, start_guest, take_guest_command};
+use super::{
+    BridgeArgs, COMMAND_FILE_REFUSED, GuestCommand, proxy, start_guest, take_guest_command,
+};
 use crate::microvm::proxy::{ByteStream, Connector, Resolver, TrustRoots, Upstream};
 use clap::Parser as _;
 use futures::future::BoxFuture;
@@ -548,7 +550,7 @@ fn docker_guest_has_no_direct_tcp_udp_dns_or_metadata_route() {
 }
 
 #[test]
-fn the_guest_command_file_must_be_private_and_is_deleted_once_read() {
+fn the_guest_command_file_must_be_private_and_survives_every_launch() {
     let dir = ok(tempfile::tempdir());
     let path = dir.path().join("command.json");
     let argv = ["/bin/true", "--flag"].map(str::to_owned);
@@ -568,13 +570,14 @@ fn the_guest_command_file_must_be_private_and_is_deleted_once_read() {
         &path,
         std::fs::Permissions::from_mode(0o600),
     ));
-    let read = ok(take_guest_command(&path));
-    assert_eq!(read.argv, argv);
-    assert_eq!(
-        read.env,
-        BTreeMap::from([("TRANSPORT_TOKEN".to_owned(), "secret-command-1".to_owned())])
-    );
-    assert!(!path.exists(), "the command outlived the bridge's read");
+    let expected = GuestCommand {
+        argv: argv.to_vec(),
+        env: BTreeMap::from([("TRANSPORT_TOKEN".to_owned(), "secret-command-1".to_owned())]),
+    };
+    // A retry or resume launches the same worker command again.
+    assert_eq!(ok(take_guest_command(&path)), expected);
+    assert_eq!(ok(take_guest_command(&path)), expected);
+    assert!(path.exists(), "the bridge deleted the launcher's file");
 }
 
 #[test]
@@ -632,5 +635,4 @@ fn an_invalid_guest_command_file_is_not_quoted_in_its_error() {
         Err(error) => error.to_string(),
     };
     assert!(!error.contains("secret-command-2"), "{error}");
-    assert!(!path.exists());
 }

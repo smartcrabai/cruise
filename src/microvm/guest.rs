@@ -17,7 +17,7 @@ use crate::backend::jcode::reap;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
@@ -126,7 +126,10 @@ pub(crate) fn run(args: &GuestArgs) -> i32 {
 
 async fn serve(args: &GuestArgs) -> io::Result<()> {
     if args.without_isolation_checks {
-        eprintln!("cruise: microVM guest isolation checks are disabled by a test flag");
+        let _ = writeln!(
+            io::stderr(),
+            "cruise: microVM guest isolation checks are disabled by a test flag"
+        );
     } else {
         spawn_blocking(verify_isolation)
             .await
