@@ -58,10 +58,13 @@ async fn controller_for(resolved: &ResolvedMicrovm) -> AwsController {
     AwsController::from_environment_with_probe(
         &resolved.region,
         resolved.profile.as_deref(),
-        AwsSettings::new(
-            resolved.egress_connector_arn.clone(),
-            vec![run::http_ingress_connector_arn(&resolved.region)],
-        ),
+        AwsSettings {
+            image_version: resolved.image_version.clone(),
+            ..AwsSettings::new(
+                resolved.egress_connector_arn.clone(),
+                vec![run::http_ingress_connector_arn(&resolved.region)],
+            )
+        },
     )
     .await
 }

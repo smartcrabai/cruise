@@ -10,7 +10,7 @@ use super::controller::Controller;
 use super::driver::{
     EndpointSource, Execution, MicrovmWorkload, Transport, WorkloadSettings, homes_root,
 };
-use super::ledger::{LedgerStore, Limits, NewIntent};
+use super::ledger::{LedgerError, LedgerStore, Limits, NewIntent};
 use super::lifecycle::{self, Clock, Env, Settled};
 use super::pack::{BaseSnapshot, ImportOutcome};
 use crate::error::{CruiseError, Result};
@@ -161,6 +161,10 @@ pub async fn run_launch(
         transport,
     } = ports;
     let now = clock.now();
+    // Held until the intent is on disk, so two launches cannot both fit.
+    let budget_lock = store
+        .lock_budget()
+        .map_err(|error| CruiseError::Other(format!("microVM ledger: {error}")))?;
     if let Some(budget) = resolved.monthly_budget_usd {
         check_budget(store, budget, resolved.max_duration_secs, now)?;
     }
@@ -179,6 +183,7 @@ pub async fn run_launch(
             now,
         )
         .map_err(|error| CruiseError::Other(format!("microVM launch refused: {error}")))?;
+    drop(budget_lock);
     let launch_id = launch.ledger().launch_id.clone();
     let workload = Arc::new(MicrovmWorkload::new(
         transport,
@@ -205,18 +210,27 @@ pub async fn run_launch(
             "microVM launch {launch_id} stopped on a ledger error: {error}"
         ))
     };
-    lifecycle::begin(&env, &mut launch)
-        .await
-        .map_err(ledger_error)?;
-    // Each pass makes at most one transition or one poll. Between passes the
-    // runner waits, so a long workflow is polled, not spun on.
-    let settled = loop {
-        match lifecycle::drive(&env, &mut launch)
-            .await
-            .map_err(ledger_error)?
-        {
-            Settled::Closed(state) => break Settled::Closed(state),
-            Settled::Waiting(_) => tokio::time::sleep(POLL_INTERVAL).await,
+    let driven: std::result::Result<_, LedgerError> = async {
+        lifecycle::begin(&env, &mut launch).await?;
+        // Each pass makes at most one transition or one poll. Between passes the
+        // runner waits, so a long workflow is polled, not spun on.
+        loop {
+            match lifecycle::drive(&env, &mut launch).await? {
+                Settled::Closed(state) => return Ok(Settled::Closed(state)),
+                Settled::Waiting(_) => tokio::time::sleep(POLL_INTERVAL).await,
+            }
+        }
+    }
+    .await;
+    let settled = match driven {
+        Ok(settled) => settled,
+        Err(error) => {
+            // The ledger cannot be advanced, but the VM must not stay up.
+            if let Some(vm_id) = &launch.ledger().vm_id {
+                let _ = lifecycle::terminate_vm(controller, vm_id).await;
+            }
+            workload.close_session().await;
+            return Err(ledger_error(error));
         }
     };
     Ok(Finished {

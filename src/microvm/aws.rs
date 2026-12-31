@@ -49,6 +49,8 @@ pub struct AwsSettings {
     /// Ingress connectors. The host reaches the VM through its endpoint, so the
     /// tunnel needs the AWS-managed `HTTP_INGRESS` connector (DESIGN §3.2).
     pub ingress_connector_arns: Vec<String>,
+    /// Image version to launch; the service picks its default when unset.
+    pub image_version: Option<String>,
     /// Seconds without inbound traffic before the VM suspends.
     pub max_idle_secs: i32,
     /// Seconds a VM may stay suspended before the service terminates it.
@@ -67,6 +69,7 @@ impl AwsSettings {
         Self {
             egress_connector_arn: egress_connector_arn.into(),
             ingress_connector_arns,
+            image_version: None,
             max_idle_secs: 900,
             suspended_secs: 1_800,
             launch_timeout: Duration::from_secs(60),
@@ -272,6 +275,7 @@ impl AwsController {
             .client
             .run_microvm()
             .image_identifier(request.image)
+            .set_image_version(self.settings.image_version.clone())
             .set_egress_network_connectors(Some(vec![self.settings.egress_connector_arn.clone()]))
             .set_ingress_network_connectors(Some(self.settings.ingress_connector_arns.clone()))
             .idle_policy(idle)

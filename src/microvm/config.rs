@@ -225,10 +225,8 @@ impl MicrovmConfig {
             .clone()
             .filter(|arn| !arn.trim().is_empty())
             .ok_or_else(|| missing("image_arn"))?;
-        let image = match &self.image_version {
-            Some(version) => format!("{image_arn}:{version}"),
-            None => image_arn.clone(),
-        };
+        // The version is a separate API parameter, never part of the identifier.
+        let image = image_arn.clone();
         let region = self
             .region
             .clone()

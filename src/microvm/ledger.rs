@@ -681,6 +681,11 @@ impl LedgerStore {
             .open(self.dir.join(name))
     }
 
+    /// Serializes the monthly budget check with the intent it admits.
+    pub(crate) fn lock_budget(&self) -> io::Result<File> {
+        self.lock_file("budget.lock")
+    }
+
     /// Open or create a lock file and take it exclusively, blocking if needed.
     fn lock_file(&self, name: &str) -> io::Result<File> {
         let file = self.open_lock_file(name)?;

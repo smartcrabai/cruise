@@ -61,12 +61,15 @@ const REAP_GRACE: Duration = Duration::from_secs(10);
 /// are promoted to an untracked background and are refused at admission.
 pub(crate) const WORKER_MAX_BASH_MS: u64 = 600_000;
 
+/// Ends a transport once its input stream is closed.
+pub type Reaper = Box<dyn FnOnce() -> BoxFuture<'static, io::Result<()>> + Send>;
+
 /// A byte stream pair with a reaper for whatever carries it.
 pub struct TransportSession {
     pub read: Box<dyn AsyncRead + Unpin + Send>,
     pub write: Box<dyn AsyncWrite + Unpin + Send>,
     /// Ends whatever carries the stream and reclaims it. Called at most once.
-    pub reaper: Box<dyn FnOnce() -> BoxFuture<'static, io::Result<()>> + Send>,
+    pub reaper: Reaper,
 }
 
 /// What carries the tunnel bytes. Production dials the VM endpoint through
@@ -197,6 +200,9 @@ enum ToolEvent {
     Broken,
 }
 
+/// Most output one call may stream before the session is broken.
+const MAX_CALL_OUTPUT: usize = 64 * 1024 * 1024;
+
 /// The live tunnel of one launch. Command steps clone the channel that owns
 /// it, so parallel steps share the VM like they share a worktree locally.
 pub(crate) struct Tunnel {
@@ -212,7 +218,9 @@ struct TunnelInner {
     broken: AtomicBool,
     closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    reaper: Mutex<Option<JoinHandle<()>>>,
+    /// Run only after the input stream is closed: it kills a child that does
+    /// not exit, so running it earlier would end the session.
+    reaper: Mutex<Option<Reaper>>,
 }
 
 impl TunnelInner {
@@ -250,9 +258,6 @@ impl Tunnel {
         let reader = tokio::spawn(read_frames(session.read, incoming));
         let heartbeat = tokio::spawn(heartbeats(inner.to_guest.clone()));
         let dispatch = tokio::spawn(dispatch(inner.clone(), from_guest, relay));
-        let reap = tokio::spawn(async move {
-            let _ = (session.reaper)().await;
-        });
         inner
             .tasks
             .lock()
@@ -262,7 +267,7 @@ impl Tunnel {
             .reaper
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(reap);
+            .replace(session.reaper);
         Ok(Self { inner })
     }
 
@@ -311,10 +316,19 @@ impl Tunnel {
             return Err(Self::broken());
         }
         let deadline = Duration::from_millis(timeout_ms + 30_000);
+        let mut buffered = 0_usize;
         let outcome = timeout(deadline, async {
             loop {
                 match receiver.recv().await {
                     Some(ToolEvent::Chunk { stream, data }) => {
+                        // The guest is hostile: what the host buffers is capped.
+                        buffered = buffered.saturating_add(data.len());
+                        if buffered > MAX_CALL_OUTPUT {
+                            break_session(&self.inner);
+                            return Err(GuestError::Transport(
+                                "the guest sent too much output".into(),
+                            ));
+                        }
                         if let Some(on_chunk) = on_chunk.as_deref_mut() {
                             on_chunk(stream, &data);
                         }
@@ -368,6 +382,10 @@ impl Tunnel {
         for task in &tasks {
             task.abort();
         }
+        // An aborted task drops its stream only once it has been joined.
+        for task in tasks {
+            let _ = task.await;
+        }
         let reaper = self
             .inner
             .reaper
@@ -375,9 +393,32 @@ impl Tunnel {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(reaper) = reaper {
-            let _ = timeout(REAP_GRACE, reaper).await;
+            let _ = timeout(REAP_GRACE * 2, reaper()).await;
         }
         self.inner.broken.store(true, Ordering::Release);
+    }
+}
+
+/// A tunnel dropped without `close` (an error path, a cancelled driver) must
+/// not keep heartbeating its guest. Dropping the reaper kills the child.
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        for task in self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+        drop(
+            self.inner
+                .reaper
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 }
 
@@ -971,8 +1012,17 @@ impl LaunchHome {
         &self.path
     }
 
-    pub(crate) fn remove(self) -> io::Result<()> {
+    pub(crate) fn remove(&self) -> io::Result<()> {
         std::fs::remove_dir_all(&self.path)
+    }
+}
+
+/// Removes a secret file when the scope ends, however it ends.
+struct UnlinkOnDrop(PathBuf);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -1076,6 +1126,9 @@ impl MicrovmWorkload {
             .resolve(&vm_id)
             .await
             .map_err(|error| HookError(format!("the VM endpoint did not resolve: {error}")))?;
+        // The connect config holds the token: it leaves the disk on every path
+        // out of this function.
+        let _config = UnlinkOnDrop(home.join("connect.json"));
         let session = self
             .transport
             .open(&home, &endpoint.url, &endpoint.token)
@@ -1088,13 +1141,11 @@ impl MicrovmWorkload {
         let tunnel = Tunnel::start(session, Arc::new(relay))
             .map_err(|error| HookError(format!("the tunnel did not start: {error}")))?;
         let channel = GuestChannel::new(tunnel, workdir);
-        // The session is proven open by a real exchange. Only then may the
-        // connect config leave the disk.
+        // The session is proven open by a real exchange.
         channel
             .bash("true", &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
             .await
             .map_err(|error| HookError(format!("the tunnel handshake failed: {error}")))?;
-        let _ = std::fs::remove_file(home.join("connect.json"));
         if let Some(launch_state) = state.as_mut() {
             launch_state.channel = Some(channel.clone());
         }
@@ -1125,7 +1176,7 @@ impl MicrovmWorkload {
     }
 
     /// Close the session if one is open. Idempotent.
-    async fn close_session(&self) {
+    pub(crate) async fn close_session(&self) {
         let channel = {
             let mut state = self.state.lock().await;
             state
@@ -1371,12 +1422,14 @@ impl Workload for MicrovmWorkload {
     ) -> BoxFuture<'a, std::result::Result<(), HookError>> {
         Box::pin(async move {
             let mut state = self.state.lock().await;
-            if let Some(launch_state) = state.take() {
+            // The state is cleared only after removal, so a failure is retried.
+            if let Some(launch_state) = state.as_ref() {
                 launch_state
                     .home
                     .remove()
                     .map_err(|error| HookError(format!("the launch home survived: {error}")))?;
             }
+            state.take();
             Ok(())
         })
     }
@@ -1386,6 +1439,34 @@ impl Workload for MicrovmWorkload {
 mod tests {
     use super::*;
     use crate::microvm::lifecycle::HOOK_TIMEOUT;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_child_is_reaped_only_when_the_tunnel_closes() {
+        let reaped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&reaped);
+        let (read, _guest_write) = tokio::io::duplex(64);
+        let (_guest_read, write) = tokio::io::duplex(1 << 16);
+        let session = TransportSession {
+            read: Box::new(read),
+            write: Box::new(write),
+            reaper: Box::new(move || -> BoxFuture<'static, io::Result<()>> {
+                Box::pin(async move {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                })
+            }),
+        };
+        let network = NetworkConfig::default();
+        let policy = policy_for(&network).unwrap_or_else(|error| panic!("{error:?}"));
+        let relay = proxy::Relay::new(policy, Upstream::system(), refusal_record())
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let tunnel =
+            Tunnel::start(session, Arc::new(relay)).unwrap_or_else(|error| panic!("{error:?}"));
+        tokio::time::sleep(REAP_GRACE * 6).await;
+        assert!(!reaped.load(Ordering::Acquire), "reaped while in use");
+        tunnel.close().await;
+        assert!(reaped.load(Ordering::Acquire));
+    }
 
     #[test]
     fn collect_budget_covers_every_call_of_the_largest_export() {

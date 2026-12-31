@@ -5329,6 +5329,9 @@ fn prepare_create_pr(
                 "pull-request creation is disabled by the workflow config".to_string(),
             ));
         }
+        // After-PR steps would otherwise run on the host.
+        #[cfg(feature = "microvm-experimental")]
+        ensure_runner_admits(&state, &compiled, WorkspaceMode::Worktree)?;
         let ctx = state.worktree_context().ok_or_else(|| {
             CruiseError::Other(format!(
                 "worktree for {id} is missing; use Reset to Planned and Run to recreate it"

@@ -372,7 +372,7 @@ pub(crate) async fn get_vm(controller: &dyn Controller, vm_id: &str) -> GetOutco
     within(controller.get(vm_id), GetOutcome::Unknown).await
 }
 
-async fn terminate_vm(controller: &dyn Controller, vm_id: &str) -> TerminateOutcome {
+pub(crate) async fn terminate_vm(controller: &dyn Controller, vm_id: &str) -> TerminateOutcome {
     within(controller.terminate(vm_id), TerminateOutcome::Unknown).await
 }
 
@@ -423,10 +423,18 @@ pub async fn begin(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError
         next.state = LaunchState::Launching;
     })?;
     match launch_vm(env.controller, request).await {
-        LaunchOutcome::Accepted { vm_id } => advance(env, launch, move |next| {
-            next.vm_id = Some(vm_id);
-            next.state = LaunchState::Accepted;
-        }),
+        LaunchOutcome::Accepted { vm_id } => {
+            let id = vm_id.clone();
+            let committed = advance(env, launch, move |next| {
+                next.vm_id = Some(vm_id);
+                next.state = LaunchState::Accepted;
+            });
+            // An id that cannot be recorded is lost with this process.
+            if committed.is_err() {
+                let _ = terminate_vm(env.controller, &id).await;
+            }
+            committed
+        }
         LaunchOutcome::Rejected { reason } => advance(env, launch, move |next| {
             next.failure = Some(FailureReason::Rejected { detail: reason });
             next.state = LaunchState::Rejected;
@@ -570,7 +578,10 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
                 // on toward termination, so it cannot be lost.
                 Err(HookError(detail)) => {
                     advance(env, launch, move |next| {
-                        next.failure = Some(FailureReason::CollectFailed { detail });
+                        // The text may carry guest output; the record stays small.
+                        next.failure = Some(FailureReason::CollectFailed {
+                            detail: detail.chars().take(500).collect(),
+                        });
                         next.state = LaunchState::Collected;
                     })?;
                     Ok(Step::Moved)
