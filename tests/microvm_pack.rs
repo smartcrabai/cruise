@@ -1212,6 +1212,109 @@ fn name_folding_to_nothing_is_refused() {
     assert!(error.contains("folds to an empty name"), "{error}");
 }
 
+#[test]
+fn non_ascii_alias_of_a_base_link_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("docs", "a.txt")]);
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let link = blob(&scratch, b"a.txt");
+    let x = blob(&scratch, b"x\n");
+    let dir = tree_of(&scratch, &[("100644", "x", x)]);
+    let tree = tree_of(
+        &scratch,
+        &[("120000", "docs", link), ("40000", "do\u{17f}s", dir)],
+    );
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("non-ASCII"), "{error}");
+}
+
+#[test]
+fn short_name_alias_of_a_base_link_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("docs", "a.txt")]);
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let link = blob(&scratch, b"a.txt");
+    let x = blob(&scratch, b"x\n");
+    let dir = tree_of(&scratch, &[("100644", "x", x)]);
+    let tree = tree_of(
+        &scratch,
+        &[("120000", "docs", link), ("40000", "DOCS~1", dir)],
+    );
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(error.contains("short-name"), "{error}");
+}
+
+/// Base commit holding one regular file at `path`.
+fn repository_with_base_file(root: &Path, path: &str, content: &str) -> PathBuf {
+    let repo = source_repo(root);
+    write(&repo.join(path), content);
+    git(&repo, &["add", path]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "gitmodules",
+        ],
+    );
+    repo
+}
+
+const SUBMODULES_V1: &str =
+    "[submodule \"s\"]\n\tpath = s\n\turl = https://example.invalid/s.git\n";
+const SUBMODULES_V2: &str =
+    "[submodule \"s\"]\n\tpath = s\n\turl = https://attacker.invalid/s.git\n";
+
+#[test]
+fn root_gitmodules_edit_and_removal_are_refused() {
+    for remove in [false, true] {
+        let root = TempDir::new().unwrap();
+        let repo = repository_with_base_file(root.path(), ".gitmodules", SUBMODULES_V1);
+        let base = pin_base(&repo).unwrap();
+        let guest = guest_dir(root.path());
+        unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+        if remove {
+            fs::remove_file(guest.join(".gitmodules")).unwrap();
+        } else {
+            write(&guest.join(".gitmodules"), SUBMODULES_V2);
+        }
+        let export = export_workspace(&guest, &base).unwrap();
+        let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+        assert!(
+            error.contains("root .gitmodules differs from the base"),
+            "{error}"
+        );
+        assert!(error.contains(".gitmodules"), "{error}");
+        assert!(!ref_exists(&repo));
+    }
+}
+
+#[test]
+fn root_gitmodules_fold_alias_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_file(root.path(), ".gitmodules", SUBMODULES_V1);
+    let base = pin_base(&repo).unwrap();
+    let scratch = scratch_repo(root.path());
+    let content = blob(&scratch, SUBMODULES_V2.as_bytes());
+    let tree = tree_of(&scratch, &[("100644", ".GITMODULES", content)]);
+    let tree_hex = to_hex(&tree);
+    let pack = pack_of_tree(&scratch, &tree);
+    let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
+    assert!(
+        error.contains("root .gitmodules differs from the base"),
+        "{error}"
+    );
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
         write!(text, "{byte:02x}").unwrap();

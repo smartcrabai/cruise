@@ -56,6 +56,10 @@ pub(super) fn check_tree(quarantine: &Path, tree: &str, base: &str) -> Result<()
     }
     exact_set(&base_leaves, &leaves, Kind::Symlink).map_err(PackRefusal::SymlinkSet)?;
     exact_set(&base_leaves, &leaves, Kind::Gitlink).map_err(PackRefusal::GitlinkSet)?;
+    differing(&base_leaves, &leaves, |leaf| {
+        !leaf.path.contains('/') && names::is_gitmodules(&leaf.path)
+    })
+    .map_err(PackRefusal::GitmodulesChanged)?;
 
     let base_entries: HashMap<&str, (&str, &str)> = base_leaves
         .iter()
@@ -70,10 +74,20 @@ pub(super) fn check_tree(quarantine: &Path, tree: &str, base: &str) -> Result<()
 
 /// Paths whose entry of `kind` differs between `base` and `export`, sorted. Empty when they match.
 fn exact_set(base: &[Leaf], export: &[Leaf], kind: Kind) -> std::result::Result<(), Vec<String>> {
+    differing(base, export, |leaf| leaf.kind == kind)
+}
+
+/// Paths selected by `select` whose (path, object id) differs between `base` and `export`, sorted.
+/// Empty when they match. Covers added, changed, removed and moved entries.
+fn differing(
+    base: &[Leaf],
+    export: &[Leaf],
+    select: impl Fn(&Leaf) -> bool,
+) -> std::result::Result<(), Vec<String>> {
     let entries = |leaves: &[Leaf]| -> BTreeMap<String, String> {
         leaves
             .iter()
-            .filter(|leaf| leaf.kind == kind)
+            .filter(|leaf| select(leaf))
             .map(|leaf| (leaf.path.clone(), leaf.oid.clone()))
             .collect()
     };
@@ -190,13 +204,13 @@ fn check_new_entries(
         .filter(|leaf| leaf.kind == Kind::Symlink)
         .map(|leaf| names::fold_path(&leaf.path))
         .collect();
-    let base_links_non_ascii = base
+    let base_has_links = base
         .iter()
-        .any(|leaf| leaf.kind == Kind::Symlink && !leaf.path.is_ascii());
+        .any(|leaf| matches!(leaf.kind, Kind::Symlink | Kind::Gitlink));
     let mut blob_bytes = 0u64;
     for leaf in leaves.iter().filter(|leaf| !unchanged(leaf)) {
         names::check_path(&leaf.path)?;
-        names::check_against_links(&leaf.path, &base_links, base_links_non_ascii)?;
+        names::check_against_links(&leaf.path, &base_links, base_has_links)?;
         if leaf.kind == Kind::File {
             let (kind, size) = headers.header(&leaf.oid)?;
             if kind != "blob" {

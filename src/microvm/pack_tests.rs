@@ -93,6 +93,37 @@ fn non_ascii_new_names_are_refused_only_while_base_links_are_non_ascii() {
 }
 
 #[test]
+fn short_name_forms_are_refused_only_while_the_base_has_links() {
+    let links: BTreeSet<String> = BTreeSet::new();
+    assert!(names::check_against_links("EXTERN~1/x", &links, false).is_ok());
+    let error = message(names::check_against_links("EXTERN~1/x", &links, true));
+    assert!(error.contains("short-name"), "{error}");
+    assert!(names::check_against_links("a~b/x", &links, true).is_ok());
+}
+
+#[test]
+fn gitmodules_aliases_are_recognised() {
+    for name in [
+        ".gitmodules",
+        ".GitModules",
+        ".gitmodules.",
+        "GITMOD~1",
+        "gitmodules~2",
+    ] {
+        assert!(
+            names::is_gitmodules(name),
+            "{name:?} should alias .gitmodules"
+        );
+    }
+    for name in ["gitmodules", ".gitignore", "gitmod~", "gitmodules.bak"] {
+        assert!(
+            !names::is_gitmodules(name),
+            "{name:?} should not alias .gitmodules"
+        );
+    }
+}
+
+#[test]
 fn pack_refusal_names_the_paths() {
     let refusal = PackRefusal::SymlinkSet(vec!["up".into(), "ext".into()]);
     assert_eq!(

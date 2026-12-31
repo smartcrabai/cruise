@@ -159,8 +159,16 @@ pub enum PackRefusal {
     CollidesWithLink(String),
     #[error("entry {0} has a component that folds to an empty name")]
     EmptyName(String),
-    #[error("entry {0} has a non-ASCII name, which is refused while base links are non-ASCII")]
+    #[error(
+        "entry {0} has a non-ASCII name, which is refused while the base has links or submodules"
+    )]
     NonAsciiName(String),
+    #[error(
+        "entry {0} has a short-name (~N) form, which is refused while the base has links or submodules"
+    )]
+    ShortNameAlias(String),
+    #[error("root .gitmodules differs from the base: {}", .0.join(", "))]
+    GitmodulesChanged(Vec<String>),
 }
 
 pub type Result<T> = std::result::Result<T, CruiseError>;

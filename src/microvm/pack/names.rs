@@ -95,19 +95,41 @@ pub(super) fn fold_path(path: &str) -> String {
     path.split('/').map(fold).collect::<Vec<_>>().join("/")
 }
 
+/// Whether a component has an 8.3 short-name form, such as `EXTERN~1`.
+fn has_short_name_form(component: &str) -> bool {
+    component
+        .match_indices('~')
+        .any(|(index, _)| component[index + 1..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether a root-level name is `.gitmodules` or one of its fold or 8.3 aliases.
+pub(super) fn is_gitmodules(name: &str) -> bool {
+    let folded = fold(name);
+    is_name(&folded, ".gitmodules")
+        || folded
+            .strip_prefix("gitmod~")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Refuse a new entry whose folded path, or any folded prefix of it, equals a base symbolic link.
-/// Once a base link has a non-ASCII name, any new non-ASCII name is refused too. No Unicode
-/// normalisation is attempted, so a name that only normalises to a link's name is not caught.
+/// While the base has any link or submodule, new non-ASCII names and `~N` short-name forms are
+/// refused too, because they can alias a link without folding to it. No Unicode normalisation or
+/// full case folding is attempted.
 pub(super) fn check_against_links(
     path: &str,
     base_links: &BTreeSet<String>,
-    base_links_non_ascii: bool,
+    base_has_links: bool,
 ) -> Result<()> {
     let mut folded: Vec<String> = Vec::new();
     let mut exact = String::new();
     for component in path.split('/') {
-        if base_links_non_ascii && !component.is_ascii() {
-            return Err(PackRefusal::NonAsciiName(path.to_string()).into());
+        if base_has_links {
+            if !component.is_ascii() {
+                return Err(PackRefusal::NonAsciiName(path.to_string()).into());
+            }
+            if has_short_name_form(component) {
+                return Err(PackRefusal::ShortNameAlias(path.to_string()).into());
+            }
         }
         folded.push(fold(component));
         if !exact.is_empty() {
