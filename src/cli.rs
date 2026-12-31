@@ -461,6 +461,16 @@ pub enum InternalCommand {
     /// Serve the bridge inside a guest.
     #[cfg(all(unix, feature = "microvm-experimental"))]
     MicrovmGuest(crate::microvm::guest::GuestArgs),
+    /// Serve the in-VM endpoint: `/identity`, the `/run` hook and one guest tunnel session.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicrovmServe(crate::microvm::serve::ServeArgs),
+    /// Carry this process's stdio over one WebSocket to a VM endpoint.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicrovmConnect(crate::microvm::connect::ConnectArgs),
+    /// Start the guest agent in its own namespaces. Run by `microvm-serve`.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    #[command(hide = true)]
+    MicrovmNamespace(crate::microvm::namespace::GuestLaunch),
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     JcodeRelay {
         #[arg(long)]

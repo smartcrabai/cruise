@@ -5,9 +5,9 @@
 //! It also offers the host's egress relay to guest programs as an HTTP proxy on
 //! the loopback address.
 //!
-//! Requirement, not yet implemented here: a later in-VM launcher must start this
-//! agent as PID 1 in fresh PID, network and mount namespaces. The checks in
-//! `verify_isolation` refuse to run otherwise; they catch misconfiguration only.
+//! `namespace` starts this agent as PID 1 in fresh PID, network and mount
+//! namespaces. The checks in `verify_isolation` refuse to run otherwise; they
+//! catch misconfiguration only.
 
 use super::streams::Streams;
 use super::tunnel::{
@@ -106,6 +106,11 @@ pub struct GuestArgs {
 /// Serve the bridge on stdin and stdout until it disconnects. Returns the exit
 /// code, which is 0 only when every process is confirmed stopped.
 pub(crate) fn run(args: &GuestArgs) -> i32 {
+    // Before anything else runs: the worker and every command inherit this.
+    if let Err(error) = super::hardening::harden_agent() {
+        eprintln!("cruise: microVM guest agent could not harden itself: {error}");
+        return 1;
+    }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

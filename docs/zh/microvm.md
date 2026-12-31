@@ -43,11 +43,23 @@ budget（`-var budget_limit_usd=10 -var 'budget_notification_emails=["you@exampl
 docker build --platform linux/arm64 -f deploy/aws/image/Dockerfile .
 ```
 
-镜像包含以 `microvm-experimental` 构建的 `cruise-runtime` guest agent，以及 arm64 版 jcode v1.11.7。jcode 的归档和二进制按 `tests/fixtures/microvm_isolation/jcode.sha256` 校验。builder 镜像按 digest 固定。guest agent 以 PID 1 运行。
+镜像包含以 `microvm-experimental` 构建的 `cruise-runtime` guest agent，以及 arm64 版 jcode v1.11.7。jcode 的归档和二进制按 `tests/fixtures/microvm_isolation/jcode.sha256` 校验。builder 镜像按 digest 固定。
+
+镜像的 entrypoint 是 in-VM endpoint `cruise-runtime internal microvm-serve`（端口 8080）。endpoint 提供以下功能：
+
+- `GET /identity` 返回 launch nonce。nonce 是 `POST /run` 生命周期 hook 的 body。
+- `GET /tunnel` 升级为一个 WebSocket session。其 binary message 即 guest agent 的 stdin 与 stdout。一个 VM 只接受一个 session，第二个返回 HTTP 409。
+- endpoint 不检查 auth token。检查由平台的 ingress 完成，因此 endpoint 不得能从其他途径访问。
+
+每个 session 的 guest agent 都作为新的 PID、network 和 mount namespace 中的 PID 1 运行。network 只有 loopback，无法访问 endpoint 的 listener 和 secret。之后 agent 降权为 uid 10001（无 capability）。
+agent 和 worker 被标记为 non-dumpable，整个 namespace 的 seccomp 过滤器拒绝 `ptrace`、`process_vm_readv`、`process_vm_writev` 和 `pidfd_getfd`，因此 model 的命令无法读取这两个进程。worker 二进制文件为 mode 0711，使其启动的命令在 exec 之后仍保持 non-dumpable。session 结束时，namespace 的 PID 1 会先按 pid 被 kill，然后再处理 launcher 的进程组，因此通过 `setsid` 离开进程组的子进程也无法存活。
+
+
+host 端是 `cruise internal microvm-connect --config <file>`。它以 `X-aws-proxy-auth` header 携带 token 连接 endpoint 的 `wss://` URL，并通过 WebSocket 转发自身的 stdin 与 stdout。bridge 将其作为 guest command 启动。command file 的 argv 使用绝对路径：`["<cruise 的绝对路径>", "internal", "microvm-connect", "--config", "<config 的绝对路径>"]`。config 为 JSON 对象 `{"url": "...", "token": "..."}`，权限为 0600，属于运行 bridge 的用户。token 不会出现在 argv 中。
 
 限制：
 
-- **尚无 MicroVM transport。** guest agent 只通过 stdin 和 stdout 传输 framed message，因此镜像只能通过 stdio 运行（例如 `docker run -i`）。MicroVM 的 ingress 尚未连接到它。
+- endpoint 因需要 namespace 而以 root 运行。因此镜像无法以非 root 的 `USER` 运行。运行需要 `CAP_SYS_ADMIN`、`CAP_NET_ADMIN`、`CAP_SETUID`、`CAP_SETGID` 和 `CAP_SETPCAP`。
 - agent 以非 root 运行，因此不会把 proxy 的 CA 安装到系统 trust store。忽略 CA 环境变量的 tool 会拒绝 proxy 的证书。
 - 仅支持 arm64。
 

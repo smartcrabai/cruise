@@ -79,7 +79,14 @@ def docker_args(args, name):
     return [DOCKER, "--config", str(args.docker_config), "--host", args.docker_host,
             "run", "--rm", "-i", "--name", name, "--platform", args.platform,
             "--pull", "never", "--network", "none", "--dns", "127.0.0.1", "--read-only", "--tmpfs", "/fixture:exec", "--tmpfs", "/tmp",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--env", "HOME=/fixture/home",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            # The guest agent is deliberately non-dumpable, so reading its
+            # /proc/<pid>/environ from outside needs ptrace access. The host
+            # that runs a real MicroVM has that over its own guest, so the
+            # inspector here gets it too. Model processes inside the guest do
+            # not: this cap is on the outside inspector, not the workload.
+            "--cap-add", "SYS_PTRACE",
+            "--env", "HOME=/fixture/home",
             "--env", "JCODE_HOME=/fixture/home", "--env", "JCODE_NO_TELEMETRY=1",
             *proxy_overrides, args.image]
 

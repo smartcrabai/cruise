@@ -144,13 +144,22 @@ run "build_pass_role_names_only_builder" {
   }
 }
 
-run "run_policy_names_only_isolated_connector_and_exact_image" {
+run "run_policy_grants_the_tunnel_connector_and_auth_token" {
   command = plan
 
   assert {
-    condition     = !strcontains(aws_iam_policy.run.policy, "HTTP_INGRESS")
-    error_message = "The run policy must grant NO_INGRESS only, not HTTP_INGRESS."
+    condition     = strcontains(aws_iam_policy.run.policy, "aws-network-connector:HTTP_INGRESS")
+    error_message = "The run policy must grant the HTTP_INGRESS connector that the tunnel's endpoint is reached through."
   }
+
+  assert {
+    condition     = strcontains(aws_iam_policy.run.policy, "\"lambda:CreateMicrovmAuthToken\"")
+    error_message = "The run policy must grant lambda:CreateMicrovmAuthToken, which the host uses to reach the endpoint."
+  }
+}
+
+run "run_policy_names_only_the_exact_image" {
+  command = plan
 
   assert {
     condition     = strcontains(aws_iam_policy.run.policy, "microvm-image:cruise-guest\"") && !strcontains(aws_iam_policy.run.policy, "microvm-image:cruise-guest-*")
