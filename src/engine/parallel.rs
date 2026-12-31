@@ -8,6 +8,7 @@ use super::{
     should_skip, should_skip_due_to_when,
 };
 use crate::config::StepConfig;
+use crate::step_workspace::Workspace;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,11 @@ struct ChildResult {
 /// variable stores; the parent publishes their results in declaration order.
 /// All futures are drained, including during timeout/cancellation, so no child
 /// process can keep modifying the workspace after the next step starts.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "parallel execution takes the step inputs plus the workspace"
+)]
 pub(super) async fn run_parallel_step(
     ctx: &ExecutionContext<'_>,
     children: &IndexMap<String, StepConfig>,
@@ -32,6 +38,7 @@ pub(super) async fn run_parallel_step(
     timeout: Option<Duration>,
     has_if_fail: bool,
     parent_name: &str,
+    workspace: &Workspace,
 ) -> Result<StepExecOutcome> {
     let mut has_prompt = false;
     for child in children.values() {
@@ -80,6 +87,7 @@ pub(super) async fn run_parallel_step(
             inherited_env,
             format!("{parent_name}/{name}"),
             delivered_text.as_deref(),
+            workspace.clone(),
         )
     });
     let joined = futures::future::join_all(futures);
@@ -208,6 +216,7 @@ async fn run_child(
     inherited_env: &HashMap<String, String>,
     name: String,
     delivered: Option<&str>,
+    workspace: Workspace,
 ) -> Result<ChildResult> {
     let output_is_streamed = ctx.on_step_log.is_some() && crate::console_mode::has_status_sink();
     let log = |stream: &str, line: &str| {
@@ -247,9 +256,18 @@ async fn run_child(
         ),
     ];
     let operation = crate::telemetry::Operation::start("step", &attributes);
-    let result = run_child_inner(ctx, child, vars, inherited_env, &name, &log, delivered)
-        .with_context(operation.context())
-        .await;
+    let result = run_child_inner(
+        ctx,
+        child,
+        vars,
+        inherited_env,
+        &name,
+        &log,
+        delivered,
+        &workspace,
+    )
+    .with_context(operation.context())
+    .await;
     match &result {
         Ok(child) if !child.success => {
             operation.set_error_type("command_exit");
@@ -260,6 +278,10 @@ async fn run_child(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "child execution takes the same inputs as its parent plus the workspace"
+)]
 async fn run_child_inner(
     ctx: &ExecutionContext<'_>,
     child: &StepConfig,
@@ -268,6 +290,7 @@ async fn run_child_inner(
     name: &str,
     log: &(dyn Fn(&str, &str) + Send + Sync),
     delivered: Option<&str>,
+    workspace: &Workspace,
 ) -> Result<ChildResult> {
     let mut env = inherited_env.clone();
     for (key, value) in &child.env {
@@ -322,6 +345,7 @@ async fn run_child_inner(
                         timeout,
                         on_step_log: Some(log),
                         cancel_token: ctx.cancel_token,
+                        workspace,
                     },
                 )
                 .await?
