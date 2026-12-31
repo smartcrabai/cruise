@@ -95,7 +95,7 @@ async fn serve(
     else {
         return Err(io::Error::other("the guest command has no stdio"));
     };
-    tokio::spawn(show_diagnostics(stderr));
+    let diagnostics = tokio::spawn(show_diagnostics(stderr));
 
     let (to_guest, outgoing) = mpsc::channel(QUEUE);
     let writer = tokio::spawn(write_frames(stdin, outgoing));
@@ -125,6 +125,8 @@ async fn serve(
     writer.abort();
     reader.abort();
     let stopped = stop_guest(&mut guest).await;
+    // What is left in the pipe is dropped here, as before.
+    let _ = timeout(EXIT_GRACE, diagnostics).await;
     result?;
     if stopped?.success() {
         Ok(())

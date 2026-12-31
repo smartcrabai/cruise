@@ -1060,3 +1060,74 @@ fn guest_metadata_never_makes_the_bridge_open_a_host_file() {
         assert!(!reply.to_string().contains(HOST_FILE), "{reply}");
     }
 }
+
+/// A cancelled Bash's command may already be running and never answers. The
+/// worker drops the call, so only the guest agent can stop what it started.
+#[test]
+fn cancelling_a_bash_stops_the_command_it_started() {
+    let fixture = Fixture::new();
+    ok(fs::write(
+        fixture.guest("cancel-me.sh"),
+        "echo $$ > \"$1/cancel-me-pid\"\nsleep 60\n",
+    ));
+    ok(fs::write(
+        fixture.guest("hook-2"),
+        "sh \"$dir/cancel-me.sh\" \"$dir\" </dev/null >/dev/null 2>&1 &\n\
+         until [ -s \"$dir/cancel-me-pid\" ]; do sleep 0.05; done\n",
+    ));
+    let mut bridge = fixture.ready();
+    bridge.send(&fixture.call(2, "bash", json!({"command": "sleep 60"})));
+    fixture.wait_for_requests(2);
+    bridge.send(&json!({"type": "cancel", "id": 2}));
+    fixture.wait_for_requests(3);
+    let pid = ok(fs::read_to_string(fixture.guest("cancel-me-pid")));
+    let deadline = Instant::now() + LIMIT;
+    let stopped = loop {
+        let state = ok(Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output());
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        if state.is_empty() || state.starts_with('Z') {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        stopped,
+        "the cancelled command was still running\n{}",
+        bridge.stderr()
+    );
+}
+
+/// The guest's own error reaches the bridge's stderr while the bridge still runs.
+#[test]
+fn guest_diagnostics_reach_the_bridge_before_it_exits() {
+    let fixture = Fixture::new();
+    let mut command: OsString = "echo boom >&2; exit 1; echo should-not-print".into();
+    for part in fixture.agent() {
+        command.push(" ");
+        command.push(part);
+    }
+    let bridge = fixture.bridge(vec!["sh".into(), "-c".into(), command]);
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let stderr = bridge.stderr();
+        if stderr.contains("cruise: guest: boom") {
+            assert!(!stderr.contains("should-not-print"));
+            break;
+        }
+        assert!(
+            !stderr.contains("should-not-print"),
+            "the truncated tail lost the first error"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "guest diagnostics lost: {stderr}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

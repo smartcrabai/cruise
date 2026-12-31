@@ -292,6 +292,9 @@ async fn exchange(
 
     // Requests the worker may still be working on.
     let mut open = HashSet::new();
+    // The worker drops a cancelled call, but cannot stop processes the command
+    // detached. Its result never comes, so nothing else would stop them.
+    let mut dirty = false;
     // Results that wait until all of that work is over. Calls of one batch run
     // side by side, and their processes cannot be told apart.
     let mut results = Vec::new();
@@ -303,7 +306,7 @@ async fn exchange(
                         .map_err(|_| io::Error::other("the bridge sent an invalid message"))?;
                     if head.kind == "cancel" {
                         // The worker drops a cancelled call without a reply.
-                        open.remove(&head.id);
+                        dirty |= open.remove(&head.id);
                     } else {
                         open.insert(head.id);
                     }
@@ -350,7 +353,8 @@ async fn exchange(
                 return Err(io::Error::other("the bridge connection was lost"));
             }
         }
-        if open.is_empty() && !results.is_empty() {
+        if open.is_empty() && (dirty || !results.is_empty()) {
+            dirty = false;
             stop_work(pid, true).await?;
             for line in results.drain(..) {
                 send(&to_host, line).await?;
