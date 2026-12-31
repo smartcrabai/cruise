@@ -312,6 +312,9 @@ pub struct Launch {
     ledger: Ledger,
     /// A cleanup failure from the last pass. Not persisted: it is for the report.
     blocked: Option<String>,
+    /// The workload's start hook succeeded in this process. Not persisted: a
+    /// record that says executing without it is wound down, never polled.
+    pub(crate) started: bool,
 }
 
 impl Launch {
@@ -509,6 +512,7 @@ impl LedgerStore {
             _lock: lock,
             ledger,
             blocked: None,
+            started: false,
         }))
     }
 
@@ -625,6 +629,7 @@ impl LedgerStore {
             _lock: lock,
             ledger: stored,
             blocked: None,
+            started: false,
         })
     }
 

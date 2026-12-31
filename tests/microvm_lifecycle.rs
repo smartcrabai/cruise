@@ -1549,3 +1549,27 @@ async fn a_failed_executing_commit_interrupts_instead_of_polling_an_unstarted_wo
     );
     assert_eq!(harness.world.running_count(IMAGE), 0);
 }
+
+#[tokio::test]
+async fn an_executing_record_without_a_start_here_is_interrupted_not_polled() {
+    let harness = Harness::new();
+    let mut launch = harness.intent(SESSION);
+    let env = harness.env();
+    begin(&env, &mut launch).await.must("begin");
+    for stage in ["verify", "deliver input", "start"] {
+        step(&env, &mut launch).await.must(stage);
+    }
+    assert_eq!(launch.ledger().state, LaunchState::Executing);
+    let id = launch.ledger().launch_id.clone();
+    drop(launch);
+
+    let mut taken_over = harness
+        .store
+        .claim(&id)
+        .must("claim")
+        .must("the record is free");
+    let polls = hooks(&harness.world, "poll");
+    let settled = drive(&env, &mut taken_over).await.must("drive");
+    assert_eq!(settled, Settled::Closed(LaunchState::Interrupted));
+    assert_eq!(hooks(&harness.world, "poll"), polls);
+}

@@ -513,25 +513,9 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
             }
             Err(_) => interrupt(env, launch).await,
         },
-        LaunchState::InputOk => {
-            // Persisted before the start hook, so a crash here never restarts the workflow.
-            match advance(env, launch, |next| next.state = LaunchState::Executing) {
-                Ok(()) => match bounded(env.workload.start(&launch_id)).await {
-                    Ok(()) => Ok(Step::Moved),
-                    Err(_) => interrupt(env, launch).await,
-                },
-                // The Executing record may have reached the disk before the sync
-                // failed. Memory then says executing, but start never ran here, so
-                // the workflow must not be polled. Wind it down instead.
-                Err(error) => {
-                    if launch.ledger().state == LaunchState::Executing {
-                        interrupt(env, launch).await
-                    } else {
-                        Err(error)
-                    }
-                }
-            }
-        }
+        LaunchState::InputOk => start_workload(env, launch).await,
+        // A retry after a failed commit can find this without a start.
+        LaunchState::Executing if !launch.started => interrupt(env, launch).await,
         LaunchState::Executing => match bounded(env.workload.poll(&launch_id)).await {
             Ok(WorkloadPoll::Running) => Ok(Step::Waiting),
             Ok(WorkloadPoll::Done) => {
@@ -565,6 +549,30 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
         | LaunchState::Failed
         | LaunchState::Interrupted
         | LaunchState::ClosedUnconfirmed => Ok(Step::Waiting),
+    }
+}
+
+async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
+    let launch_id = launch.ledger().launch_id.clone();
+    // Persisted before the start hook, so a crash here never restarts the workflow.
+    match advance(env, launch, |next| next.state = LaunchState::Executing) {
+        Ok(()) => match bounded(env.workload.start(&launch_id)).await {
+            Ok(()) => {
+                launch.started = true;
+                Ok(Step::Moved)
+            }
+            Err(_) => interrupt(env, launch).await,
+        },
+        // The Executing record may have reached the disk before the sync
+        // failed. Memory then says executing, but start never ran here, so
+        // the workflow must not be polled. Wind it down instead.
+        Err(error) => {
+            if launch.ledger().state == LaunchState::Executing {
+                interrupt(env, launch).await
+            } else {
+                Err(error)
+            }
+        }
     }
 }
 
@@ -753,8 +761,8 @@ fn flag_if_overdue(env: &Env<'_>, launch: &mut Launch, now: u64) -> Result<Step,
 enum HuntOutcome {
     /// The listing worked, and every listed VM answered with another nonce.
     Clear,
-    /// A VM proved our nonce. The hunt tried to terminate it, and the record
-    /// stays open until that VM is confirmed gone.
+    /// A VM proved our nonce. The hunt tried to terminate it, and this pass
+    /// keeps the record open.
     Matched,
     /// A VM did not answer, or the listing failed, so the hunt cannot say what runs.
     Dirty,
