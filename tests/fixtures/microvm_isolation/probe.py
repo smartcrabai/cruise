@@ -289,8 +289,22 @@ def bridged_worker(command, guest):
     worker = guest / "jcode"
     worker.write_text(f"#!/bin/sh\nexec {command}\n")
     worker.chmod(0o700)
-    agent = [runtime, "internal", "microvm-guest", "--jcode", str(worker), "--workdir", str(workdir)]
-    return shlex.join([runtime, "internal", "microvm-bridge", "--workdir", str(workdir), "--", *agent]), str(workdir)
+    # The guest runs on this host, which has a route out and no PID 1. Only this
+    # test flag lets it start; the launcher never passes it.
+    agent = [runtime, "internal", "microvm-guest", "--jcode", str(worker), "--workdir", str(workdir),
+             "--without-isolation-checks"]
+    command = write_command_file(guest / "guest-command.json", agent)
+    return shlex.join([runtime, "internal", "microvm-bridge", "--workdir", str(workdir), "--command-file", str(command)]), str(workdir)
+
+
+def write_command_file(path, command):
+    """The bridge reads its guest command from a file only this user can read."""
+    if path.exists():
+        path.unlink()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as file:
+        json.dump(list(command), file)
+    return path
 
 
 def configure_provider(jcode, model, env, repo, credential=None, credential_file=None):

@@ -78,7 +78,7 @@ def docker_args(args, name):
                        for arg in ("--env", f"{name_case}=")]
     return [DOCKER, "--config", str(args.docker_config), "--host", args.docker_host,
             "run", "--rm", "-i", "--name", name, "--platform", args.platform,
-            "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/fixture:exec", "--tmpfs", "/tmp",
+            "--pull", "never", "--network", "none", "--dns", "127.0.0.1", "--read-only", "--tmpfs", "/fixture:exec", "--tmpfs", "/tmp",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--env", "HOME=/fixture/home",
             "--env", "JCODE_HOME=/fixture/home", "--env", "JCODE_NO_TELEMETRY=1",
             *proxy_overrides, args.image]
@@ -135,7 +135,8 @@ def launch_script(args, root, archive, blocks, name):
     script.chmod(0o700)
     if not args.runtime:
         return script
-    bridge = [str(args.runtime), "internal", "microvm-bridge", "--workdir", WORKSPACE, "--", str(script)]
+    command = probe.write_command_file(root / "guest-command.json", [str(script)])
+    bridge = [str(args.runtime), "internal", "microvm-bridge", "--workdir", WORKSPACE, "--command-file", str(command)]
     outer = root / "bridge-worker.sh"
     # The bridge replaces the shell here for the same reason.
     outer.write_text('#!/bin/bash\n'

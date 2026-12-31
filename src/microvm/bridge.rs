@@ -12,19 +12,22 @@ use super::proxy::{self, GO_CHECKSUM_DB_HELP};
 use super::records::{Recorder, State};
 use super::relay;
 use super::streams::Streams;
-use super::tunnel::{Channel, Frame, read_frames, read_lines, write_frames};
+use super::tunnel::{Channel, Frame, HEARTBEAT_INTERVAL, read_frames, read_lines, write_frames};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, interval, sleep_until, timeout};
 
 /// Longer than any Bash call plus the check that its processes stopped. The
 /// pinned jcode gives up on a call after the same time.
@@ -41,6 +44,10 @@ const MAX_STREAMED: usize = 64 * 1024 * 1024;
 const MAX_DIAGNOSTICS: u64 = 64 * 1024;
 /// Refused proxy requests shown on the host. A guest can cause any number.
 const MAX_SHOWN_REFUSALS: usize = 1000;
+/// The guest command is a JSON array of strings. Nothing larger is read.
+const MAX_COMMAND_FILE: u64 = 64 * 1024;
+const COMMAND_FILE_REFUSED: &str =
+    "the guest command file must be a regular file owned by this user with mode 0600";
 const QUEUE: usize = 16;
 
 #[derive(clap::Args, Debug)]
@@ -50,9 +57,11 @@ pub struct BridgeArgs {
     workdir: String,
     #[command(flatten)]
     relay: relay::Args,
-    /// Host command whose stdin and stdout reach the guest agent.
-    #[arg(last = true, required = true)]
-    command: Vec<OsString>,
+    /// JSON array of strings naming the host command whose stdin and stdout
+    /// reach the guest agent. The bridge deletes the file once it has read it.
+    /// Arguments stay out of argv, where other local users could read them.
+    #[arg(long)]
+    command_file: PathBuf,
 }
 
 /// Serve jcode on stdin and stdout until it disconnects. Returns the exit code.
@@ -84,9 +93,10 @@ async fn serve(
     upstream: proxy::Upstream,
     record: proxy::Record,
 ) -> io::Result<()> {
+    let command = take_guest_command(&args.command_file)?;
     let records = Recorder::from_env()?;
     let proxy = proxy::Relay::new(args.relay.policy()?, upstream, record)?;
-    let mut guest = start_guest(&args.command)?;
+    let mut guest = start_guest(&command)?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (guest.stdin.take(), guest.stdout.take(), guest.stderr.take())
     else {
@@ -103,6 +113,7 @@ async fn serve(
         payload: proxy.ca_certificate_pem().into(),
     };
     let _ = to_guest.send(certificate).await;
+    let heartbeat = tokio::spawn(send_heartbeats(to_guest.clone()));
     let (incoming, from_guest) = mpsc::channel(1);
     let reader = tokio::spawn(read_frames(stdout, incoming));
 
@@ -119,6 +130,7 @@ async fn serve(
     .await;
 
     // Closing both pipes tells the guest agent to stop its work and exit.
+    heartbeat.abort();
     writer.abort();
     reader.abort();
     let stopped = stop_guest(&mut guest).await;
@@ -131,6 +143,54 @@ async fn serve(
         Err(io::Error::other(
             "the guest agent did not confirm that its processes stopped",
         ))
+    }
+}
+
+/// Reads the guest command, then deletes the file that held it. Only this user
+/// may own it, and no error repeats its contents.
+fn take_guest_command(path: &Path) -> io::Result<Vec<OsString>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| io::Error::other(COMMAND_FILE_REFUSED))?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o600 {
+        return Err(io::Error::other(COMMAND_FILE_REFUSED));
+    }
+    let mut text = Vec::new();
+    (&mut file)
+        .take(MAX_COMMAND_FILE + 1)
+        .read_to_end(&mut text)?;
+    drop(file);
+    // Failing to delete it fails the bridge, so the arguments never outlive it.
+    std::fs::remove_file(path)?;
+    if text.len() as u64 > MAX_COMMAND_FILE {
+        return Err(io::Error::other("the guest command file is too large"));
+    }
+    let command: Vec<String> = serde_json::from_slice(&text)
+        .map_err(|_| io::Error::other("the guest command file is not a JSON array of strings"))?;
+    if command.is_empty() {
+        return Err(io::Error::other("the guest command file names no program"));
+    }
+    Ok(command.into_iter().map(OsString::from).collect())
+}
+
+/// The host's liveness signal. The guest agent stops its work when it misses
+/// too many of these, so a vanished host cannot leave processes running.
+async fn send_heartbeats(to_guest: mpsc::Sender<Frame>) {
+    let mut ticks = interval(HEARTBEAT_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let beat = Frame {
+            channel: Channel::Heartbeat,
+            payload: Vec::new(),
+        };
+        if to_guest.send(beat).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -220,6 +280,9 @@ impl Bridge {
             tokio::io::BufReader::new(tokio::io::stdin()),
             requests,
         ));
+        // jcode ends a turn with SIGTERM to its process group, which includes
+        // this bridge. That is a normal close: the guest must still stop its work.
+        let mut terminated = signal(SignalKind::terminate())?;
         loop {
             let deadline = self.pending.values().map(|pending| pending.deadline).min();
             let expired = async {
@@ -243,11 +306,15 @@ impl Bridge {
                     Some(Frame { channel: Channel::Authority, .. }) => {
                         return Err(io::Error::other("the guest sent a certificate"));
                     }
+                    Some(Frame { channel: Channel::Heartbeat, .. }) => {
+                        return Err(io::Error::other("the guest sent a heartbeat"));
+                    }
                     None => return Err(io::Error::other("the guest connection was lost")),
                 },
                 () = expired => {
                     return Err(io::Error::other("the guest did not reply in time"));
                 }
+                _ = terminated.recv() => return Ok(()),
             }
         }
     }
