@@ -31,6 +31,8 @@ use super::streams::Streams;
 use super::tunnel::{Channel, Frame, HEARTBEAT_INTERVAL, read_frames, write_frames};
 use crate::error::{CruiseError, Result};
 use crate::microvm::config::NetworkConfig;
+use crate::microvm::host_release::HostRelease;
+use crate::step_workspace::GuestPrompt;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -44,11 +46,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-const QUEUE: usize = 16;
+pub(super) const QUEUE: usize = 16;
 /// Receives one streamed output chunk of a call.
 type ChunkSink<'a> = &'a mut (dyn FnMut(Stream, &str) + Send);
 /// Base64 bytes per `write` call. One frame holds far more, but a smaller chunk
@@ -205,17 +207,17 @@ fn write_connect_config(path: &Path, endpoint: &str, token: &str) -> io::Result<
 }
 
 /// One message of the tool channel routed to its call.
-enum ToolEvent {
-    Chunk {
-        stream: Stream,
-        data: String,
-    },
-    Result {
-        output: String,
-        error: Option<String>,
-    },
+pub(super) enum ToolEvent {
+    Reply(Reply),
     /// The tunnel broke or the guest broke the protocol.
     Broken,
+}
+
+/// Who waits for the answers to one call.
+pub(super) enum Caller {
+    Waiting(mpsc::Sender<ToolEvent>),
+    /// The call was given up. An answer that is already on its way is dropped.
+    Gone,
 }
 
 /// Most output one call may stream before the session is broken.
@@ -224,16 +226,16 @@ const MAX_CALL_OUTPUT: usize = 64 * 1024 * 1024;
 /// The live tunnel of one launch. Command steps clone the channel that owns
 /// it, so parallel steps share the VM like they share a worktree locally.
 pub(crate) struct Tunnel {
-    inner: Arc<TunnelInner>,
+    pub(super) inner: Arc<TunnelInner>,
 }
 
-struct TunnelInner {
-    to_guest: mpsc::Sender<Frame>,
-    pending: Mutex<HashMap<u64, mpsc::Sender<ToolEvent>>>,
+pub(super) struct TunnelInner {
+    pub(super) to_guest: mpsc::Sender<Frame>,
+    pending: Mutex<HashMap<u64, Caller>>,
     next_id: AtomicU64,
     /// Once broken, every call fails. A broken tunnel never recovers, because
     /// the VM serves one session in its lifetime.
-    broken: AtomicBool,
+    pub(super) broken: watch::Sender<bool>,
     closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Run only after the input stream is closed: it kills a child that does
@@ -242,8 +244,97 @@ struct TunnelInner {
 }
 
 impl TunnelInner {
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, mpsc::Sender<ToolEvent>>> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, HashMap<u64, Caller>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_open(&self) -> bool {
+        !*self.broken.borrow()
+    }
+
+    /// Reserve an id whose answers go to `events`.
+    pub(super) fn register(&self, events: mpsc::Sender<ToolEvent>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(id, Caller::Waiting(events));
+        id
+    }
+
+    /// One exec-worker call. Chunks go to `on_chunk` as they arrive. The
+    /// answer is the worker's result; only the harness's own marker inside the
+    /// streamed output is interpreted, never the result's text.
+    pub(super) async fn call(
+        self: &Arc<Self>,
+        name: &str,
+        input: Value,
+        timeout_ms: u64,
+        mut on_chunk: Option<ChunkSink<'_>>,
+    ) -> std::result::Result<(String, Option<String>), GuestError> {
+        let broken = || GuestError::Transport("the session ended".into());
+        if !self.is_open() {
+            return Err(broken());
+        }
+        let (events, mut receiver) = mpsc::channel(QUEUE);
+        let id = self.register(events);
+        let request = json!({
+            "type": "call",
+            "id": id,
+            "name": name,
+            "input": input,
+            "session_id": format!("microvm-{id}"),
+            "message_id": format!("message-{id}"),
+            "tool_call_id": format!("microvm-call-{id}"),
+            "working_dir": null,
+        });
+        let frame = Frame {
+            channel: Channel::Tool,
+            payload: serde_json::to_vec(&request)
+                .map_err(|error| GuestError::Transport(error.to_string()))?,
+        };
+        if self.to_guest.send(frame).await.is_err() {
+            self.lock().remove(&id);
+            return Err(broken());
+        }
+        let deadline = Duration::from_millis(timeout_ms + 30_000);
+        let mut buffered = 0_usize;
+        let outcome = timeout(deadline, async {
+            loop {
+                match receiver.recv().await {
+                    Some(ToolEvent::Reply(Reply::OutputChunk { stream, data, .. })) => {
+                        // The guest is hostile: what the host buffers is capped.
+                        buffered = buffered.saturating_add(data.len());
+                        if buffered > MAX_CALL_OUTPUT {
+                            break_session(self);
+                            return Err(GuestError::Transport(
+                                "the guest sent too much output".into(),
+                            ));
+                        }
+                        if let Some(on_chunk) = on_chunk.as_deref_mut() {
+                            on_chunk(stream, &data);
+                        }
+                    }
+                    Some(ToolEvent::Reply(Reply::Result { output, error, .. })) => {
+                        return Ok((output, error));
+                    }
+                    Some(ToolEvent::Reply(Reply::EnvInfo { .. })) => {
+                        break_session(self);
+                        return Err(GuestError::Transport(
+                            "the guest answered a call that is not open".into(),
+                        ));
+                    }
+                    Some(ToolEvent::Broken) | None => return Err(broken()),
+                }
+            }
+        })
+        .await;
+        if let Ok(result) = outcome {
+            self.lock().remove(&id);
+            return result;
+        }
+        // The answer may still come, and must not count as unasked for.
+        self.lock().insert(id, Caller::Gone);
+        Err(GuestError::Transport(
+            "the guest did not answer in time".into(),
+        ))
     }
 }
 
@@ -257,7 +348,7 @@ impl Tunnel {
             to_guest,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            broken: AtomicBool::new(false),
+            broken: watch::Sender::new(false),
             closed: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             reaper: Mutex::new(None),
@@ -289,87 +380,36 @@ impl Tunnel {
         Ok(Self { inner })
     }
 
-    /// Whether the session can still carry a call.
-    pub(crate) fn is_open(&self) -> bool {
-        !self.inner.broken.load(Ordering::Acquire)
+    /// Run `task` until the session closes.
+    pub(super) fn keep(&self, task: JoinHandle<()>) {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(task);
     }
 
-    fn broken() -> GuestError {
-        GuestError::Transport("the session ended".into())
-    }
-
-    /// One exec-worker call. Chunks go to `on_chunk` as they arrive. The
-    /// answer is the worker's result; only the harness's own marker inside the
-    /// streamed output is interpreted, never the result's text.
+    /// See [`TunnelInner::call`].
     async fn call(
         &self,
         name: &str,
         input: Value,
         timeout_ms: u64,
-        mut on_chunk: Option<ChunkSink<'_>>,
+        on_chunk: Option<ChunkSink<'_>>,
     ) -> std::result::Result<(String, Option<String>), GuestError> {
-        if !self.is_open() {
-            return Err(Self::broken());
-        }
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let (events, mut receiver) = mpsc::channel(QUEUE);
-        self.inner.lock().insert(id, events);
-        let request = json!({
-            "type": "call",
-            "id": id,
-            "name": name,
-            "input": input,
-            "session_id": format!("microvm-{id}"),
-            "message_id": format!("message-{id}"),
-            "tool_call_id": format!("microvm-call-{id}"),
-            "working_dir": null,
-        });
-        let frame = Frame {
-            channel: Channel::Tool,
-            payload: serde_json::to_vec(&request)
-                .map_err(|error| GuestError::Transport(error.to_string()))?,
-        };
-        if self.inner.to_guest.send(frame).await.is_err() {
-            self.inner.lock().remove(&id);
-            return Err(Self::broken());
-        }
-        let deadline = Duration::from_millis(timeout_ms + 30_000);
-        let mut buffered = 0_usize;
-        let outcome = timeout(deadline, async {
-            loop {
-                match receiver.recv().await {
-                    Some(ToolEvent::Chunk { stream, data }) => {
-                        // The guest is hostile: what the host buffers is capped.
-                        buffered = buffered.saturating_add(data.len());
-                        if buffered > MAX_CALL_OUTPUT {
-                            break_session(&self.inner);
-                            return Err(GuestError::Transport(
-                                "the guest sent too much output".into(),
-                            ));
-                        }
-                        if let Some(on_chunk) = on_chunk.as_deref_mut() {
-                            on_chunk(stream, &data);
-                        }
-                    }
-                    Some(ToolEvent::Result { output, error }) => return Ok((output, error)),
-                    Some(ToolEvent::Broken) | None => return Err(Self::broken()),
-                }
-            }
-        })
-        .await;
-        self.inner.lock().remove(&id);
-        match outcome {
-            Ok(result) => result,
-            Err(_) => Err(GuestError::Transport(
-                "the guest did not answer in time".into(),
-            )),
-        }
+        self.inner.call(name, input, timeout_ms, on_chunk).await
     }
 
     /// Cancel every open call. Best effort: the worker drops cancelled calls,
     /// and the guest agent stops their processes.
     fn cancel_open(&self) {
-        let ids: Vec<u64> = self.inner.lock().keys().copied().collect();
+        let ids: Vec<u64> = self
+            .inner
+            .lock()
+            .iter()
+            .filter(|(_, caller)| matches!(caller, Caller::Waiting(_)))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let payload =
                 serde_json::to_vec(&json!({"type": "cancel", "id": id})).unwrap_or_default();
@@ -413,7 +453,7 @@ impl Tunnel {
         if let Some(reaper) = reaper {
             let _ = timeout(REAP_GRACE * 2, reaper()).await;
         }
-        self.inner.broken.store(true, Ordering::Release);
+        self.inner.broken.send_replace(true);
     }
 }
 
@@ -483,27 +523,27 @@ async fn dispatch(
                     break_session(&inner);
                     return;
                 }
-                let (id, event) = match reply {
-                    Reply::OutputChunk { id, stream, data } => {
-                        (id, ToolEvent::Chunk { stream, data })
+                let sender = {
+                    let mut pending = inner.lock();
+                    match pending.get(&reply.id()) {
+                        Some(Caller::Waiting(sender)) => Some(Some(sender.clone())),
+                        Some(Caller::Gone) => {
+                            if reply.is_last() {
+                                pending.remove(&reply.id());
+                            }
+                            Some(None)
+                        }
+                        None => None,
                     }
-                    Reply::Result {
-                        id, output, error, ..
-                    } => (id, ToolEvent::Result { output, error }),
-                    Reply::EnvInfo { id, .. } => (
-                        id,
-                        ToolEvent::Result {
-                            output: String::new(),
-                            error: None,
-                        },
-                    ),
                 };
-                let sender = inner.lock().get(&id).cloned();
                 let Some(sender) = sender else {
                     break_session(&inner);
                     return;
                 };
-                let _ = sender.send(event).await;
+                let Some(sender) = sender else {
+                    continue;
+                };
+                let _ = sender.send(ToolEvent::Reply(reply)).await;
             }
             Frame {
                 channel: Channel::Proxy,
@@ -526,10 +566,11 @@ async fn dispatch(
 }
 
 fn break_session(inner: &Arc<TunnelInner>) {
-    inner.broken.store(true, Ordering::Release);
-    let senders: Vec<mpsc::Sender<ToolEvent>> = inner.lock().values().cloned().collect();
-    for sender in senders {
-        let _ = sender.try_send(ToolEvent::Broken);
+    inner.broken.send_replace(true);
+    for caller in inner.lock().values() {
+        if let Caller::Waiting(sender) = caller {
+            let _ = sender.try_send(ToolEvent::Broken);
+        }
     }
 }
 
@@ -595,6 +636,19 @@ pub struct GuestChannel {
     /// The transfer scratch directory, outside the workspace so the export's
     /// `git add --all` never packs it.
     scratch: String,
+    /// The launch's private host directory, for the bridges' sockets.
+    home: PathBuf,
+    prompts: Option<Arc<PromptSetup>>,
+}
+
+/// What prompt steps need besides the tunnel. The model runs on the host in the
+/// pinned jcode release; its tools reach the guest through a bridge.
+#[derive(Debug)]
+pub(crate) struct PromptSetup {
+    pub(crate) release: HostRelease,
+    /// Absolute path of the cruise binary that provides the bridge.
+    pub(crate) cruise: PathBuf,
+    pub(crate) base_commit: String,
 }
 
 impl std::fmt::Debug for GuestChannel {
@@ -606,13 +660,46 @@ impl std::fmt::Debug for GuestChannel {
 }
 
 impl GuestChannel {
-    pub(crate) fn new(tunnel: Tunnel, workdir: String) -> Self {
+    pub(crate) fn new(tunnel: Tunnel, workdir: String, home: PathBuf) -> Self {
         Self {
+            home,
+            prompts: None,
             tunnel: Arc::new(tunnel),
             transfer: Arc::new(AsyncMutex::new(())),
             workdir,
             scratch: format!("/tmp/cruise-transfer-{}", uuid::Uuid::new_v4().simple()),
         }
+    }
+
+    /// Let this channel run prompt steps too.
+    pub(crate) fn with_prompts(mut self, setup: PromptSetup) -> Self {
+        self.prompts = Some(Arc::new(setup));
+        self
+    }
+
+    /// Put a text file into a new directory outside the guest workspace, where
+    /// steps can read it and the export does not see it. Returns its path.
+    pub(crate) async fn write_input(&self, name: &str, text: &str) -> Result<PathBuf> {
+        let directory = format!("/tmp/cruise-input-{}", uuid::Uuid::new_v4().simple());
+        let outcome = self
+            .bash(
+                &format!("mkdir -m 700 {}", shell_quote(&directory)),
+                &HashMap::new(),
+                TRANSFER_TIMEOUT_MS,
+                None,
+            )
+            .await
+            .map_err(CruiseError::from)?;
+        if outcome.exit_code != 0 {
+            return Err(CruiseError::Other(
+                "microVM guest: the input directory could not be created".into(),
+            ));
+        }
+        let path = format!("{directory}/{name}");
+        self.write_file(&path, text)
+            .await
+            .map_err(CruiseError::from)?;
+        Ok(path.into())
     }
 
     fn scratch(&self) -> String {
@@ -700,17 +787,13 @@ impl GuestChannel {
         })
     }
 
-    /// Write base64 text as one file through the `write` tool.
-    async fn write_base64_part(
-        &self,
-        path: &str,
-        base64_text: &str,
-    ) -> std::result::Result<(), GuestError> {
+    /// Write text as one file through the `write` tool.
+    async fn write_file(&self, path: &str, text: &str) -> std::result::Result<(), GuestError> {
         let (.., error) = self
             .tunnel
             .call(
                 "write",
-                json!({"file_path": path, "content": base64_text}),
+                json!({"file_path": path, "content": text}),
                 TRANSFER_TIMEOUT_MS,
                 None,
             )
@@ -749,7 +832,7 @@ impl GuestChannel {
             let part = format!("{scratch}/pack.b64.part{index:04}");
             let text = std::str::from_utf8(chunk)
                 .map_err(|_| CruiseError::Other("base64 is not UTF-8".into()))?;
-            self.write_base64_part(&part, text)
+            self.write_file(&part, text)
                 .await
                 .map_err(CruiseError::from)?;
         }
@@ -1331,6 +1414,49 @@ impl crate::step_workspace::GuestWorkspace for GuestChannel {
     fn tree_id(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(self.tree_id())
     }
+
+    fn open_prompt(&self) -> Result<GuestPrompt> {
+        let failed = |reason: String| {
+            CruiseError::Other(format!("microVM prompt steps cannot run: {reason}"))
+        };
+        let setup = self
+            .prompts
+            .as_ref()
+            .ok_or_else(|| failed("the launch has no host jcode release".into()))?;
+        let cruise = setup
+            .cruise
+            .to_str()
+            .ok_or_else(|| failed("the path of cruise is not UTF-8".into()))?;
+        // Unix limits a socket's whole path to about 100 bytes, so the name is short.
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let socket = self.home.join(&name[..8]);
+        let path = socket
+            .to_str()
+            .ok_or_else(|| failed("the state directory's path is not UTF-8".into()))?;
+        let worker_command = format!(
+            "{} internal microvm-bridge --workdir {} --attach {}",
+            shell_quote(cruise),
+            shell_quote(&self.workdir),
+            shell_quote(path),
+        );
+        let lease = self
+            .tunnel
+            .lend(socket.clone(), self.workdir.clone())
+            .map_err(|error| {
+                failed(format!(
+                    "the bridge socket {} could not be opened: {error}; a shorter XDG_STATE_HOME helps when the path is too long",
+                    socket.display()
+                ))
+            })?;
+        Ok(GuestPrompt {
+            release: setup.release.clone(),
+            worker_command,
+            workdir: self.workdir.clone(),
+            base_commit: setup.base_commit.clone(),
+            branch: pack::guest_branch().to_owned(),
+            end: Box::new(move || lease.end()),
+        })
+    }
 }
 
 /// The directory holding every launch's host state, next to the ledger
@@ -1543,7 +1669,7 @@ impl MicrovmWorkload {
             .map_err(|error| HookError(format!("the egress relay did not start: {error}")))?;
         let tunnel = Tunnel::start(session, Arc::new(relay))
             .map_err(|error| HookError(format!("the tunnel did not start: {error}")))?;
-        let channel = GuestChannel::new(tunnel, workdir);
+        let channel = GuestChannel::new(tunnel, workdir, home.clone());
         // The session is proven open by a real exchange.
         channel
             .bash("true", &HashMap::new(), TRANSFER_TIMEOUT_MS, None)

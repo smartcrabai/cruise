@@ -1,6 +1,10 @@
 //! Host end of the experimental tool boundary, run by jcode as its execution
 //! worker. It forwards workspace tool calls to the guest agent and never runs,
 //! repeats or redirects one itself.
+//!
+//! It either starts the guest command that reaches the agent and relays the
+//! guest's network traffic too, or attaches to a launch whose driver already
+//! owns the tunnel (`attach`). An attached bridge carries tool messages only.
 
 #[cfg(test)]
 #[path = "bridge_tests.rs"]
@@ -23,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -61,8 +66,18 @@ pub struct BridgeArgs {
     /// `argv` is visible to other local users in the process table. The bridge
     /// only reads the file: the launcher owns it and removes it when the attempt
     /// ends, so every launch of the same worker command can read it again.
-    #[arg(long)]
-    command_file: PathBuf,
+    #[arg(long, required_unless_present = "attach")]
+    command_file: Option<PathBuf>,
+    /// Socket of the launch driver whose tunnel this bridge uses instead of a
+    /// guest command. The driver's own egress rules apply.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "command_file", "mode", "no_default_domains", "allow", "allow_write",
+            "nat64_prefix", "no_network_specific_translation",
+        ],
+    )]
+    attach: Option<PathBuf>,
 }
 
 /// The guest command as the launcher writes it. Its `env` reaches the transport
@@ -104,7 +119,14 @@ async fn serve(
     upstream: proxy::Upstream,
     record: proxy::Record,
 ) -> io::Result<()> {
-    let command = take_guest_command(&args.command_file)?;
+    if let Some(socket) = &args.attach {
+        return serve_attached(socket, args.workdir).await;
+    }
+    let command_file = args
+        .command_file
+        .as_deref()
+        .ok_or_else(|| io::Error::other("the guest command file is missing"))?;
+    let command = take_guest_command(command_file)?;
     let records = Recorder::from_env()?;
     let proxy = proxy::Relay::new(args.relay.policy()?, upstream, record)?;
     let mut guest = start_guest(&command)?;
@@ -133,8 +155,7 @@ async fn serve(
         records,
         pending: HashMap::new(),
         cancelled: HashSet::new(),
-        streams: Streams::new(to_guest.clone()),
-        proxy: Arc::new(proxy),
+        relay: Some((Streams::new(to_guest.clone()), Arc::new(proxy))),
         to_guest,
     }
     .exchange(from_guest)
@@ -155,6 +176,27 @@ async fn serve(
             "the guest agent did not confirm that its processes stopped",
         ))
     }
+}
+
+/// Serve jcode over the tunnel of a launch that is already running. Leaving
+/// tells the driver to cancel whatever is still open.
+async fn serve_attached(socket: &Path, workdir: String) -> io::Result<()> {
+    let records = Recorder::from_env()?;
+    let (read, write) = UnixStream::connect(socket).await?.into_split();
+    let (to_guest, outgoing) = mpsc::channel(QUEUE);
+    tokio::spawn(write_frames(write, outgoing));
+    let (incoming, from_guest) = mpsc::channel(1);
+    tokio::spawn(read_frames(read, incoming));
+    Bridge {
+        workdir,
+        records,
+        pending: HashMap::new(),
+        cancelled: HashSet::new(),
+        relay: None,
+        to_guest,
+    }
+    .exchange(from_guest)
+    .await
 }
 
 /// Reads the guest command. Only this user may own the file, and no error
@@ -286,8 +328,8 @@ struct Bridge {
     /// A reply can already be on its way when its call is cancelled.
     cancelled: HashSet<u64>,
     to_guest: mpsc::Sender<Frame>,
-    streams: Streams,
-    proxy: Arc<proxy::Relay>,
+    /// The guest's network traffic. `None` when the launch's driver relays it.
+    relay: Option<(Streams, Arc<proxy::Relay>)>,
 }
 
 impl Bridge {
@@ -323,7 +365,11 @@ impl Bridge {
                         self.on_reply(&payload).await?;
                     }
                     Some(Frame { channel: Channel::Proxy, payload }) => {
-                        self.streams.receive_from_guest(&payload, &self.proxy)?;
+                        let (streams, proxy) = self
+                            .relay
+                            .as_ref()
+                            .ok_or_else(|| io::Error::other("the driver sent network traffic"))?;
+                        streams.receive_from_guest(&payload, proxy)?;
                     }
                     Some(Frame { channel: Channel::Authority, .. }) => {
                         return Err(io::Error::other("the guest sent a certificate"));

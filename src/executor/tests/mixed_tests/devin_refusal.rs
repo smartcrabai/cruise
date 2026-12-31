@@ -1031,7 +1031,7 @@ async fn proven_refusal_does_not_block_replay_of_a_later_unstarted_sdk() {
                 permission_rejected: Vec::new(),
             }),
             None,
-            false,
+            (false, true),
             |sdk, selected_model, cooldown_model| match sdk {
                 Sdk::Devin => stream_devin_agent(
                     build_devin_config(&req, selected_model)?,

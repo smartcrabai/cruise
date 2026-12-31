@@ -2,6 +2,7 @@
 //! rejects before starting the SDK or worker.
 
 use super::*;
+use crate::microvm::host_release::HostRelease;
 use crate::tool_policy::{RuleSource, ShellRule};
 use serde::Deserialize;
 use std::io::Write as _;
@@ -149,6 +150,8 @@ struct Fixture {
     permission: crate::config::PermissionMode,
     #[serde(default)]
     shell_rule: bool,
+    #[serde(default)]
+    without_tools: bool,
     keep_session_home: bool,
     resume: Option<String>,
 }
@@ -168,7 +171,6 @@ fn launch_fixture_child() {
         Arc::new(|_| Ok("MICROVM_CRUISE_TOOL_OK".into())),
     );
     let config = JcodeRunnerConfig {
-        binary: Some(fixture.binary),
         cwd: Some(fixture.cwd),
         provider: Some("microvm-local".into()),
         model: Some("microvm-fixture".into()),
@@ -191,14 +193,21 @@ fn launch_fixture_child() {
         },
         ..Default::default()
     };
-    let events = match stream_microvm_agent(
-        config,
-        fixture.prompt,
-        fixture.worker,
-        fixture.guest_workdir,
-        fixture.base_commit,
-        fixture.branch,
-    ) {
+    let guest = if fixture.without_tools {
+        microvm::Guest::without_tools(HostRelease::pinned(fixture.binary))
+    } else {
+        microvm::Guest {
+            release: HostRelease::pinned(fixture.binary),
+            worker_command: fixture.worker,
+            workdir: fixture.guest_workdir,
+            base: Some(microvm::Base {
+                commit: fixture.base_commit,
+                branch: fixture.branch,
+            }),
+            end: None,
+        }
+    };
+    let events = match stream_attempt(config, fixture.prompt, LaunchMode::MicroVm(guest)) {
         Ok(events) => events,
         Err(
             crate::executor::PromptAttemptError::Safe(error)
@@ -326,6 +335,13 @@ fn microvm_routes_tools_without_host_credentials_or_workflow_env() {
 #[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
 fn microvm_rejects_explicit_forbidden_tool_requests() {
     verify("microvm-forbidden-tools");
+}
+
+/// The mode that writes a pull request's text from guest-made content.
+#[test]
+#[ignore = "requires pinned jcode; run scripts/check_microvm_isolation.sh"]
+fn microvm_without_tools_offers_and_runs_only_the_requests_own_tool() {
+    verify("microvm-without-tools");
 }
 
 #[test]

@@ -5329,9 +5329,10 @@ fn prepare_create_pr(
                 "pull-request creation is disabled by the workflow config".to_string(),
             ));
         }
-        // After-PR steps would otherwise run on the host.
+        // After-PR steps would otherwise run on the host, whatever the runner is
+        // set to by now.
         #[cfg(feature = "microvm-experimental")]
-        if runner_is_microvm()? {
+        if state.microvm_imported_ref.is_some() || runner_is_microvm()? {
             ensure_runner_admits(&state, &compiled, WorkspaceMode::Worktree)?;
         }
         let ctx = state.worktree_context().ok_or_else(|| {
@@ -5620,7 +5621,7 @@ fn setup_run_blocking(
         config,
         after_pr,
         options.max_retries_override,
-        microvm,
+        microvm || state.microvm_run,
     )?;
     #[cfg(feature = "microvm-experimental")]
     if microvm {
@@ -5670,13 +5671,18 @@ fn ensure_runner_admits(
         .quint_run
         .as_ref()
         .is_some_and(crate::quint_workflow::Run::enabled);
-    let shape = admission::shape_of(
-        compiled,
-        workspace_mode,
-        state.exec,
-        feature_evidence,
-        quint_review,
-    );
+    let shape = admission::RunShape {
+        existing_pr: state.pr_target.is_some(),
+        attachments: !state.attachments.is_empty(),
+        manager_task: state.managed_child.is_some(),
+        ..admission::shape_of(
+            compiled,
+            workspace_mode,
+            state.exec,
+            feature_evidence,
+            quint_review,
+        )
+    };
     let refused = admission::refusals(&shape);
     if !refused.is_empty() {
         return Err(CruiseError::Other(admission::refusal_message(&refused)));
@@ -5741,7 +5747,9 @@ fn prepare_run_graph(
         // A microVM run starts a fresh VM seeded from the host worktree,
         // which never receives the guest-side effects of earlier steps.
         // Resuming mid-graph would skip steps whose work is not in the VM,
-        // so the workflow restarts from its first step.
+        // so the workflow restarts from its first step. A local run after a
+        // microVM run does too, and so gets no guest text from its checkpoint.
+        dag.state.execution_id.clone_from(&state.execution_id);
         dag.start.clone()
     } else {
         crate::graph::persistence::prepare_resume(
@@ -5837,7 +5845,25 @@ fn prepare_run_inputs(
             setup.state.current_step_is_node_id = true;
             setup.state.has_dag = true;
         }
+        if setup.state.microvm_run
+            && setup.state.execution_stage == crate::session::SessionExecutionStage::Main
+        {
+            // Once the flag below is cleared, nothing else keeps a run from
+            // continuing at the guest's position. So the position goes first.
+            match std::fs::remove_file(manager.dag_path(&setup.state.id)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+            setup.state.current_step = None;
+            setup.state.current_step_is_node_id = false;
+            setup.state.has_dag = false;
+        }
         setup.state.pr_skipped_reason = None;
+        // Only this run's own import may be published after it.
+        setup.state.microvm_imported_ref = None;
+        setup.state.microvm_run = setup.microvm;
         setup.state.phase = SessionPhase::Running;
         setup.state.set_runner_to_current_process();
         manager.save(&setup.state)
@@ -6259,7 +6285,7 @@ async fn execute_run(
     );
     let workflow = crate::telemetry::Operation::phase("workflow");
     // A microVM run starts its launch before the engine borrows the session.
-    // Its command steps then cross the tunnel through the guest workspace.
+    // Its steps then cross the tunnel through the guest workspace.
     #[cfg(all(unix, feature = "microvm-experimental"))]
     let guest_launch = if microvm {
         Some(start_guest_launch(manager, id, claim, setup, inputs).await?)
@@ -6314,6 +6340,10 @@ async fn execute_run(
     }
     #[cfg(all(unix, feature = "microvm-experimental"))]
     if let Some(launch) = guest_launch {
+        inputs.vars.set_named_file(
+            crate::session::PLAN_VAR,
+            setup.state.plan_path(&manager.sessions_dir()),
+        );
         finish_guest_launch(manager, launch, &execution, setup, &on_log).await?;
     }
     refresh_run_after_execution(manager, id, setup, inputs, &mut execution);
@@ -6334,9 +6364,6 @@ async fn execute_run(
         Err(error) => Err(error),
         Ok(_) if claim.token().is_cancelled() => Err(CruiseError::Interrupted),
         Ok(result) if setup.state.exec => Ok(result.failed),
-        // A microVM run's results are the imported reference; the local
-        // worktree was only the launch's base and has nothing to publish.
-        Ok(result) if microvm => Ok(result.failed),
         Ok(result) => {
             let failed = result.failed;
             let worktree = match &setup.workspace {
@@ -6359,7 +6386,8 @@ async fn execute_run(
 }
 /// Start a microVM run's launch and install its guest workspace as the
 /// tracker's workspace. The launch's driver task runs in the background; this
-/// task waits only until the VM is ready to run the workflow's command steps.
+/// task waits only until the VM is ready to run the workflow's steps. Until the
+/// launch is finished, `{plan}` names the plan's copy in the guest.
 /// A launch that cannot start fails the run before any step runs.
 #[cfg(all(unix, feature = "microvm-experimental"))]
 async fn start_guest_launch(
@@ -6369,15 +6397,15 @@ async fn start_guest_launch(
     setup: &mut RunSetup,
     inputs: &mut RunInputs,
 ) -> Result<crate::microvm::session::GuestRun> {
-    // A re-run must not keep the previous attempt's reference: the field is
-    // cleared before anything starts, and only this run's own import sets it.
-    if setup.state.microvm_imported_ref.is_some()
-        && let Ok(mut state) = manager.load(id)
-    {
-        state.microvm_imported_ref = None;
-        manager.save(&state)?;
-        setup.state.microvm_imported_ref = None;
-    }
+    // Checked before the VM starts, because nothing useful could follow.
+    let release = if crate::microvm::admission::has_prompt_steps(&setup.compiled) {
+        let release = crate::microvm::host_release::HostRelease::locate()?;
+        release.verify().map_err(CruiseError::Other)?;
+        Some(release)
+    } else {
+        None
+    };
+    let plan_text = std::fs::read_to_string(setup.state.plan_path(&manager.sessions_dir()))?;
     let resolved = crate::app_config::AppConfig::load_runtime()?
         .microvm
         .resolve()?;
@@ -6393,8 +6421,19 @@ async fn start_guest_launch(
         // The image's entrypoint serves its workspace here.
         guest_workdir: "/workspace".into(),
     };
-    let (launch, workspace) =
-        crate::microvm::session::connect_guest(parts, plan, claim.token()).await?;
+    let (launch, workspace, guest_plan) = crate::microvm::session::connect_guest(
+        parts,
+        plan,
+        claim.token(),
+        crate::microvm::session::StepInputs {
+            release,
+            plan: Some(plan_text),
+        },
+    )
+    .await?;
+    if let Some(path) = guest_plan {
+        inputs.vars.set_named_file(crate::session::PLAN_VAR, path);
+    }
     inputs.tracker = crate::file_tracker::FileTracker::with_workspace(
         setup.workspace.path().to_path_buf(),
         workspace,
@@ -6435,7 +6474,15 @@ async fn finish_guest_launch(
             setup.state.microvm_imported_ref = Some(reference.clone());
             true
         }
-        _ => false,
+        Some(crate::microvm::pack::ImportOutcome::WorkflowChangesStopped { paths }) => {
+            let error = crate::worktree_pr::workflow_changes_error(paths);
+            on_log("info", &error.to_string());
+            if execution.is_ok() {
+                return Err(error);
+            }
+            false
+        }
+        None => false,
     };
     // A finished workflow only counts when its results actually came back:
     // the launch must be settled and terminated, and the import must have

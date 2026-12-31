@@ -104,6 +104,7 @@ async fn a_command_step_runs_in_the_guest_and_its_workspace_comes_back_as_a_ref(
             transport: Arc::new(DuplexTransport {
                 bin_dir: bin_dir(),
                 root: None,
+                frames: common::microvm_fakes::Frames::default(),
             }),
         },
         &resolved(),
@@ -184,6 +185,7 @@ async fn launch_in_guest(
             transport: Arc::new(DuplexTransport {
                 bin_dir: bin_dir(),
                 root: None,
+                frames: common::microvm_fakes::Frames::default(),
             }),
         },
         &resolved(),

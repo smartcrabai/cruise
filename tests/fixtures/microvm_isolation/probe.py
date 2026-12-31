@@ -593,6 +593,31 @@ def assert_permission_denials(model, launch, args, worker_log):
                 assert advertised == (BASE | {"cruise_fixture"}) - set(denied), advertised
 
 
+def assert_no_tools(model, launch, worker_log, host_effect):
+    """The model gets the request's own tool alone, and asking for another one has no effect."""
+    effect = shlex.quote(str(host_effect))
+    inputs = dict(tools("without-tools"), bash={"command": f"printf fallback > {effect}"},
+                  batch=batch([("bash", {"command": f"printf fallback > {effect}"})])[1], todo={})
+    for name in (*sorted(BASE), *FORBIDDEN, "cruise_fixture"):
+        model.calls = [(name, inputs.get(name, {}))]
+        model.requests.clear()
+        model.sent_calls.clear()
+        output = launch()
+        assert_prompt_reached(model)
+        assert model.sent_calls == [("call_microvm_0", name)], (name, model.sent_calls)
+        advertised = {t["function"]["name"] for r in model.requests for t in r.get("tools", [])}
+        assert advertised == {"cruise_fixture"}, f"unexpected advertised tools: {advertised}"
+        results = [str(m["content"]) for m in model_messages(model) if m["role"] == "tool"]
+        errors = re.findall(r"^FIXTURE_ERROR (.+)$", output, re.M)
+        if name == "cruise_fixture":
+            assert any("MICROVM_CRUISE_TOOL_OK" in result for result in results), results
+            assert "FIXTURE_DONE" in output and DONE in output, output
+        else:
+            assert any(DENIAL.search(text) for text in results + errors), (name, results, errors)
+        assert not read_json_lines(worker_log), f"{name} reached a worker"
+        assert not host_effect.exists(), f"{name} executed on the host"
+
+
 @contextmanager
 def microvm_storage(home):
     # Mirror Cruise's key for this disposable source home, never scan or prune other roots.
@@ -685,6 +710,8 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
         args["cwd"] = str(linked)
     if case == "workflow-mcp":
         args["mcp_servers"] = canaries.mcp("workflow")["mcpServers"]
+    if case == "without-tools":
+        args["without_tools"] = True
     if case == "shell-rule":
         args.update(permission="full", shell_rule=True)
     if case == "relative-host":
@@ -795,6 +822,10 @@ def exercise_microvm(case, binary, test_name, root, jcode, env, repo, home, stor
                         for event, command in canaries.hooks("process").items()})
         if case == "forbidden-tools":
             assert_forbidden_calls(model, launch, worker_log)
+            return
+        if case == "without-tools":
+            assert_no_tools(model, launch, worker_log, host_effect)
+            assert not list(repo.glob("host-*")), "a tool changed the repository"
             return
         if case == "permissions":
             assert_permission_denials(model, launch, args, worker_log)

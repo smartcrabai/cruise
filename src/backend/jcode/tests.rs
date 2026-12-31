@@ -88,12 +88,9 @@ fn ordinary_sdk_errors_recommend_the_managed_install() {
 #[test]
 fn microvm_sdk_errors_recommend_checking_the_pinned_release() {
     assert_sdk_remedies(
-        &LaunchMode::MicroVm(microvm::Guest {
-            worker_command: String::new(),
-            workdir: String::new(),
-            base_commit: String::new(),
-            branch: String::new(),
-        }),
+        &LaunchMode::MicroVm(microvm::Guest::without_tools(
+            crate::microvm::host_release::HostRelease::pinned(PathBuf::new()),
+        )),
         "checksum-verified MicroVM host jcode release",
         "cruise install jcode",
     );

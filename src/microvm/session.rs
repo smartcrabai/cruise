@@ -4,19 +4,23 @@
 //! one driver task per launch, and the run's own task stays in control of the
 //! workflow. The workload executor only hands the guest channel over once the
 //! launch's `start` hook fires, so the engine runs where it always runs, with
-//! every borrowed piece of the session around it, and only the command steps
-//! cross the tunnel. When the engine is over, the caller reports the workflow
+//! every borrowed piece of the session around it, and only the steps' commands
+//! and tool calls cross the tunnel. When the engine is over, the caller reports the workflow
 //! outcome through [`GuestRun::finish`], and the driver winds the launch down:
 //! partial results are collected either way.
 
 use super::aws::{AwsController, AwsEndpointSource, AwsSettings};
 use super::config::ResolvedMicrovm;
 use super::controller::Controller;
-use super::driver::{ConnectTransport, EndpointSource, Execution, GuestChannel, Transport};
+use super::driver::{
+    ConnectTransport, EndpointSource, Execution, GuestChannel, PromptSetup, Transport,
+};
+use super::host_release::HostRelease;
 use super::ledger::LedgerStore;
 use super::lifecycle::SystemClock;
 use super::run::{self, Finished, LaunchPlan};
 use crate::error::{CruiseError, Result};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -30,6 +34,9 @@ pub struct LaunchParts {
     pub endpoints: Arc<dyn EndpointSource>,
     pub transport: Arc<dyn Transport>,
     pub resolved: ResolvedMicrovm,
+    /// Absolute path of the cruise binary that provides the prompt steps'
+    /// bridge.
+    pub cruise: PathBuf,
 }
 
 /// The production pieces for one launch, from the resolved operator
@@ -77,8 +84,11 @@ async fn production_parts(resolved: ResolvedMicrovm) -> Result<LaunchParts> {
         store,
         controller: Arc::new(controller),
         endpoints,
-        transport: Arc::new(ConnectTransport { cruise }),
+        transport: Arc::new(ConnectTransport {
+            cruise: cruise.clone(),
+        }),
         resolved,
+        cruise,
     })
 }
 
@@ -209,23 +219,56 @@ impl GuestRun {
     }
 }
 
-/// Start a launch and wait until its guest workspace is ready for command
-/// steps. The returned [`Workspace`] runs every command through the VM; the
-/// [`GuestRun`] reports the workflow's outcome once the engine is over.
+/// What the workflow's steps need from this host inside the guest.
+pub(crate) struct StepInputs {
+    /// The release that runs prompt steps. Without one they are refused.
+    pub(crate) release: Option<HostRelease>,
+    /// The session's plan. Its host path means nothing in the guest.
+    pub(crate) plan: Option<String>,
+}
+
+/// Start a launch and wait until its guest workspace is ready for the steps.
+/// The returned [`Workspace`] runs every command and every prompt's tools
+/// through the VM; the [`GuestRun`] reports the workflow's outcome once the
+/// engine is over. The path is where the guest finds the plan.
 ///
 /// # Errors
 ///
 /// Returns an error when the launch ends before the workflow can start.
+///
+/// [`Workspace`]: crate::step_workspace::Workspace
 pub(crate) async fn connect_guest(
     parts: LaunchParts,
     plan: LaunchPlan,
     cancel: crate::cancellation::CancellationToken,
-) -> Result<(GuestRun, crate::step_workspace::Workspace)> {
+    inputs: StepInputs,
+) -> Result<(GuestRun, crate::step_workspace::Workspace, Option<PathBuf>)> {
+    let cruise = parts.cruise.clone();
+    let base_commit = plan.base.commit.clone();
     let mut run = start_guest_run(parts, plan, cancel);
-    let channel = run.channel().await?;
+    let mut channel = run.channel().await?;
+    if let Some(release) = inputs.release {
+        channel = channel.with_prompts(PromptSetup {
+            release,
+            cruise,
+            base_commit,
+        });
+    }
+    let plan = match inputs.plan {
+        None => None,
+        Some(text) => match channel.write_input("plan.md", &text).await {
+            Ok(path) => Some(path),
+            Err(error) => {
+                // The VM is up: wind it down before reporting why.
+                let _ = run.finish(Err(error.to_string())).await;
+                return Err(error);
+            }
+        },
+    };
     Ok((
         run,
         crate::step_workspace::Workspace::Guest(Arc::new(channel)),
+        plan,
     ))
 }
 
@@ -336,12 +379,13 @@ mod tests {
 /// dropped. Calls are serialized, so overriding tests never overlap.
 #[doc(hidden)]
 pub mod override_slot {
-    use super::{LaunchParts, ResolvedMicrovm};
+    use super::{HostRelease, LaunchParts, ResolvedMicrovm};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     type Factory = Box<dyn FnOnce(ResolvedMicrovm) -> LaunchParts + Send>;
 
     static SLOT: Mutex<Option<Factory>> = Mutex::new(None);
+    static HOST_RELEASE: Mutex<Option<HostRelease>> = Mutex::new(None);
     static SERIAL: Mutex<()> = Mutex::new(());
 
     /// Holds the slot for one test.
@@ -356,8 +400,23 @@ pub mod override_slot {
         Guard { _serial: serial }
     }
 
+    impl Guard {
+        /// Run the model with `release` until this guard is dropped.
+        pub fn use_host_release(&self, release: HostRelease) {
+            *HOST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner) = Some(release);
+        }
+    }
+
+    pub(in crate::microvm) fn host_release() -> Option<HostRelease> {
+        HOST_RELEASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
+            *HOST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner) = None;
             *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }

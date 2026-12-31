@@ -937,7 +937,7 @@ async fn strict_safe_sdk_refusal_stops_as_no_isolatable_candidate() {
             permission_rejected: Vec::new(),
         }),
         None,
-        true,
+        (true, true),
         |_, _, _| {
             Err(PromptAttemptError::Safe(CruiseError::IoError(
                 std::io::Error::from(std::io::ErrorKind::WouldBlock),
@@ -979,7 +979,7 @@ async fn strict_isolation_init_failure_stops_without_switching_candidates() {
             permission_rejected: Vec::new(),
         }),
         None,
-        true,
+        (true, true),
         |_, _, _| {
             starts += 1;
             Ok(canned(vec![

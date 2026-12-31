@@ -2,6 +2,8 @@
 
 pub mod admission;
 #[cfg(unix)]
+mod attach;
+#[cfg(unix)]
 pub mod aws;
 #[cfg(unix)]
 pub(crate) mod bridge;
@@ -17,6 +19,8 @@ pub mod egress;
 pub(crate) mod guest;
 #[cfg(unix)]
 pub mod hardening;
+#[cfg(unix)]
+pub mod host_release;
 #[cfg(unix)]
 mod http1;
 pub(crate) mod isolation;

@@ -44,6 +44,14 @@ pub struct MicrovmConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub egress_connector_arn: Option<String>,
+    /// Absolute path of the pinned jcode release that runs the model on this
+    /// host. When absent, the release installed by `cruise install jcode`.
+    #[serde(
+        rename = "host_jcode",
+        alias = "hostJcode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_jcode: Option<std::path::PathBuf>,
     /// Egress network rules for the task's VMs.
     #[serde(alias = "network", skip_serializing_if = "NetworkConfig::is_default")]
     pub network: NetworkConfig,
@@ -183,6 +191,14 @@ impl MicrovmConfig {
         {
             return Err(invalid(&format!(
                 "microvm.max_duration_secs must be within 1..={MAX_DURATION_CAP_SECS} (got {secs})"
+            )));
+        }
+        if let Some(path) = &self.host_jcode
+            && !path.is_absolute()
+        {
+            return Err(invalid(&format!(
+                "microvm.host_jcode must be an absolute path (got {})",
+                path.display()
             )));
         }
         if let Some(max) = self.max_concurrent
@@ -328,6 +344,7 @@ mod tests {
                 "max_duration_secs",
             ),
             ("microvm:\n  max_concurrent: 0\n", "max_concurrent"),
+            ("microvm:\n  host_jcode: bin/jcode\n", "host_jcode"),
             ("microvm:\n  monthly_budget_usd: 0\n", "monthly_budget_usd"),
             (
                 "microvm:\n  network:\n    max_request_mb: 0\n",

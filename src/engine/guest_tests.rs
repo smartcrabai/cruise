@@ -72,6 +72,16 @@ impl GuestWorkspace for FakeGuest {
             if let Some(on_step_log) = request.on_step_log {
                 on_step_log("stdout", request.command);
             }
+            // A command that outlives its limit has no exit code of its own.
+            if request.command == "hang" {
+                std::thread::sleep(request.timeout.unwrap_or_default());
+                return Ok(CommandResult {
+                    success: false,
+                    stderr: String::new(),
+                    exit_code: None,
+                    signal: None,
+                });
+            }
             Ok(CommandResult {
                 success,
                 stderr,
@@ -498,4 +508,59 @@ steps:
         "prompt",
     );
     assert_eq!(guest.commands(), Vec::<String>::new());
+}
+
+/// A quality gate checks what the prompt left in the guest. The host's worktree
+/// does not have it, and a guest-made file must not run here.
+#[tokio::test]
+async fn guest_quality_gates_run_in_the_guest() {
+    let guest = Arc::new(FakeGuest::default());
+    let gate = |command: &str| crate::quality_gate::ResolvedGate {
+        command: command.into(),
+        timeout: Some(Duration::from_millis(10)),
+    };
+    let gates = [gate("noop"), gate("fail"), gate("never")];
+    let workspace = Workspace::Guest(guest.clone());
+    let failure =
+        crate::quality_gate::run_quality_gates(&gates, &HashMap::new(), None, None, &workspace)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+            .unwrap_or_else(|| panic!("the failing gate passed"));
+    assert_eq!(guest.commands(), ["noop", "fail"]);
+    assert_eq!(failure.exit_code, Some(1));
+    let feedback = crate::quality_gate::format_feedback(&failure, "step", 1, 2, None);
+    assert!(
+        feedback.contains("fail\n") && feedback.contains("boom"),
+        "{feedback}"
+    );
+
+    let failure = crate::quality_gate::run_quality_gates(
+        &[gate("hang")],
+        &HashMap::new(),
+        None,
+        None,
+        &workspace,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"))
+    .unwrap_or_else(|| panic!("the hanging gate passed"));
+    let feedback = crate::quality_gate::format_feedback(&failure, "step", 1, 2, None);
+    assert!(feedback.contains("timed out"), "{feedback}");
+}
+
+/// Without a way into the guest a prompt fails. It never falls back to the host.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+#[tokio::test]
+async fn guest_prompt_steps_never_fall_back_to_the_host() {
+    let dir = local_dir();
+    let guest = Arc::new(FakeGuest::default());
+    let yaml = "sdk: jcode\nmodel: fixture/model\nsteps:\n  write:\n    prompt: write\n";
+    let error = run_on_guest(yaml, &guest, dir.path(), false)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("the prompt ran without a guest"));
+    assert!(
+        error.to_string().contains("cannot run prompt steps"),
+        "{error}"
+    );
 }

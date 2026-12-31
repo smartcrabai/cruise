@@ -82,6 +82,7 @@ async fn run_prompt_with_usage(
                 isolate: false,
                 inputs: Vec::new(),
                 output_file: None,
+                ..Default::default()
             }
         }
         #[cfg(not(all(target_os = "linux", feature = "jcode-bubblewrap")))]

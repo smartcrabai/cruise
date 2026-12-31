@@ -3,11 +3,13 @@
 
 use super::*;
 use crate::backend::jcode::{
-    JcodeRunnerConfig, SESSION_HOME_DIR, SESSION_ID_FILE, find_session_home, session_storage_key,
-    stream_agent, stream_microvm_agent,
+    JcodeRunnerConfig, LaunchMode, SESSION_HOME_DIR, SESSION_ID_FILE, find_session_home,
+    microvm::{Base, Guest},
+    session_storage_key, stream_agent, stream_attempt,
 };
 use crate::backend::stream::StreamChunk;
 use crate::executor::PromptAttemptError;
+use crate::microvm::host_release::HostRelease;
 use serde::Deserialize;
 use std::process::Command;
 use std::sync::mpsc::Receiver;
@@ -21,6 +23,19 @@ const FIXTURE: &str = concat!(
 );
 
 type Attempt = std::result::Result<Receiver<StreamChunk>, PromptAttemptError>;
+
+fn guest(binary: PathBuf, worker: String, workdir: String, commit: String) -> LaunchMode {
+    LaunchMode::MicroVm(Guest {
+        release: HostRelease::pinned(binary),
+        worker_command: worker,
+        workdir,
+        base: Some(Base {
+            commit,
+            branch: "guest-branch".into(),
+        }),
+        end: None,
+    })
+}
 
 /// What an attempt produced, and the error that ended it, if any.
 fn drain(attempt: Attempt) -> (Vec<StreamChunk>, Option<String>) {
@@ -95,18 +110,19 @@ fn a_saved_host_conversation_is_refused_with_its_reason() {
     // The executable is not the pinned release, so it can never start. Like the
     // other unsupported inputs, the conversation is refused before that check:
     // otherwise its reason would stay hidden behind the wrong executable.
-    let (output, error) = drain(stream_microvm_agent(
+    let (output, error) = drain(stream_attempt(
         JcodeRunnerConfig {
-            binary: Some("/usr/bin/false".into()),
             cwd: Some(repo),
             conversation: Some(Arc::clone(&conversation)),
             ..Default::default()
         },
         PROMPT.into(),
-        "/usr/bin/false".into(),
-        "/workspace".into(),
-        "0".repeat(40),
-        "guest-branch".into(),
+        guest(
+            "/usr/bin/false".into(),
+            "/usr/bin/false".into(),
+            "/workspace".into(),
+            "0".repeat(40),
+        ),
     ));
 
     assert!(output.is_empty(), "the attempt went on: {output:?}");
@@ -146,7 +162,7 @@ fn attempt_child() {
     let fixture: Fixture = serde_json::from_slice(&json).unwrap_or_else(|error| panic!("{error}"));
     let config = JcodeRunnerConfig {
         trust_workspace: true,
-        binary: Some(fixture.binary),
+        binary: Some(fixture.binary.clone()),
         cwd: Some(fixture.cwd),
         provider: Some("microvm-local".into()),
         model: Some("microvm-fixture".into()),
@@ -157,14 +173,13 @@ fn attempt_child() {
         ..Default::default()
     };
     let (output, error) = drain(if fixture.microvm {
-        stream_microvm_agent(
-            config,
-            fixture.prompt,
+        let mode = guest(
+            fixture.binary,
             fixture.worker,
             fixture.guest_workdir,
             fixture.base_commit,
-            "guest-branch".into(),
-        )
+        );
+        stream_attempt(config, fixture.prompt, mode)
     } else {
         stream_agent(config, fixture.prompt)
     });

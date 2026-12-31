@@ -84,7 +84,7 @@ const DEPENDENCY_FILES: &[&str] = &[
 ];
 
 /// Path prefixes and exact paths of provider-native CI configuration.
-const CI_PREFIXES: &[&str] = &[
+pub(crate) const CI_PREFIXES: &[&str] = &[
     ".buildkite/",
     ".circleci/",
     ".forgejo/workflows/",
@@ -93,11 +93,13 @@ const CI_PREFIXES: &[&str] = &[
     ".gitlab/ci/",
     ".woodpecker/",
 ];
-const CI_FILES: &[&str] = &[
+pub(crate) const CI_FILES: &[&str] = &[
     ".drone.yml",
     ".gitlab-ci.yml",
     ".travis.yml",
+    ".woodpecker.yaml",
     ".woodpecker.yml",
+    ".appveyor.yml",
     "Jenkinsfile",
     "appveyor.yml",
     "azure-pipelines.yml",

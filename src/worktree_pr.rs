@@ -18,6 +18,11 @@ use crate::variable::VariableStore;
 use crate::workflow::CompiledWorkflow;
 use crate::worktree;
 
+#[cfg(all(unix, feature = "microvm-experimental"))]
+mod imported;
+#[cfg(all(unix, feature = "microvm-experimental"))]
+pub(crate) use imported::workflow_changes_error;
+
 // --- Constants ----------------------------------------------------------------
 
 const PR_NUMBER_VAR: &str = "pr.number";
@@ -194,6 +199,11 @@ pub async fn handle_worktree_pr_with_checkpoint(
         return Err(CruiseError::Interrupted);
     }
     if let Some(target) = session.pr_target.clone() {
+        if session.microvm_imported_ref.is_some() {
+            return Err(CruiseError::Other(
+                "the result of a microVM run cannot update an existing pull request".into(),
+            ));
+        }
         prepare_review_fix(ctx, &target, session, vars, on_pr_processing)?;
         return run_after_pr_steps_with_checkpoint(
             compiled,
@@ -278,14 +288,48 @@ pub(crate) async fn publish_worktree_pr(
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(CruiseError::Interrupted);
         }
+        // A MicroVM run's result is its imported reference. The worktree was only
+        // the base of that run and must never be published in its place.
+        if session.microvm_imported_ref.is_some() {
+            let publication = attempt_imported_pr(
+                ctx,
+                compiled,
+                vars,
+                session,
+                rate_limit_retries,
+                cancel_token,
+                on_step_log,
+                on_pr_processing,
+            )
+            .await?;
+            return match publication {
+                Ok(attempt) => record_pr_attempt(
+                    attempt,
+                    compiled,
+                    vars,
+                    session,
+                    skipped_steps,
+                    flags,
+                    on_pr_created,
+                ),
+                Err(reason) => Ok(skip_publication(
+                    session,
+                    compiled,
+                    flags,
+                    skipped_steps,
+                    reason,
+                )),
+            };
+        }
         let skipped_reason = session_pr_skip_reason(ctx, compiled, session, cancel_token).await?;
         if let Some(reason) = skipped_reason {
-            let outcome = match reason {
-                crate::session::PrSkippedReason::Disabled => PublicationOutcome::DisabledByConfig,
-                crate::session::PrSkippedReason::NoCommits => PublicationOutcome::SkippedNoCommits,
-            };
-            mark_pr_skipped(session, compiled, flags, skipped_steps, reason);
-            return Ok(outcome);
+            return Ok(skip_publication(
+                session,
+                compiled,
+                flags,
+                skipped_steps,
+                reason,
+            ));
         }
         prepare_pr_processing(session, on_pr_processing)?;
 
@@ -299,33 +343,15 @@ pub(crate) async fn publish_worktree_pr(
             on_step_log,
         )
         .await?;
-        pr_attempt.report();
-        match pr_attempt {
-            PrAttemptOutcome::Created { url, .. } => {
-                crate::status_eprintln!("{} PR created: {}", style("v").green().bold(), url);
-                record_created_pr(session, vars, url.clone());
-                if let Some(persist) = on_pr_created {
-                    persist(session).map_err(|e| match e {
-                        CruiseError::Interrupted => CruiseError::Interrupted,
-                        other => CruiseError::Other(format!(
-                            "PR created at {url} but saving the session failed: {other}"
-                        )),
-                    })?;
-                }
-                Ok(PublicationOutcome::Created)
-            }
-            PrAttemptOutcome::SkippedNoCommits => {
-                mark_pr_skipped(
-                    session,
-                    compiled,
-                    flags,
-                    skipped_steps,
-                    crate::session::PrSkippedReason::NoCommits,
-                );
-                Ok(PublicationOutcome::SkippedNoCommits)
-            }
-            PrAttemptOutcome::CreateFailed { error, .. } => Err(CruiseError::Other(error)),
-        }
+        record_pr_attempt(
+            pr_attempt,
+            compiled,
+            vars,
+            session,
+            skipped_steps,
+            flags,
+            on_pr_created,
+        )
     }
     .with_context(operation.context())
     .await;
@@ -340,6 +366,130 @@ pub(crate) async fn publish_worktree_pr(
         operation.finish_result(&result);
     }
     result
+}
+
+/// Record a skipped publication and say how it ended.
+fn skip_publication(
+    session: &mut SessionState,
+    compiled: &CompiledWorkflow,
+    flags: &crate::flags::FlagValues,
+    skipped_steps: &[String],
+    reason: crate::session::PrSkippedReason,
+) -> PublicationOutcome {
+    let outcome = match reason {
+        crate::session::PrSkippedReason::Disabled => PublicationOutcome::DisabledByConfig,
+        crate::session::PrSkippedReason::NoCommits => PublicationOutcome::SkippedNoCommits,
+    };
+    mark_pr_skipped(session, compiled, flags, skipped_steps, reason);
+    outcome
+}
+
+/// Report an attempt and save the pull request it created.
+fn record_pr_attempt(
+    pr_attempt: PrAttemptOutcome,
+    compiled: &CompiledWorkflow,
+    vars: &mut VariableStore,
+    session: &mut SessionState,
+    skipped_steps: &[String],
+    flags: &crate::flags::FlagValues,
+    on_pr_created: Option<&PrCreatedCallback<'_>>,
+) -> Result<PublicationOutcome> {
+    pr_attempt.report();
+    match pr_attempt {
+        PrAttemptOutcome::Created { url, .. } => {
+            crate::status_eprintln!("{} PR created: {}", style("v").green().bold(), url);
+            record_created_pr(session, vars, url.clone());
+            if let Some(persist) = on_pr_created {
+                persist(session).map_err(|e| match e {
+                    CruiseError::Interrupted => CruiseError::Interrupted,
+                    other => CruiseError::Other(format!(
+                        "PR created at {url} but saving the session failed: {other}"
+                    )),
+                })?;
+            }
+            Ok(PublicationOutcome::Created)
+        }
+        PrAttemptOutcome::SkippedNoCommits => Ok(skip_publication(
+            session,
+            compiled,
+            flags,
+            skipped_steps,
+            crate::session::PrSkippedReason::NoCommits,
+        )),
+        PrAttemptOutcome::CreateFailed { error, .. } => Err(CruiseError::Other(error)),
+    }
+}
+
+/// Publish the session's imported `MicroVM` result, or say why there is nothing
+/// to publish.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "publication requires workflow context and callbacks"
+)]
+async fn attempt_imported_pr(
+    ctx: &worktree::WorktreeContext,
+    compiled: &CompiledWorkflow,
+    vars: &VariableStore,
+    session: &SessionState,
+    rate_limit_retries: usize,
+    cancel_token: Option<&CancellationToken>,
+    on_step_log: Option<&crate::step::command::StepLogCallback<'_>>,
+    on_pr_processing: Option<&PrProcessingCallback<'_>>,
+) -> Result<std::result::Result<PrAttemptOutcome, crate::session::PrSkippedReason>> {
+    use crate::session::PrSkippedReason;
+    if !compiled.create_pr {
+        return Ok(Err(PrSkippedReason::Disabled));
+    }
+    if !compiled.after_pr.is_empty() {
+        return Err(CruiseError::Other(
+            "after-pr steps would run on this host with the result of a microVM run; remove them to create the pull request".into(),
+        ));
+    }
+    let Some(reference) = session.microvm_imported_ref.as_deref() else {
+        return Err(CruiseError::Other(
+            "the session has no imported microVM result".into(),
+        ));
+    };
+    let result = imported::ImportedResult::load(&ctx.path, session, reference)?;
+    if result.is_empty() {
+        return Ok(Err(PrSkippedReason::NoCommits));
+    }
+    result.ensure_no_workflow_changes()?;
+    prepare_pr_processing(session, on_pr_processing)?;
+    result
+        .create_pr_attempt(&imported::Publication {
+            ctx,
+            compiled,
+            vars,
+            session,
+            rate_limit_retries,
+            cancel_token,
+            on_step_log,
+        })
+        .await
+        .map(Ok)
+}
+
+#[cfg(not(all(unix, feature = "microvm-experimental")))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::unused_async,
+    reason = "same signature as the build that can publish such a result"
+)]
+async fn attempt_imported_pr(
+    _ctx: &worktree::WorktreeContext,
+    _compiled: &CompiledWorkflow,
+    _vars: &VariableStore,
+    _session: &SessionState,
+    _rate_limit_retries: usize,
+    _cancel_token: Option<&CancellationToken>,
+    _on_step_log: Option<&crate::step::command::StepLogCallback<'_>>,
+    _on_pr_processing: Option<&PrProcessingCallback<'_>>,
+) -> Result<std::result::Result<PrAttemptOutcome, crate::session::PrSkippedReason>> {
+    Err(CruiseError::Other(
+        "this session's result was imported by a microVM run, which this build of cruise cannot publish".into(),
+    ))
 }
 
 fn prepare_review_fix(

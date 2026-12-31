@@ -32,6 +32,11 @@ const MAX_LISTING_BYTES: usize = 64 << 20;
 const EXPORT_MESSAGE: &str = "cruise microVM export";
 const GUEST_BRANCH: &str = "refs/heads/cruise-base";
 
+/// The branch that the guest's workspace has checked out.
+pub(crate) fn guest_branch() -> &'static str {
+    GUEST_BRANCH.trim_start_matches("refs/heads/")
+}
+
 /// The base commit and its tree, pinned when the run starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseSnapshot {
@@ -59,7 +64,7 @@ pub struct Payload<'a> {
 pub enum ImportOutcome {
     /// `reference` now points at a commit whose parent is the base commit. Nothing was checked out.
     Imported { reference: String, commit: String },
-    /// The export changes `.github/`. No ref was created, so nothing is eligible for push.
+    /// The export changes CI configuration. No ref was created, so nothing is eligible for push.
     WorkflowChangesStopped { paths: Vec<String> },
 }
 
@@ -176,7 +181,7 @@ pub fn export_workspace(workspace: &Path, base: &BaseSnapshot) -> Result<Export>
 /// of `base`. Every check runs in a quarantine repository that cannot see host objects. Only the
 /// accepted tree's objects reach `repo`, and nothing is checked out.
 ///
-/// `allow_workflow_changes` is the user's explicit override for a `.github/` change.
+/// `allow_workflow_changes` is the user's explicit override for a CI configuration change.
 ///
 /// Symbolic links and gitlinks must equal the base set exactly, so the guest cannot add, change,
 /// remove or move a link. Link targets are never analysed. This is a deliberate limitation: a
@@ -227,27 +232,7 @@ pub fn import_export(
     })?;
     walk::check_tree(dir, payload.tree, &base.tree)?;
 
-    let listing = limited(
-        dir,
-        &[
-            "diff-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-relative",
-            &base.tree,
-            payload.tree,
-        ],
-        b"",
-        MAX_LISTING_BYTES,
-    )?;
-    let workflow: Vec<String> = listing
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .filter(|path| path.split('/').any(names::is_github))
-        .collect();
+    let workflow = workflow_paths(&changed_paths(dir, &base.tree, payload.tree)?);
     if !workflow.is_empty() && !allow_workflow_changes {
         return Ok(ImportOutcome::WorkflowChangesStopped { paths: workflow });
     }
@@ -293,6 +278,41 @@ pub fn import_export(
         reference: reference.to_string(),
         commit,
     })
+}
+
+/// Every path that differs between two trees or commits. Reads guest-made trees
+/// only, never a file of the working tree.
+pub(crate) fn changed_paths(dir: &Path, before: &str, after: &str) -> Result<Vec<String>> {
+    let listing = limited(
+        dir,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            before,
+            after,
+        ],
+        b"",
+        MAX_LISTING_BYTES,
+    )?;
+    Ok(listing
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+/// The paths below a `.github/` directory and those of other CI services. A pushed
+/// branch runs them with the repository's secrets, so these stop a publication.
+pub(crate) fn workflow_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| path.split('/').any(names::is_github) || names::is_ci_config(path))
+        .cloned()
+        .collect()
 }
 
 /// A bare repository in a private temporary directory, removed when dropped.

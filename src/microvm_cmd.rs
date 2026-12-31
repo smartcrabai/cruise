@@ -13,6 +13,7 @@ use crate::microvm::config::{AllowEntry, DEFAULT_MAX_REQUEST_MB, ResolvedMicrovm
 use crate::microvm::controller::Controller;
 use crate::microvm::driver::homes_root;
 use crate::microvm::egress::{DEFAULT_HOSTS, Mode};
+use crate::microvm::host_release::HostRelease;
 use crate::microvm::ledger::{LaunchState, LedgerStore};
 use crate::microvm::lifecycle::{Clock, Env, HookError, SystemClock, Workload, WorkloadPoll};
 use crate::microvm::{reconcile, run};
@@ -94,6 +95,17 @@ async fn doctor() -> Result<()> {
     let controller = controller_for(&resolved).await;
     let client = controller.client();
     let mut failures = 0_u32;
+
+    match HostRelease::locate()
+        .map_err(|error| error.to_string())
+        .and_then(|release| release.verify())
+    {
+        Ok(release) => println!("ok   host jcode: {}", release.path().display()),
+        Err(reason) => {
+            failures += 1;
+            println!("FAIL host jcode: {reason}; prompt steps need it");
+        }
+    }
 
     if AwsController::credentials_resolve(&resolved.region, resolved.profile.as_deref()).await {
         println!("ok   credentials: the default chain resolves");

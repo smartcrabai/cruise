@@ -1,10 +1,14 @@
 //! Deterministic post-prompt command gates and retry feedback.
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::cancellation::CancellationToken;
 use crate::error::{CruiseError, Result};
+use crate::step::command::GateCommandOutput;
+use crate::step_workspace::{GuestCommand, GuestWorkspace, Workspace};
+use crate::telemetry::stderr::{StreamSanitizer, sanitize_with_limit};
 
 pub(crate) struct ResolvedGate {
     pub command: String,
@@ -45,17 +49,23 @@ pub(crate) async fn run_quality_gates(
     env: &HashMap<String, String>,
     cwd: Option<&Path>,
     cancel: Option<&CancellationToken>,
+    workspace: &Workspace,
 ) -> Result<Option<QualityGateFailure>> {
     for gate in gates {
-        let output = match crate::step::command::run_gate_command(
-            &gate.command,
-            env,
-            cwd,
-            gate.timeout,
-            cancel,
-        )
-        .await
-        {
+        let output = match workspace {
+            Workspace::Local => {
+                crate::step::command::run_gate_command(
+                    &gate.command,
+                    env,
+                    cwd,
+                    gate.timeout,
+                    cancel,
+                )
+                .await
+            }
+            Workspace::Guest(guest) => run_in_guest(guest.as_ref(), gate, env, cancel).await,
+        };
+        let output = match output {
             Ok(output) => output,
             Err(CruiseError::Interrupted) => return Err(CruiseError::Interrupted),
             Err(error) => {
@@ -101,6 +111,49 @@ pub(crate) async fn run_quality_gates(
         }
     }
     Ok(None)
+}
+
+/// Run a gate where the prompt it checks made its changes. The host's worktree
+/// does not have them, and nothing the guest wrote may run here.
+async fn run_in_guest(
+    guest: &dyn GuestWorkspace,
+    gate: &ResolvedGate,
+    env: &HashMap<String, String>,
+    cancel: Option<&CancellationToken>,
+) -> Result<GateCommandOutput> {
+    let started = Instant::now();
+    let stdout = Mutex::new(StreamSanitizer::new(crate::artifacts::MAX_ARTIFACT_SIZE));
+    let keep = |stream: &str, line: &str| {
+        if stream == "stdout" {
+            let mut stdout = stdout.lock().unwrap_or_else(PoisonError::into_inner);
+            stdout.push(line.as_bytes());
+            stdout.push(b"\n");
+        }
+    };
+    let result = guest
+        .run_command(GuestCommand {
+            command: &gate.command,
+            env,
+            timeout: gate.timeout,
+            on_step_log: Some(&keep),
+            cancel_token: cancel,
+        })
+        .await?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CruiseError::Interrupted);
+    }
+    let timed_out = result.exit_code.is_none()
+        && gate
+            .timeout
+            .is_some_and(|timeout| started.elapsed() >= timeout);
+    Ok(GateCommandOutput {
+        stdout: stdout
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish(),
+        stderr: sanitize_with_limit(&result.stderr, crate::artifacts::MAX_ARTIFACT_SIZE).body,
+        result: (!timed_out).then_some(result),
+    })
 }
 
 pub(crate) fn format_feedback(
@@ -163,9 +216,15 @@ mod tests {
             command: "true".into(),
             timeout: None,
         }];
-        let failure = run_quality_gates(&gates, &HashMap::new(), Some(&missing), None)
-            .await?
-            .ok_or("expected quality gate failure")?;
+        let failure = run_quality_gates(
+            &gates,
+            &HashMap::new(),
+            Some(&missing),
+            None,
+            &Workspace::Local,
+        )
+        .await?
+        .ok_or("expected quality gate failure")?;
         let feedback = format_feedback(&failure, "step", 1, 2, None);
         assert!(feedback.contains("Sanitized log (may be truncated): unavailable"));
         assert!(!feedback.contains("exit code"));

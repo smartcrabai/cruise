@@ -1618,6 +1618,8 @@ async fn run_loop(
                 .as_ref()
                 .map(crate::instruction_inbox::Lease::block_text),
             ctx.ask_handler,
+            // Review steps are refused in a microVM run before anything starts.
+            &crate::step_workspace::Workspace::Local,
         ))
         .await;
         crate::engine::finish_instruction_lease(ctx, lease, step_name, &prompt_result);

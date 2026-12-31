@@ -328,6 +328,7 @@ async fn run_child_inner(
                     false,
                     delivered,
                     ctx.ask_handler,
+                    workspace,
                 )
                 .await?;
                 true

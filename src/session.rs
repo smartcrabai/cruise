@@ -175,6 +175,10 @@ pub struct SessionState {
     /// `refs/microvm/<session>/<launch>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microvm_imported_ref: Option<String>,
+    /// The last run's steps worked in a microVM. Its checkpoint describes that
+    /// VM, so no later run may continue from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microvm_run: bool,
     /// Manifest of workspace evidence copied into the session record on completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_manifest: Option<PathBuf>,
@@ -366,6 +370,7 @@ impl SessionState {
             id,
             managed_child: None,
             microvm_imported_ref: None,
+            microvm_run: false,
             base_dir,
             phase: SessionPhase::AwaitingApproval,
             config,

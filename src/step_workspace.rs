@@ -5,8 +5,8 @@
 //!
 //! `Workspace::Guest` runs the same steps inside a `MicroVM` guest. The engine
 //! only talks to the guest through [`GuestWorkspace`], so its control flow is
-//! identical in both modes. Only test builds construct a guest until the tunnel
-//! implementation is wired.
+//! identical in both modes. Prompt steps run their model on the host either
+//! way; [`ToolPlacement`] says where its tools run.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,6 +19,8 @@ use futures::future::BoxFuture;
 use crate::cancellation::CancellationToken;
 use crate::error::CruiseError;
 use crate::error::Result;
+#[cfg(all(unix, feature = "microvm-experimental"))]
+use crate::microvm::host_release::HostRelease;
 use crate::step::command::{CommandResult, StepLogCallback, run_commands};
 use crate::workflow::CompiledWorkflow;
 
@@ -41,6 +43,61 @@ pub(crate) trait GuestWorkspace: Send + Sync + std::fmt::Debug {
     /// untracked files, without ignored ones. Computed by the guest without
     /// touching the real index.
     fn tree_id(&self) -> BoxFuture<'_, Result<String>>;
+
+    /// Prepare one model attempt whose tools run in the guest. Must be called
+    /// inside an async runtime.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    fn open_prompt(&self) -> Result<GuestPrompt> {
+        Err(CruiseError::InvalidStepConfig(
+            "this microVM workspace cannot run prompt steps".into(),
+        ))
+    }
+}
+
+/// One model attempt whose tools run in the guest. The model itself runs on the
+/// host, and this names its only way to act.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+pub(crate) struct GuestPrompt {
+    pub(crate) release: HostRelease,
+    /// The shell command jcode starts as its execution worker.
+    pub(crate) worker_command: String,
+    pub(crate) workdir: String,
+    pub(crate) base_commit: String,
+    pub(crate) branch: String,
+    pub(crate) end: EndAttempt,
+}
+
+/// Ends one attempt and blocks until none of its work is left in the guest.
+/// Returns whether a tool that can change something was used.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+pub(crate) type EndAttempt = Box<dyn FnOnce() -> std::result::Result<bool, String> + Send>;
+
+/// Where the tools of a prompt run. The jcode backend picks its mode from this
+/// value alone, so every attempt, retry and fallback of a prompt shares it.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ToolPlacement {
+    #[default]
+    Host,
+    /// In the guest. The host offers the model no tool that could act on it.
+    Guest(Arc<dyn GuestWorkspace>),
+    /// The model gets no tool besides the request's own, because its prompt
+    /// holds guest-made text and no guest is left to run one.
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    Nowhere(HostRelease),
+}
+
+impl ToolPlacement {
+    pub(crate) fn on_host(&self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    /// The workspace whose files the tools can change.
+    pub(crate) fn workspace(&self) -> Workspace {
+        match self {
+            Self::Guest(guest) => Workspace::Guest(guest.clone()),
+            _ => Workspace::Local,
+        }
+    }
 }
 
 /// One command to run in the guest.
@@ -73,6 +130,14 @@ pub(crate) enum Workspace {
 }
 
 impl Workspace {
+    /// Where a prompt step of this workspace runs its tools.
+    pub(crate) fn tool_placement(&self) -> ToolPlacement {
+        match self {
+            Self::Local => ToolPlacement::Host,
+            Self::Guest(guest) => ToolPlacement::Guest(guest.clone()),
+        }
+    }
+
     /// Refuse a run this workspace cannot execute, before anything starts.
     ///
     /// # Errors
@@ -134,9 +199,9 @@ impl Workspace {
 
 /// Why a guest cannot run this workflow, or `Ok` when it can.
 ///
-/// Prompt steps run through the jcode backend, which is not wired to a guest
-/// yet. Steps that look at the host's files (`when.exists`) and the features
-/// that work on a local worktree (after-pr, exec) are refused.
+/// Steps that look at the host's files (`when.exists`, advisor) and the features
+/// that work on a local worktree (after-pr, exec) are refused, and so are prompt
+/// steps that a backend other than jcode would run on the host.
 fn guest_refusal(compiled: &CompiledWorkflow, exec: bool) -> Result<()> {
     let refuse = |what: &str| {
         Err(CruiseError::InvalidStepConfig(format!(
@@ -150,12 +215,34 @@ fn guest_refusal(compiled: &CompiledWorkflow, exec: bool) -> Result<()> {
         return refuse("after-pr steps");
     }
     for (name, config) in &compiled.steps {
-        check_guest_step(name, config)?;
+        check_guest_step(name, config, compiled)?;
     }
     Ok(())
 }
 
-fn check_guest_step(name: &str, config: &crate::config::StepConfig) -> Result<()> {
+/// Whether every model candidate of a prompt step runs through jcode, the only
+/// backend whose tools can be sent to a guest.
+pub(crate) fn runs_on_jcode_only(
+    config: &crate::config::StepConfig,
+    compiled: &CompiledWorkflow,
+) -> bool {
+    use crate::model_selection::{Sdk, select_step_model};
+    let executor = crate::executor::Executor::new(compiled.sdk.as_deref(), &compiled.command);
+    !matches!(executor, crate::executor::Executor::Unsupported { .. })
+        && select_step_model(
+            compiled.model.as_ref(),
+            config.model.as_deref(),
+            executor.default_backend(),
+        )
+        .iter()
+        .all(|candidate| candidate.backend == Sdk::Jcode.into())
+}
+
+fn check_guest_step(
+    name: &str,
+    config: &crate::config::StepConfig,
+    compiled: &CompiledWorkflow,
+) -> Result<()> {
     use crate::step::StepKind;
     if config
         .when
@@ -167,18 +254,23 @@ fn check_guest_step(name: &str, config: &crate::config::StepConfig) -> Result<()
         )));
     }
     match StepKind::try_from(config.clone())? {
-        StepKind::Prompt(_) => Err(CruiseError::InvalidStepConfig(format!(
-            "step '{name}': microVM runs do not support prompt steps yet"
+        StepKind::Prompt(_) if config.advisor => Err(CruiseError::InvalidStepConfig(format!(
+            "step '{name}': microVM runs do not support advisor steps"
         ))),
+        StepKind::Prompt(_) if !runs_on_jcode_only(config, compiled) => {
+            Err(CruiseError::InvalidStepConfig(format!(
+                "step '{name}': microVM runs support prompt steps only with `sdk: jcode`"
+            )))
+        }
         StepKind::GitHubReview(_) | StepKind::SquashMerge => Err(CruiseError::InvalidStepConfig(
             format!("step '{name}': microVM runs do not support after-pr steps"),
         )),
         StepKind::Parallel(children) => {
             for (child_name, child) in &children {
-                check_guest_step(&format!("{name}/{child_name}"), child)?;
+                check_guest_step(&format!("{name}/{child_name}"), child, compiled)?;
             }
             Ok(())
         }
-        StepKind::Command(_) | StepKind::Option(_) => Ok(()),
+        StepKind::Prompt(_) | StepKind::Command(_) | StepKind::Option(_) => Ok(()),
     }
 }
