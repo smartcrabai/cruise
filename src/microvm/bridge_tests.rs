@@ -5,12 +5,15 @@
 //! These results do not show that an AWS microVM has no direct route. Docker's
 //! `--network none` removes the route here. AWS needs its own check.
 
-use super::{BridgeArgs, proxy};
+use super::{
+    BridgeArgs, COMMAND_FILE_REFUSED, GuestCommand, proxy, start_guest, take_guest_command,
+};
 use crate::microvm::proxy::{ByteStream, Connector, Resolver, TrustRoots, Upstream};
 use clap::Parser as _;
 use futures::future::BoxFuture;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
@@ -140,6 +143,20 @@ impl TrustRoots for Arc<Net> {
     }
 }
 
+/// The bridge reads its guest command from a file that only this user can read,
+/// as the launcher must write it.
+fn write_command_file(path: &Path, argv: &[String], env: &[(&str, &str)]) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let env: BTreeMap<&str, &str> = env.iter().copied().collect();
+    let command = json!({ "argv": argv, "env": env });
+    let mut file = ok(std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path));
+    ok(file.write_all(&ok(serde_json::to_vec(&command))));
+}
+
 #[derive(clap::Parser)]
 struct Options {
     #[command(flatten)]
@@ -149,9 +166,8 @@ struct Options {
 #[test]
 #[ignore = "child of the Docker guest network fixture"]
 fn serve_with_synthetic_upstream() {
-    let command = std::env::var(COMMAND_ENV)
+    let command_file = std::env::var(COMMAND_ENV)
         .unwrap_or_else(|_| panic!("run through scripts/check_microvm_isolation.sh"));
-    let command: Vec<String> = ok(serde_json::from_str(&command));
     let log = Log(ok(std::env::var(LOG_ENV)).into());
     let options = [
         "bridge",
@@ -163,9 +179,10 @@ fn serve_with_synthetic_upstream() {
         "allowed.example",
         "--allow",
         "private.example",
-        "--",
+        "--command-file",
+        command_file.as_str(),
     ];
-    let arguments = options.map(str::to_owned).into_iter().chain(command);
+    let arguments = options.map(str::to_owned);
     let options = ok(Options::try_parse_from(arguments));
     // No launch option can replace the network, so the subcommand cannot run here.
     let net = Arc::new(Net::new(log.clone()));
@@ -296,6 +313,10 @@ impl Guest {
             "never",
             "--network",
             "none",
+            // Docker otherwise copies the host's resolver, which the guest agent
+            // refuses. A loopback resolver with no listener is the same as none.
+            "--dns",
+            "127.0.0.1",
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -338,9 +359,11 @@ impl Guest {
 
         let mut command = docker.clone();
         command.extend(["start", "-ai", name].map(str::to_owned));
+        let command_file = root.path().join("guest-command.json");
+        write_command_file(&command_file, &command, &[]);
         let mut child = ok(Command::new(ok(std::env::current_exe()))
             .args(["--ignored", "--exact", CHILD, "--nocapture"])
-            .env(COMMAND_ENV, ok(serde_json::to_string(&command)))
+            .env(COMMAND_ENV, &command_file)
             .env(LOG_ENV, root.path().join("upstream.log"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -524,4 +547,92 @@ fn docker_guest_has_no_direct_tcp_udp_dns_or_metadata_route() {
     let output = guest.bash("timeout 20 getent ahosts allowed.example; echo \"status=$?\"");
     assert!(!output.contains("status=0"), "direct DNS: {output}");
     assert_eq!(guest.log("lookup"), ["allowed.example"]);
+}
+
+#[test]
+fn the_guest_command_file_must_be_private_and_survives_every_launch() {
+    let dir = ok(tempfile::tempdir());
+    let path = dir.path().join("command.json");
+    let argv = ["/bin/true", "--flag"].map(str::to_owned);
+    write_command_file(&path, &argv, &[("TRANSPORT_TOKEN", "secret-command-1")]);
+    ok(std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(0o644),
+    ));
+    let error = match take_guest_command(&path) {
+        Ok(_) => panic!("a file other users can read was accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(error, COMMAND_FILE_REFUSED);
+    assert!(path.exists(), "a refused file is left for its owner");
+
+    ok(std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(0o600),
+    ));
+    let expected = GuestCommand {
+        argv: argv.to_vec(),
+        env: BTreeMap::from([("TRANSPORT_TOKEN".to_owned(), "secret-command-1".to_owned())]),
+    };
+    // A retry or resume launches the same worker command again.
+    assert_eq!(ok(take_guest_command(&path)), expected);
+    assert_eq!(ok(take_guest_command(&path)), expected);
+    assert!(path.exists(), "the bridge deleted the launcher's file");
+}
+
+#[test]
+fn the_transport_child_gets_its_secret_from_the_environment_not_argv() {
+    let dir = ok(tempfile::tempdir());
+    let path = dir.path().join("command.json");
+    let argv = ["/bin/sh", "-c", "printf '%s' \"$TRANSPORT_TOKEN\""].map(str::to_owned);
+    write_command_file(&path, &argv, &[("TRANSPORT_TOKEN", "secret-env-2")]);
+    ok(std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(0o600),
+    ));
+    let command = ok(take_guest_command(&path));
+    assert!(
+        command.argv.iter().all(|arg| !arg.contains("secret-env-2")),
+        "the secret reached argv"
+    );
+    let runtime = ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build());
+    let output: io::Result<std::process::Output> = runtime.block_on(async {
+        let child = start_guest(&command)?;
+        child.wait_with_output().await
+    });
+    let output = ok(output);
+    assert_eq!(output.stdout, b"secret-env-2");
+}
+
+#[test]
+fn the_guest_command_file_is_never_followed_through_a_link() {
+    let dir = ok(tempfile::tempdir());
+    let target = dir.path().join("command.json");
+    write_command_file(&target, &["/bin/true".to_owned()], &[]);
+    let link = dir.path().join("link.json");
+    ok(std::os::unix::fs::symlink(&target, &link));
+    let error = match take_guest_command(&link) {
+        Ok(_) => panic!("a link was followed"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(error, COMMAND_FILE_REFUSED);
+    assert!(target.exists());
+}
+
+#[test]
+fn an_invalid_guest_command_file_is_not_quoted_in_its_error() {
+    let dir = ok(tempfile::tempdir());
+    let path = dir.path().join("command.json");
+    ok(std::fs::write(&path, "not json secret-command-2"));
+    ok(std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(0o600),
+    ));
+    let error = match take_guest_command(&path) {
+        Ok(_) => panic!("invalid JSON was accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert!(!error.contains("secret-command-2"), "{error}");
 }

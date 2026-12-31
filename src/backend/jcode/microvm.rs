@@ -91,6 +91,9 @@ const HOOKS: &[&str] = &[
 ];
 
 pub(super) struct Guest {
+    /// The bridge invocation that jcode runs as its worker. It names the guest
+    /// command by a 0600 file (`--command-file`). Transport secrets go in that
+    /// file's `env`, never in argv, the worker environment or a tool error.
     pub(super) worker_command: String,
     pub(super) workdir: String,
     pub(super) base_commit: String,

@@ -12,19 +12,21 @@ use super::proxy::{self, GO_CHECKSUM_DB_HELP};
 use super::records::{Recorder, State};
 use super::relay;
 use super::streams::Streams;
-use super::tunnel::{Channel, Frame, read_frames, read_lines, write_frames};
+use super::tunnel::{Channel, Frame, HEARTBEAT_INTERVAL, read_frames, read_lines, write_frames};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::io;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, interval, sleep_until, timeout};
 
 /// Longer than any Bash call plus the check that its processes stopped. The
 /// pinned jcode gives up on a call after the same time.
@@ -41,6 +43,10 @@ const MAX_STREAMED: usize = 64 * 1024 * 1024;
 const MAX_DIAGNOSTICS: u64 = 64 * 1024;
 /// Refused proxy requests shown on the host. A guest can cause any number.
 const MAX_SHOWN_REFUSALS: usize = 1000;
+/// The guest command is a JSON array of strings. Nothing larger is read.
+const MAX_COMMAND_FILE: u64 = 64 * 1024;
+const COMMAND_FILE_REFUSED: &str =
+    "the guest command file must be a regular file owned by this user with mode 0600";
 const QUEUE: usize = 16;
 
 #[derive(clap::Args, Debug)]
@@ -50,9 +56,23 @@ pub struct BridgeArgs {
     workdir: String,
     #[command(flatten)]
     relay: relay::Args,
-    /// Host command whose stdin and stdout reach the guest agent.
-    #[arg(last = true, required = true)]
-    command: Vec<OsString>,
+    /// JSON object `{"argv": [...], "env": {...}}` naming the host command whose
+    /// stdin and stdout reach the guest agent. Secrets belong in `env` only:
+    /// `argv` is visible to other local users in the process table. The bridge
+    /// only reads the file: the launcher owns it and removes it when the attempt
+    /// ends, so every launch of the same worker command can read it again.
+    #[arg(long)]
+    command_file: PathBuf,
+}
+
+/// The guest command as the launcher writes it. Its `env` reaches the transport
+/// child; its `argv` must hold no secret.
+#[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct GuestCommand {
+    argv: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 /// Serve jcode on stdin and stdout until it disconnects. Returns the exit code.
@@ -84,9 +104,10 @@ async fn serve(
     upstream: proxy::Upstream,
     record: proxy::Record,
 ) -> io::Result<()> {
+    let command = take_guest_command(&args.command_file)?;
     let records = Recorder::from_env()?;
     let proxy = proxy::Relay::new(args.relay.policy()?, upstream, record)?;
-    let mut guest = start_guest(&args.command)?;
+    let mut guest = start_guest(&command)?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (guest.stdin.take(), guest.stdout.take(), guest.stderr.take())
     else {
@@ -103,6 +124,7 @@ async fn serve(
         payload: proxy.ca_certificate_pem().into(),
     };
     let _ = to_guest.send(certificate).await;
+    let heartbeat = tokio::spawn(send_heartbeats(to_guest.clone()));
     let (incoming, from_guest) = mpsc::channel(1);
     let reader = tokio::spawn(read_frames(stdout, incoming));
 
@@ -119,6 +141,7 @@ async fn serve(
     .await;
 
     // Closing both pipes tells the guest agent to stop its work and exit.
+    heartbeat.abort();
     writer.abort();
     reader.abort();
     let stopped = stop_guest(&mut guest).await;
@@ -134,15 +157,64 @@ async fn serve(
     }
 }
 
-/// The command crosses the boundary, so it gets none of the host's environment.
-fn start_guest(command: &[OsString]) -> io::Result<Child> {
+/// Reads the guest command. Only this user may own the file, and no error
+/// repeats its contents.
+fn take_guest_command(path: &Path) -> io::Result<GuestCommand> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| io::Error::other(COMMAND_FILE_REFUSED))?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o600 {
+        return Err(io::Error::other(COMMAND_FILE_REFUSED));
+    }
+    let mut text = Vec::new();
+    (&mut file)
+        .take(MAX_COMMAND_FILE + 1)
+        .read_to_end(&mut text)?;
+    drop(file);
+    if text.len() as u64 > MAX_COMMAND_FILE {
+        return Err(io::Error::other("the guest command file is too large"));
+    }
+    let command: GuestCommand = serde_json::from_slice(&text)
+        .map_err(|_| io::Error::other("the guest command file is not a valid command object"))?;
+    if command.argv.is_empty() {
+        return Err(io::Error::other("the guest command file names no program"));
+    }
+    Ok(command)
+}
+
+/// The host's liveness signal. The guest agent stops its work when it misses
+/// too many of these, so a vanished host cannot leave processes running.
+async fn send_heartbeats(to_guest: mpsc::Sender<Frame>) {
+    let mut ticks = interval(HEARTBEAT_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let beat = Frame {
+            channel: Channel::Heartbeat,
+            payload: Vec::new(),
+        };
+        if to_guest.send(beat).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The command crosses the boundary, so it gets none of the host's environment,
+/// only the file's `env`.
+fn start_guest(command: &GuestCommand) -> io::Result<Child> {
     let (program, arguments) = command
+        .argv
         .split_first()
         .ok_or_else(|| io::Error::other("missing guest command"))?;
     Command::new(program)
         .args(arguments)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .envs(&command.env)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,7 +242,13 @@ async fn show_diagnostics(mut stderr: impl AsyncRead + Unpin) {
     let mut bounded = (&mut stderr).take(MAX_DIAGNOSTICS);
     if bounded.read_to_end(&mut text).await.is_ok() && !text.is_empty() {
         let text = String::from_utf8_lossy(&text);
-        eprintln!("cruise: guest: {}", strip_controls(&text).trim_end());
+        // Diagnostics are best effort: jcode may not keep this stderr open, and
+        // a failed write must not end the bridge and the turn with it.
+        let _ = writeln!(
+            io::stderr(),
+            "cruise: guest: {}",
+            strip_controls(&text).trim_end()
+        );
     }
     // Keep the pipe open and empty, or the guest side could block or fail.
     let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -182,9 +260,13 @@ fn show_refusals() -> proxy::Record {
     Box::new(move |Rejection { reason, hostname }| {
         if shown.fetch_add(1, Ordering::Relaxed) < MAX_SHOWN_REFUSALS {
             let hostname = hostname.as_deref().unwrap_or("an unnamed destination");
-            eprintln!("cruise: microVM egress to {hostname} refused: {reason}");
+            let mut stderr = io::stderr();
+            let _ = writeln!(
+                stderr,
+                "cruise: microVM egress to {hostname} refused: {reason}"
+            );
             if reason == GO_CHECKSUM_DB {
-                eprint!("{GO_CHECKSUM_DB_HELP}");
+                let _ = write!(stderr, "{GO_CHECKSUM_DB_HELP}");
             }
         }
     })
@@ -220,6 +302,9 @@ impl Bridge {
             tokio::io::BufReader::new(tokio::io::stdin()),
             requests,
         ));
+        // jcode ends a turn with SIGTERM to its process group, which includes
+        // this bridge. That is a normal close: the guest must still stop its work.
+        let mut terminated = signal(SignalKind::terminate())?;
         loop {
             let deadline = self.pending.values().map(|pending| pending.deadline).min();
             let expired = async {
@@ -243,11 +328,15 @@ impl Bridge {
                     Some(Frame { channel: Channel::Authority, .. }) => {
                         return Err(io::Error::other("the guest sent a certificate"));
                     }
+                    Some(Frame { channel: Channel::Heartbeat, .. }) => {
+                        return Err(io::Error::other("the guest sent a heartbeat"));
+                    }
                     None => return Err(io::Error::other("the guest connection was lost")),
                 },
                 () = expired => {
                     return Err(io::Error::other("the guest did not reply in time"));
                 }
+                _ = terminated.recv() => return Ok(()),
             }
         }
     }

@@ -16,6 +16,10 @@ pub(super) const MAX_TOOL_FRAME: usize = 48 * 1024 * 1024;
 pub(super) const MAX_RELAY_FRAME: usize = 64 * 1024;
 /// Time for one started frame to cross the stream in either direction.
 const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+/// Period of the host's heartbeat. It is sent whether or not any call is open.
+pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// The guest agent stops its work once this many heartbeats in a row are missing.
+pub(super) const MISSED_HEARTBEATS: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Channel {
@@ -25,6 +29,8 @@ pub(super) enum Channel {
     Proxy,
     /// The certificate of the host relay's authority. The host's first frame.
     Authority,
+    /// Host liveness. It has no payload, and any host frame counts as a sign of life.
+    Heartbeat,
 }
 
 impl Channel {
@@ -33,6 +39,7 @@ impl Channel {
             1 => Some(Self::Tool),
             3 => Some(Self::Proxy),
             4 => Some(Self::Authority),
+            5 => Some(Self::Heartbeat),
             _ => None,
         }
     }
@@ -42,6 +49,7 @@ impl Channel {
             Self::Tool => 1,
             Self::Proxy => 3,
             Self::Authority => 4,
+            Self::Heartbeat => 5,
         }
     }
 
@@ -49,6 +57,7 @@ impl Channel {
         match self {
             Self::Tool => MAX_TOOL_FRAME,
             Self::Proxy | Self::Authority => MAX_RELAY_FRAME,
+            Self::Heartbeat => 0,
         }
     }
 }
@@ -201,7 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_length_is_refused_before_any_payload_arrives() {
-        for channel in [Channel::Tool, Channel::Proxy] {
+        for channel in [Channel::Tool, Channel::Proxy, Channel::Heartbeat] {
             let (mut near, mut far) = duplex(64);
             ok(near.write_u8(channel.byte()).await);
             let length = ok(u32::try_from(channel.limit() + 1));
@@ -219,6 +228,17 @@ mod tests {
         ok(near.write_all(&[1, 0, 0, 0, 2, b'x']).await);
         drop(near);
         assert_eq!(error(read_frame(&mut far).await), "incomplete tunnel frame");
+    }
+
+    #[tokio::test]
+    async fn heartbeats_are_empty_frames() {
+        let (mut near, mut far) = duplex(64);
+        let beat = Frame {
+            channel: Channel::Heartbeat,
+            payload: Vec::new(),
+        };
+        ok(write_frame(&mut near, &beat).await);
+        assert_eq!(ok(read_frame(&mut far).await), Some(beat));
     }
 
     #[tokio::test(start_paused = true)]

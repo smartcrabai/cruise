@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,22 @@ done
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| panic!("fixture failed: {error:?}"))
+}
+
+/// The launcher writes the guest command this way: only this user may read it.
+fn write_command_file(path: &std::path::Path, command: &[OsString]) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let arguments: Vec<String> = command
+        .iter()
+        .map(|part| ok(part.to_str().ok_or("a non-UTF-8 argument")).to_owned())
+        .collect();
+    let mut file = ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path));
+    let command = json!({ "argv": arguments, "env": {} });
+    ok(file.write_all(&ok(serde_json::to_vec(&command))));
 }
 
 struct Fixture {
@@ -126,6 +143,8 @@ impl Fixture {
         }
     }
 
+    /// The guest agent runs on this host, which has a route out and no PID 1.
+    /// Only this test flag lets it start; the launcher never passes it.
     fn agent(&self) -> Vec<OsString> {
         vec![
             RUNTIME.into(),
@@ -135,21 +154,28 @@ impl Fixture {
             self.guest("jcode").into(),
             "--workdir".into(),
             self.workdir().into(),
+            "--without-isolation-checks".into(),
         ]
     }
 
-    fn bridge(&self, guest_command: Vec<OsString>) -> Bridge {
+    fn bridge(&self, guest_command: &[OsString]) -> Bridge {
         self.bridge_with(&[], guest_command)
     }
 
-    fn bridge_with(&self, options: &[&str], guest_command: Vec<OsString>) -> Bridge {
+    fn bridge_with(&self, options: &[&str], guest_command: &[OsString]) -> Bridge {
+        static FILES: AtomicUsize = AtomicUsize::new(0);
         let stderr = self.host("bridge-stderr");
+        let command_file = self.root.path().join(format!(
+            "guest-command-{}.json",
+            FILES.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_command_file(&command_file, guest_command);
         let mut child = ok(Command::new(RUNTIME)
             .args(["internal", "microvm-bridge", "--workdir"])
             .arg(self.workdir())
             .args(options)
-            .arg("--")
-            .args(guest_command)
+            .arg("--command-file")
+            .arg(&command_file)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.host(""))
@@ -183,7 +209,7 @@ impl Fixture {
     /// A bridge that has already completed one ordinary tool call. Without it a
     /// bridge that never starts would satisfy every rejection below.
     fn ready(&self) -> Bridge {
-        let mut bridge = self.bridge(self.agent());
+        let mut bridge = self.bridge(&self.agent());
         bridge.send(&self.call(1, "read", json!({"file_path": "control.txt"})));
         let reply = bridge.result(1);
         assert_eq!(reply["output"], "control", "{reply}");
@@ -435,7 +461,7 @@ fn host_environment_credentials_and_paths_never_enter_the_guest() {
         fixture.guest("tunnel-in").into(),
     ];
     command.extend(fixture.agent());
-    let mut bridge = fixture.bridge(command);
+    let mut bridge = fixture.bridge(&command);
     bridge.send(&fixture.call(1, "read", json!({"file_path": "control.txt"})));
     bridge.result(1);
     bridge.send(&json!({"type": "probe_env", "id": 2, "working_dir": fixture.host("")}));
@@ -596,7 +622,7 @@ fn an_unavailable_worker_fails_without_a_host_run() {
     let fixture = Fixture::new();
     ok(fs::remove_file(fixture.guest("jcode")));
     let host_effect = fixture.host("effect");
-    let mut bridge = fixture.bridge(fixture.agent());
+    let mut bridge = fixture.bridge(&fixture.agent());
     let command = format!("touch '{}'", host_effect.display());
     let call = fixture.call(1, "bash", json!({"command": command}));
     // The bridge may already have failed, so a closed pipe is acceptable here.
@@ -685,7 +711,7 @@ fn a_malformed_tunnel_cuts_the_connection_without_waiting_for_its_claimed_length
     // All-ones bytes claim an absurd length in any length-prefixed framing. The
     // stream then stays open, so waiting for the claimed payload would hang.
     let script = "i=0; while [ $i -lt 64 ]; do printf '\\377'; i=$((i + 1)); done; exec sleep 60";
-    let mut bridge = fixture.bridge(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+    let mut bridge = fixture.bridge(&["/bin/sh", "-c", script].map(OsString::from));
     bridge.assert_cut("malformed tunnel");
 }
 
@@ -693,7 +719,7 @@ fn a_malformed_tunnel_cuts_the_connection_without_waiting_for_its_claimed_length
 fn a_silent_guest_cannot_hold_an_environment_probe_open() {
     drop(Fixture::new().ready());
     let fixture = Fixture::new();
-    let mut bridge = fixture.bridge(vec!["/bin/sleep".into(), "120".into()]);
+    let mut bridge = fixture.bridge(&["/bin/sleep", "120"].map(OsString::from));
     bridge.send(&json!({"type": "probe_env", "id": 1, "working_dir": null}));
     // jcode itself abandons this probe after 15 seconds.
     let reply = bridge.next(Duration::from_secs(30));
@@ -876,7 +902,7 @@ fn guest_programs_get_a_loopback_proxy_that_is_decided_on_the_host() {
     ];
     command.extend(fixture.agent());
     let options = ["--no-default-domains", "--allow", "allowed.example"];
-    let mut bridge = fixture.bridge_with(&options, command);
+    let mut bridge = fixture.bridge_with(&options, &command);
     bridge.send(&fixture.call(1, "read", json!({"file_path": "control.txt"})));
     bridge.result(1);
 
@@ -1048,7 +1074,7 @@ fn guest_diagnostics_reach_the_bridge_before_it_exits() {
         command.push(" ");
         command.push(part);
     }
-    let bridge = fixture.bridge(vec!["sh".into(), "-c".into(), command]);
+    let bridge = fixture.bridge(&["sh".into(), "-c".into(), command].map(OsString::from));
     let deadline = Instant::now() + LIMIT;
     loop {
         let stderr = bridge.stderr();
@@ -1066,4 +1092,21 @@ fn guest_diagnostics_reach_the_bridge_before_it_exits() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn sigterm_is_a_normal_close_that_waits_for_the_guest_to_confirm_its_stop() {
+    let fixture = Fixture::new();
+    let mut bridge = fixture.ready();
+    // jcode ends a turn by signalling the process group that holds the bridge.
+    let signalled = Command::new("kill")
+        .args(["-TERM", &bridge.child.id().to_string()])
+        .status();
+    assert!(ok(signalled).success());
+    let status = bridge.exit();
+    assert!(
+        status.success(),
+        "SIGTERM ended the bridge without the guest's confirmation: {status:?}\n{}",
+        bridge.stderr()
+    );
 }
