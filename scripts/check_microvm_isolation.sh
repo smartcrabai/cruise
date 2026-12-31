@@ -8,6 +8,8 @@ export CARGO_BUILD_BUILD_DIR="$root/target"
 # shellcheck source=scripts/lib/microvm_jcode.sh
 source "$root/scripts/lib/microvm_jcode.sh"
 image=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# The same Debian release with curl and the system trust store.
+curl_image=buildpack-deps:trixie-curl@sha256:0ef1f7985094f84de459839374fcab108f9d03dd4b324b68bdc6daf7a7905f4c
 
 mkdir -p target/formal-reports
 reports=$(mktemp -d "$root/target/formal-reports/microvm-isolation.XXXXXX")
@@ -17,8 +19,8 @@ export XDG_DATA_HOME="$stage/data"
 mkdir -p "$XDG_DATA_HOME"
 
 checks=(feature-off-build feature-off-cli host-fixture ordinary-hooks ordinary-process ordinary-mcp
-        feature-on-build launch sdk-worker formal docker-fixture docker-guest docker-bridge
-        worker-quiescence docker-egress)
+        feature-on-build launch conversation sdk-worker formal docker-fixture docker-guest docker-bridge
+        docker-launch docker-network worker-quiescence docker-egress)
 next_check=0
 
 finish() {
@@ -65,7 +67,7 @@ host_fixture() {
 }
 
 docker_fixture() {
-  local server
+  local server name
   require_commands docker || return
   server=$(docker info --format '{{.OSType}}-{{.Architecture}}') || {
     echo 'BLOCKED: Docker daemon is unavailable' >&2; return 1;
@@ -76,9 +78,11 @@ docker_fixture() {
     *) echo "BLOCKED: no pinned Linux jcode for Docker server $server" >&2; return 1 ;;
   esac
   if [[ "$guest" != "$host" ]]; then install_fixture "$guest" || return; fi
-  if ! docker image inspect --platform "$platform" "$image" >/dev/null 2>&1; then
-    docker pull --platform "$platform" "$image" || return
-  fi
+  for name in "$image" "$curl_image"; do
+    if ! docker image inspect --platform "$platform" "$name" >/dev/null 2>&1; then
+      docker pull --platform "$platform" "$name" || return
+    fi
+  done
   export MICROVM_JCODE_GUEST="$stage/$guest/$guest"
 }
 
@@ -129,11 +133,20 @@ run_check feature-on-build rustup run 1.99.1 cargo build --frozen --all-features
 export MICROVM_CRUISE_RUNTIME="$bin"
 run_check launch rustup run 1.99.1 cargo test --frozen --all-features --lib \
   backend::jcode::microvm_contract_tests::microvm_ -- --ignored --nocapture
+run_check conversation rustup run 1.99.1 cargo test --frozen --all-features --lib \
+  backend::jcode::step_conversation::tests::microvm:: -- --include-ignored --skip attempt_child --nocapture
 run_check sdk-worker rustup run 1.99.1 cargo test --frozen --all-features --test microvm_worker_sdk -- --ignored --nocapture
 run_check formal bash scripts/check_microvm_formal.sh
 run_check docker-fixture docker_fixture
 run_check docker-guest python3 -EB tests/fixtures/microvm_isolation/guest_contract.py \
   --host "$MICROVM_JCODE_HOST" --guest "$MICROVM_JCODE_GUEST" --image "$image" --platform "$platform"
 run_check docker-bridge docker_bridge
+# Both need the guest runtime that docker-bridge has just checked.
+run_check docker-launch env MICROVM_GUEST_IMAGE="$image" MICROVM_GUEST_PLATFORM="$platform" \
+  rustup run 1.99.1 cargo test --frozen --all-features --lib \
+  backend::jcode::microvm_contract_tests::docker_launch_ -- --ignored --nocapture
+run_check docker-network env MICROVM_CURL_IMAGE="$curl_image" \
+  rustup run 1.99.1 cargo test --frozen --all-features --lib \
+  microvm::bridge::tests::docker_guest_ -- --ignored --nocapture
 run_check worker-quiescence worker_quiescence
 run_check docker-egress bash scripts/check_microvm_docker_egress.sh

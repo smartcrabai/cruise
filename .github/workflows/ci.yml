@@ -477,6 +477,68 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  microvm-isolation:
+    # Pinned for the Bats package and for a libc that is older than the one in the
+    # Docker images, so that the runner's own builds also start in the containers.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        # Builds with and without the feature share the disk with Docker images.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift
+
+      - name: Cache CI downloads
+        uses: ./.github/actions/cache-ci-downloads
+
+      - name: Install pinned Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26.14.0'
+
+      - name: Install pinned Bats
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends bats=1.10.0-1
+
+      - name: Install pinned formal tools
+        run: bash scripts/setup_formal.sh
+
+      - name: Quint microVM egress model
+        run: bash scripts/check_microvm_specs.sh
+
+      - name: Build the container side of the isolation checks
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/microvm"
+          cargo +1.99.1 build --locked --all-features --bin cruise-runtime
+          cp target/debug/cruise-runtime "$RUNNER_TEMP/microvm/cruise-runtime"
+          driver=$(cargo +1.99.1 test --locked --all-features --lib --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .executable // empty')
+          cp "$driver" "$RUNNER_TEMP/microvm/cruise-lib-test"
+
+      - name: MicroVM isolation with pinned jcode and Docker
+        if: ${{ !cancelled() }}
+        env:
+          CRUISE_MICROVM_GUEST_RUNTIME: ${{ runner.temp }}/microvm/cruise-runtime
+          CRUISE_MICROVM_DOCKER_DRIVER: ${{ runner.temp }}/microvm/cruise-lib-test
+        run: bash scripts/check_microvm_isolation.sh
+
+      - name: Upload microVM evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: microvm-reports
+          path: target/formal-reports/microvm-*/
+          if-no-files-found: error
+          retention-days: 14
+
   formal:
     runs-on: ubuntu-latest
     timeout-minutes: 30

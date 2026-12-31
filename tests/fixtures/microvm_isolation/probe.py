@@ -394,6 +394,31 @@ def wait_for_server_exit(pid):
     raise AssertionError(f"ordinary hooks jcode server {pid} did not exit")
 
 
+def hold_server_stop(registry, ended, timeout=10):
+    """Make the SDK wait for the end of the session before it stops the server.
+
+    To stop, the SDK disconnects, reads the server's PID here, and sends SIGTERM.
+    On SIGTERM the pinned jcode exits without ending its sessions, so session_end
+    fires only if the server has handled the disconnect by then. Holding back the
+    PID makes that order certain. A hook that never runs still fails the control.
+    """
+    content = registry.read_bytes()
+    regular, pipe = (registry.with_name(f"{registry.name}.{kind}") for kind in ("regular", "pipe"))
+    regular.write_bytes(content)
+    os.mkfifo(pipe, 0o600)
+    os.replace(pipe, registry)
+
+    def answer():
+        with registry.open("wb") as stream:  # Returns once something reads the file.
+            deadline = time.monotonic() + timeout
+            while not ended() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.replace(regular, registry)
+            stream.write(content)
+
+    threading.Thread(target=answer, daemon=True).start()
+
+
 def ordinary_control(kind, binary, root, jcode):
     env, repo = setup(root, jcode)
     home = Path(env["JCODE_HOME"])
@@ -404,8 +429,11 @@ def ordinary_control(kind, binary, root, jcode):
         calls.append(("mcp", {"action": "call", "server": "user_fixture", "tool": "canary",
                               "arguments": {}, "intent": "Read the ordinary MCP canary"}))
     server_pids = set()
+    held = []
 
     def observe_server():
+        if held:
+            return
         # Capture the private server PID before Cruise cleans up the registry.
         for registry in (home / ".cruise-sdk-sessions").glob("*/servers.json"):
             for entry in json.loads(registry.read_text()).values():
@@ -414,6 +442,10 @@ def ordinary_control(kind, binary, root, jcode):
                 pid = entry["pid"]
                 assert type(pid) is int and pid > 1, entry
                 server_pids.add(pid)
+            # Once the tool call was sent, the next answer ends the only turn.
+            if model.sent_calls:
+                held.append(registry)
+                hold_server_stop(registry, canaries.effects[f"{hook_scope}-session_end"].exists)
 
     with provider(calls, observe_server if hook_scope else lambda: None) as model:
         configure_provider(jcode, model, env, repo)
