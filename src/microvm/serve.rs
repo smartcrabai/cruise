@@ -40,6 +40,10 @@ pub(super) const CHUNK: usize = 64 * 1024;
 const MAX_RUN_PAYLOAD: usize = 16 * 1024;
 /// Where the platform POSTs the `/run` lifecycle hook.
 const RUN_HOOK_PATH: &str = "/aws/lambda-microvms/runtime/v1/run";
+/// Where the platform POSTs the `/ready` image hook during the build. AWS
+/// requires it enabled when any lifecycle hook is, and takes the VM's snapshot
+/// once it succeeds, so it must only answer once the endpoint can serve.
+const READY_HOOK_PATH: &str = "/aws/lambda-microvms/runtime/v1/ready";
 
 /// The body of the `/run` hook. Other fields, such as `microvmId`, are ignored.
 #[derive(serde::Deserialize)]
@@ -95,6 +99,7 @@ fn router(state: Arc<Endpoint>) -> Router {
     Router::new()
         .route("/identity", get(identity))
         .route(RUN_HOOK_PATH, post(run_hook))
+        .route(READY_HOOK_PATH, post(ready_hook))
         .route("/tunnel", get(tunnel))
         .layer(DefaultBodyLimit::max(MAX_RUN_PAYLOAD))
         .with_state(state)
@@ -116,6 +121,12 @@ async fn identity(State(state): State<Arc<Endpoint>>) -> Response {
 
 async fn run_hook(State(state): State<Arc<Endpoint>>, body: Bytes) -> StatusCode {
     accept_run_hook(&state.nonce, &body)
+}
+
+/// The endpoint initializes before it serves, so reaching this handler is the
+/// whole readiness condition. There is no bootstrap to wait for.
+async fn ready_hook() -> StatusCode {
+    StatusCode::OK
 }
 
 /// Stores the launch nonce that the `/run` lifecycle hook delivers as
