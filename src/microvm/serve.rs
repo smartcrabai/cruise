@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 /// Time for the guest to stop after its input is closed, before it is killed.
@@ -171,9 +171,12 @@ async fn tunnel(State(state): State<Arc<Endpoint>>, upgrade: WebSocketUpgrade) -
 /// The guest's exit status becomes the close code the host sees.
 async fn session(socket: WebSocket, launch: &GuestLaunch) -> io::Result<()> {
     let mut guest = spawn_guest(launch)?;
-    let (Some(stdin), Some(stdout)) = (guest.stdin.take(), guest.stdout.take()) else {
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (guest.stdin.take(), guest.stdout.take(), guest.stderr.take())
+    else {
         return Err(io::Error::other("the guest has no stdio"));
     };
+    let guest_stderr = tokio::spawn(read_stderr(stderr));
     let (mut sink, stream) = socket.split();
     let mut inbound = tokio::spawn(pump_inbound(stream, stdin));
     let relayed = tokio::select! {
@@ -186,9 +189,15 @@ async fn session(socket: WebSocket, launch: &GuestLaunch) -> io::Result<()> {
     // Whatever ended the session, nothing may keep running.
     let status = stop_guest(&mut guest).await?;
     let (code, reason) = if relayed.is_ok() && status.success() {
-        (1000, "guest finished")
+        (1000, "guest finished".to_owned())
     } else {
-        (1011, "guest failed")
+        // The host cannot see the VM's logs; without the guest's own error the
+        // close is undiagnosable. Close reasons are at most 123 bytes.
+        let detail = guest_stderr.await.unwrap_or_default();
+        (
+            1011,
+            format!("guest failed: {}", &detail[..detail.len().min(100)]),
+        )
     };
     // When the host closed first, the socket refuses this send, and the close
     // reply it already queued is what `close` then flushes.
@@ -213,11 +222,33 @@ fn spawn_guest(launch: &GuestLaunch) -> io::Result<Child> {
         .envs(inherited)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        // Piped, not inherited: when the guest fails, its own words are the
+        // only explanation the host can ever see, and the close reason is the
+        // only channel back.
+        .stderr(Stdio::piped())
         // The guest's whole process group is killed if it does not stop in time.
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
+}
+
+/// The guest's stderr, bounded and flattened to one line. Only the start is
+/// kept: the first error is the cause, and the close reason cannot carry more.
+async fn read_stderr(mut stderr: ChildStderr) -> String {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    while buf.len() < 256 {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    for b in &mut buf {
+        if *b == b'\n' || *b == b'\r' {
+            *b = b' ';
+        }
+    }
+    String::from_utf8_lossy(&buf).trim().to_owned()
 }
 
 /// Waits for the guest to exit. If it does not within [`EXIT_GRACE`], its
