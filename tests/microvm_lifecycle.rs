@@ -13,8 +13,8 @@ use cruise::microvm::ledger::{
     Limits, NewIntent,
 };
 use cruise::microvm::lifecycle::{
-    Clock, Env, FakeWorkload, HOOK_TIMEOUT, ManualClock, Settled, WorkloadEnd, begin,
-    begin_and_drive, drive, step,
+    COLLECT_LIMIT, Clock, Env, FakeWorkload, HOOK_TIMEOUT, IDENTITY_PROOF_LIMIT_SECS, ManualClock,
+    Settled, WorkloadEnd, begin, begin_and_drive, drive, step,
 };
 use cruise::microvm::reconcile::{ReconciledAction, Report, reconcile};
 use std::sync::{Arc, Barrier};
@@ -71,6 +71,7 @@ impl Harness {
             controller: &self.controller,
             workload: &self.workload,
             clock: &self.clock,
+            cancel: None,
         }
     }
 
@@ -1611,4 +1612,76 @@ async fn an_executing_record_without_a_start_here_is_interrupted_not_polled() {
     let settled = drive(&env, &mut taken_over).await.must("drive");
     assert_eq!(settled, Settled::Closed(LaunchState::Interrupted));
     assert_eq!(hooks(&harness.world, "poll"), polls);
+}
+
+/// A run cancelled as its workflow ends keeps no collected results, and its
+/// VM is still terminated.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_run_collects_nothing_and_still_terminates_its_vm() {
+    let harness = Harness::new();
+    let token = cruise::cancellation::CancellationToken::new();
+    token.cancel();
+    let env = Env {
+        store: &harness.store,
+        controller: &harness.controller,
+        workload: &harness.workload,
+        clock: &harness.clock,
+        cancel: Some(token),
+    };
+    let mut launch = harness.intent(SESSION);
+    let settled = run_to_close(&env, &mut launch)
+        .await
+        .must("the cancelled run settles");
+    assert_eq!(hooks(&harness.world, "collect"), 0, "no collection ran");
+    assert!(terminates(&harness.world) >= 1, "the VM was terminated");
+    assert_ne!(settled, Settled::Closed(LaunchState::Terminated));
+}
+
+/// A collection is cut off at the fixed limit even when the workload's own
+/// budget would allow it to run for an hour.
+#[tokio::test(start_paused = true)]
+async fn a_collect_is_capped_at_the_fixed_limit_even_when_the_workload_allows_more() {
+    let harness = Harness::new();
+    harness
+        .workload
+        .slow_collect(COLLECT_LIMIT * 3, COLLECT_LIMIT * 4);
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    let started = tokio::time::Instant::now();
+    run_to_close(&harness.env(), &mut launch)
+        .await
+        .must("the run still settles");
+    assert!(
+        started.elapsed() < COLLECT_LIMIT * 2,
+        "collection ran {:?}, past the fixed limit",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            harness.store.load(&launch_id).must("load").failure,
+            Some(FailureReason::CollectFailed { .. })
+        ),
+        "the cut-off collection is recorded"
+    );
+}
+
+/// An accepted VM that never proves its identity is terminated at the proof
+/// deadline, rather than billed until its cutoff.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_vm_that_never_proves_identity_is_terminated_at_the_proof_deadline() {
+    let harness = Harness::new();
+    harness.world.script_launch([LaunchScript::Accept]);
+    harness.world.hang_controller("probe");
+    let mut launch = harness.intent(SESSION);
+    let launch_id = launch.ledger().launch_id.clone();
+    begin(&harness.env(), &mut launch).await.must("begin");
+    harness.clock.advance(IDENTITY_PROOF_LIMIT_SECS + 1);
+    for _ in 0..10 {
+        drive(&harness.env(), &mut launch).await.must("drive");
+    }
+    assert!(
+        harness.store.load(&launch_id).must("load").vm_terminated,
+        "the unproven VM was terminated at the deadline"
+    );
+    assert!(terminates(&harness.world) >= 1);
 }

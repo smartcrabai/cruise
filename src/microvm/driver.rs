@@ -791,12 +791,9 @@ impl GuestChannel {
     }
 
     /// Export the workspace in the guest and import it on the host.
-    pub(crate) async fn collect_pack(
-        &self,
-        repo: &Path,
-        base: &BaseSnapshot,
-        reference: &str,
-    ) -> Result<ImportOutcome> {
+    /// Fetch the guest workspace's export. Nothing is imported here: the caller
+    /// imports once the VM is confirmed gone, so the import never holds a VM up.
+    pub(crate) async fn fetch_pack(&self, base: &BaseSnapshot) -> Result<FetchedPack> {
         let _guard = self.transfer.lock().await;
         let scratch = self.scratch();
         let pack_path = format!("{scratch}/export.pack");
@@ -864,20 +861,10 @@ impl GuestChannel {
                 encoded.len()
             )));
         }
-        let pack_bytes = STANDARD.decode(&encoded).map_err(|_| {
+        let pack = STANDARD.decode(&encoded).map_err(|_| {
             CruiseError::Other("microVM guest: the export is not valid base64".into())
         })?;
-        pack::import_export(
-            repo,
-            base,
-            Payload {
-                tree: &tree,
-                pack: &pack_bytes,
-                sha256: &sha256,
-            },
-            reference,
-            false,
-        )
+        Ok(FetchedPack { tree, sha256, pack })
     }
 
     /// The tree object id of the guest workspace's current contents.
@@ -1426,8 +1413,17 @@ pub struct MicrovmWorkload {
     settings: Mutex<WorkloadSettings>,
     executor: Mutex<Option<Execution>>,
     state: AsyncMutex<Option<LaunchState>>,
+    /// The export `collect` fetched, waiting for its import.
+    fetched: Mutex<Option<FetchedPack>>,
     /// The import's result, for the runner once the launch is collected.
     imported: Mutex<Option<ImportOutcome>>,
+}
+
+/// A guest workspace export, fetched and not yet imported.
+pub(crate) struct FetchedPack {
+    tree: String,
+    sha256: String,
+    pack: Vec<u8>,
 }
 
 impl MicrovmWorkload {
@@ -1445,16 +1441,63 @@ impl MicrovmWorkload {
             settings: Mutex::new(settings),
             executor: Mutex::new(executor),
             state: AsyncMutex::new(None),
+            fetched: Mutex::new(None),
             imported: Mutex::new(None),
         }
     }
 
-    /// The import outcome once `collect` succeeded.
+    /// The import outcome once [`MicrovmWorkload::import_collected`] ran.
     pub fn imported(&self) -> Option<ImportOutcome> {
         self.imported
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Import what `collect` fetched. The caller runs this only after the VM
+    /// is confirmed terminated; the git work runs off the async executor, so
+    /// no timeout can leave the VM up behind it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the import itself fails.
+    pub async fn import_collected(&self) -> Result<Option<ImportOutcome>> {
+        let Some(fetched) = self
+            .fetched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(None);
+        };
+        let (repo, base, reference) = {
+            let settings = self.settings();
+            (
+                settings.repo.clone(),
+                settings.base.clone(),
+                settings.reference.clone(),
+            )
+        };
+        let outcome = tokio::task::spawn_blocking(move || {
+            pack::import_export(
+                &repo,
+                &base,
+                Payload {
+                    tree: &fetched.tree,
+                    pack: &fetched.pack,
+                    sha256: &fetched.sha256,
+                },
+                &reference,
+                false,
+            )
+        })
+        .await
+        .map_err(|error| CruiseError::Other(format!("microVM import stopped: {error}")))??;
+        self.imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(outcome.clone());
+        Ok(Some(outcome))
     }
 
     /// Open the tunnel and build the channel. Idempotent inside one process.
@@ -1717,28 +1760,12 @@ impl Workload for MicrovmWorkload {
                     "no tunnel session exists; the results are lost".into(),
                 ));
             };
-            let (repo, base, reference) = {
-                let settings = self.settings();
-                (
-                    settings.repo.clone(),
-                    settings.base.clone(),
-                    settings.reference.clone(),
-                )
-            };
-            let outcome = channel
-                .collect_pack(&repo, &base, &reference)
-                .await
-                .map_err(hook_error)?;
-            if let ImportOutcome::WorkflowChangesStopped { paths } = &outcome {
-                return Err(HookError(format!(
-                    "the export changes .github/ ({}); nothing was imported",
-                    paths.join(", ")
-                )));
-            }
-            self.imported
+            let base = self.settings().base.clone();
+            let fetched = channel.fetch_pack(&base).await.map_err(hook_error)?;
+            self.fetched
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(outcome);
+                .replace(fetched);
             Ok(())
         })
     }

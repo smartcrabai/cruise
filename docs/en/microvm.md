@@ -21,7 +21,7 @@ Set the runner at the top level of the app configuration. `microvm` is available
 | `network.default_domains` | Whether the built-in allow list applies. Default `true`. |
 | `network.allow` | Extra destinations. A string names a read-only host, and `{ host: ..., write: true }` allows every method. A leading `*.` covers subdomains. |
 | `network.max_request_mb` | Total megabytes one task may send out of its VMs. Default 10. |
-| `max_duration_secs` | Hard lifetime of one VM, in seconds. Default 3600, maximum 28800. |
+| `max_duration_secs` | Hard lifetime of one VM, in seconds. Default 3600, maximum 3600. |
 | `max_concurrent` | Open launches, including `unknown` ones, allowed at once. Default 2. |
 | `monthly_budget_usd` | Host-side monthly cost estimate cap in USD. It is not a hard cap on AWS spend. |
 

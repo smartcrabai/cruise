@@ -11,7 +11,7 @@ use super::controller::Controller;
 use super::driver::{
     EndpointSource, Execution, MicrovmWorkload, Transport, WorkloadSettings, homes_root,
 };
-use super::ledger::{LedgerError, LedgerStore, Limits, NewIntent};
+use super::ledger::{Launch, LedgerError, LedgerStore, Limits, NewIntent};
 use super::lifecycle::{self, Clock, Env, Settled};
 use super::pack::{BaseSnapshot, ImportOutcome};
 use crate::error::{CruiseError, Result};
@@ -118,11 +118,17 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500)
 /// Slack added to a session token's lifetime beyond the launch's maximum.
 const TOKEN_MARGIN_MINUTES: u64 = 10;
 
-/// Minutes a session token must live: the launch's maximum lifetime plus a
-/// margin, rounded up. The tunnel is never longer than the launch.
+/// The longest the controller lets a session token live, in minutes.
+pub const MAX_TOKEN_MINUTES: u64 = 60;
+
+/// Minutes a session token lives: the launch's maximum lifetime plus a margin,
+/// rounded up, clamped to the controller's limit. The tunnel is opened after
+/// the launch starts and never outlives it, so a launch the configuration
+/// caps at [`MAX_TOKEN_MINUTES`] minus the margin is always covered.
 #[must_use]
 pub fn token_minutes(max_lifetime_secs: u64) -> i32 {
-    i32::try_from(max_lifetime_secs.div_ceil(60) + TOKEN_MARGIN_MINUTES).unwrap_or(i32::MAX)
+    let wanted = max_lifetime_secs.div_ceil(60) + TOKEN_MARGIN_MINUTES;
+    i32::try_from(wanted.min(MAX_TOKEN_MINUTES)).unwrap_or(60)
 }
 
 /// How a launch ended: its ledger settlement and, when the results were
@@ -207,6 +213,7 @@ pub async fn run_launch(
         controller,
         workload: workload.as_ref(),
         clock,
+        cancel: cancel.cloned(),
     };
     let ledger_error = |error| {
         CruiseError::Other(format!(
@@ -235,18 +242,7 @@ pub async fn run_launch(
                     if abandoned && lifecycle::wound_down(launch.ledger()) {
                         return Ok(Settled::Waiting(state));
                     }
-                    let wait = tokio::time::sleep(POLL_INTERVAL);
-                    match cancel {
-                        // Once abandoned the token has already fired: racing it
-                        // again would return at once and spin.
-                        Some(token) if !abandoned => {
-                            tokio::select! {
-                                () = wait => {}
-                                () = token.cancelled() => {}
-                            }
-                        }
-                        _ => wait.await,
-                    }
+                    wait_between_passes(cancel, abandoned).await;
                 }
             }
         }
@@ -263,10 +259,42 @@ pub async fn run_launch(
             return Err(ledger_error(error));
         }
     };
+    import_once_terminated(&workload, &launch).await?;
     Ok(Finished {
         settled,
         imported: workload.imported(),
     })
+}
+
+/// Wait between two passes. Once abandoned the token has already fired, so
+/// the wait is a plain sleep: racing the token again would return at once.
+async fn wait_between_passes(
+    cancel: Option<&crate::cancellation::CancellationToken>,
+    abandoned: bool,
+) {
+    let wait = tokio::time::sleep(POLL_INTERVAL);
+    match cancel {
+        Some(token) if !abandoned => {
+            tokio::select! {
+                () = wait => {}
+                () = token.cancelled() => {}
+            }
+        }
+        _ => wait.await,
+    }
+}
+
+/// Import the export once its VM is confirmed gone, so no git work runs while
+/// the VM is up. A failed import fails the run, and the session is closed.
+async fn import_once_terminated(workload: &MicrovmWorkload, launch: &Launch) -> Result<()> {
+    if !launch.ledger().vm_terminated {
+        return Ok(());
+    }
+    let imported = workload.import_collected().await;
+    if imported.is_err() {
+        workload.close_session().await;
+    }
+    imported.map(|_| ())
 }
 
 #[cfg(test)]
@@ -292,7 +320,19 @@ mod tests {
     }
 
     #[test]
-    fn token_minutes_covers_the_lifetime() {
-        assert!(i64::from(token_minutes(3600)) * 60 > 3600);
+    fn token_minutes_covers_the_lifetime_within_the_controller_limit() {
+        // A launch at the configured cap gets the whole token the controller allows.
+        assert_eq!(token_minutes(3600), 60);
+        assert_eq!(token_minutes(600), 20);
+        assert!(i64::from(token_minutes(3000)) * 60 >= 3000);
+    }
+
+    #[test]
+    fn no_configured_launch_outlives_its_token() {
+        let cap = crate::microvm::config::MAX_DURATION_CAP_SECS;
+        assert!(
+            cap <= MAX_TOKEN_MINUTES * 60,
+            "a launch of {cap}s would outlive its {MAX_TOKEN_MINUTES}-minute token"
+        );
     }
 }

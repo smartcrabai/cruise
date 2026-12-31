@@ -21,7 +21,7 @@ runner は、アプリ設定の最上位で指定します。`microvm` は `micr
 | `network.default_domains` | 組み込みの allow 一覧を適用するかどうか。既定は `true`。 |
 | `network.allow` | 追加の宛先。文字列は読み取り専用の host を指し、`{ host: ..., write: true }` はすべての method を許します。先頭の `*.` は subdomain を含みます。 |
 | `network.max_request_mb` | 1 task の VM から外へ送れる合計 MB。既定は 10。 |
-| `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 28800。 |
+| `max_duration_secs` | VM 1 台の hard lifetime (秒)。既定 3600、最大 3600。 |
 | `max_concurrent` | 同時に開いてよい launch 数 (`unknown` を含む)。既定 2。 |
 | `monthly_budget_usd` | host 側の月次費用見積もりの上限 (USD)。AWS 費用の hard cap ではありません。 |
 

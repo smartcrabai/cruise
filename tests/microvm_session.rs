@@ -234,7 +234,7 @@ async fn a_refused_launch_fails_the_run_and_runs_nothing_on_the_host() {
 /// The run is cancelled while its command is running in the VM. The run ends
 /// as cancelled, the VM is terminated, and nothing is imported.
 #[tokio::test]
-async fn a_cancelled_run_stops_the_vm_and_keeps_partial_results() {
+async fn a_cancelled_run_stops_the_vm_and_imports_nothing() {
     let _lock = lock_process();
     let temp = tempfile::TempDir::new().must("temp dir");
     let _home = set_fake_home(temp.path());
@@ -278,11 +278,11 @@ async fn a_cancelled_run_stops_the_vm_and_keeps_partial_results() {
         SessionPhase::Completed,
         "a cancelled run is not complete"
     );
-    // The interrupt keeps the partial results: the interrupted command's
-    // `touch` is real work, and the import records it.
-    assert!(
-        state.microvm_imported_ref.is_some(),
-        "the partial results were collected and recorded"
+    // A cancelled run keeps no results: its VM is terminated without a collect,
+    // so nothing is imported.
+    assert_eq!(
+        state.microvm_imported_ref, None,
+        "a cancelled run imports nothing"
     );
     assert_eq!(world.running_count(IMAGE), 0, "the VM was terminated");
 }
