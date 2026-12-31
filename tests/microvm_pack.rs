@@ -349,7 +349,7 @@ fn malicious_trees_are_rejected_with_the_specific_rule() {
             "ln",
             "120000",
             Some(b"dir/../../escape"),
-            &["must lead its target"],
+            &["points outside the repository"],
         ),
         (
             ".gitmodules",
@@ -822,6 +822,89 @@ fn unchanged_base_entries_do_not_fail_an_export() {
     );
 }
 
+/// Base commit with the given symbolic links, each `(path, target)`, plus one regular file.
+fn repository_with_base_links(root: &Path, links: &[(&str, &str)]) -> PathBuf {
+    let repo = source_repo(root);
+    let mut paths = vec!["add"];
+    for (path, target) in links {
+        std::os::unix::fs::symlink(target, repo.join(path)).unwrap();
+        paths.push(*path);
+    }
+    git(&repo, &paths);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "links"],
+    );
+    repo
+}
+
+#[test]
+fn retargeting_an_unchanged_link_through_a_new_link_is_refused() {
+    // `up -> a/../b` is in-tree while `a` is missing. A changed `a -> .` moves it outside.
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("up", "a/../b")]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    std::os::unix::fs::symlink(".", guest.join("a")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(error.contains("points outside the repository"), "{error}");
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn new_link_reaching_an_unchanged_escape_through_a_changed_link_is_refused() {
+    // `ext` is an unchanged link out of the repository. `d -> .` lets `n` reach it.
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("ext", "../../etc")]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    std::os::unix::fs::symlink(".", guest.join("d")).unwrap();
+    std::os::unix::fs::symlink("d/ext/passwd", guest.join("n")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(
+        error.contains("passes through an unchanged link or submodule"),
+        "{error}"
+    );
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn unchanged_link_reaching_outside_through_a_transitive_change_is_refused() {
+    // `up -> q/../b` judges `q -> r` transitively. A changed `r -> .` moves `up` outside.
+    let root = TempDir::new().unwrap();
+    let repo = repository_with_base_links(root.path(), &[("q", "r"), ("up", "q/../b")]);
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    std::os::unix::fs::symlink(".", guest.join("r")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let error = error_text(import_export(&repo, &base, payload_of(&export), REF, false));
+    assert!(error.contains("points outside the repository"), "{error}");
+    assert!(!ref_exists(&repo));
+}
+
+#[test]
+fn non_leading_dotdot_through_a_real_directory_stays_accepted() {
+    let root = TempDir::new().unwrap();
+    let repo = source_repo(root.path());
+    let base = pin_base(&repo).unwrap();
+    let guest = guest_dir(root.path());
+    unpack_base(&guest, &base, &build_base_pack(&repo, &base).unwrap()).unwrap();
+    write(&guest.join("lib/real/x.txt"), "x\n");
+    std::os::unix::fs::symlink("lib/real", guest.join("alias")).unwrap();
+    std::os::unix::fs::symlink("alias/../lib/real/x.txt", guest.join("y")).unwrap();
+    let export = export_workspace(&guest, &base).unwrap();
+    let outcome = import_export(&repo, &base, payload_of(&export), REF, false).unwrap();
+    assert!(
+        matches!(outcome, ImportOutcome::Imported { .. }),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn new_link_through_an_unchanged_link_or_submodule_is_refused() {
     for target in ["ext/passwd", "sub/file"] {
@@ -890,7 +973,7 @@ fn sha256_repository_round_trips() {
 }
 
 #[test]
-fn case_alias_climb_is_refused_as_a_non_leading_dotdot() {
+fn case_alias_climb_is_refused_by_resolution() {
     let root = TempDir::new().unwrap();
     let repo = source_repo(root.path());
     let base = pin_base(&repo).unwrap();
@@ -906,7 +989,7 @@ fn case_alias_climb_is_refused_as_a_non_leading_dotdot() {
     let tree_hex = to_hex(&tree);
     let pack = pack_of_tree(&scratch, &tree);
     let error = error_text(import_tree(&repo, &base, &tree_hex, &pack));
-    assert!(error.contains("must lead its target"), "{error}");
+    assert!(error.contains("points outside the repository"), "{error}");
 }
 
 #[test]

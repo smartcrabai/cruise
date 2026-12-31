@@ -8,6 +8,7 @@
 //! The guest stops its processes before it calls `export_workspace`.
 
 mod names;
+mod resolve;
 mod scan;
 mod walk;
 

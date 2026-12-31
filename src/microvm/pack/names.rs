@@ -2,11 +2,9 @@
 //! `.git`, `.github` and their 8.3 short names are matched the same way everywhere.
 
 use crate::error::{CruiseError, Result};
-use std::collections::BTreeSet;
 
 pub(super) const MAX_PATH_BYTES: usize = 4096;
 pub(super) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
-const MAX_SYMLINK_COMPONENTS: usize = 64;
 
 fn invalid(message: &str) -> CruiseError {
     CruiseError::Other(format!("microVM pack: {message}"))
@@ -105,16 +103,12 @@ pub(super) fn fold_path(path: &str) -> String {
     path.split('/').map(fold).collect::<Vec<_>>().join("/")
 }
 
-/// Resolve a symbolic link lexically from its own directory. A target may climb with leading
-/// `..` only, so it stays inside the tree. Each new link is checked on its own, so a chain of new
-/// links is fine. Passing through an unchanged base link or submodule is refused, because those
-/// were never checked by this import. Names compare case-insensitively.
-pub(super) fn check_symlink(path: &str, target: &[u8], exempt: &BTreeSet<String>) -> Result<()> {
-    let outside = || invalid("symbolic link points outside the repository");
+/// Text rules for the target of a new or changed link. Resolution is checked in `resolve`.
+pub(super) fn check_target(target: &[u8]) -> Result<()> {
     let target =
         std::str::from_utf8(target).map_err(|_| invalid("symbolic link target is not UTF-8"))?;
-    if target.is_empty() || target.starts_with('/') || target.contains(':') {
-        return Err(outside());
+    if target.contains(':') {
+        return Err(invalid("symbolic link target contains ':'"));
     }
     if target
         .chars()
@@ -124,44 +118,12 @@ pub(super) fn check_symlink(path: &str, target: &[u8], exempt: &BTreeSet<String>
             "symbolic link target contains disallowed characters",
         ));
     }
-    let named = target
-        .split('/')
-        .filter(|component| !component.is_empty() && *component != ".")
-        .count();
-    if named > MAX_SYMLINK_COMPONENTS {
-        return Err(invalid("symbolic link target has too many components"));
-    }
-
-    let parents: Vec<&str> = path.split('/').collect();
-    let mut stack: Vec<String> = parents[..parents.len() - 1]
-        .iter()
-        .map(|component| fold(component))
-        .collect();
-    let mut seen_name = false;
-    for component in target.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                if seen_name {
-                    return Err(invalid("symbolic link '..' must lead its target"));
-                }
-                if stack.pop().is_none() {
-                    return Err(outside());
-                }
-            }
-            name => {
-                seen_name = true;
-                if is_dot_git(name) {
-                    return Err(invalid(".git paths are not allowed"));
-                }
-                stack.push(fold(name));
-                if exempt.contains(&stack.join("/")) {
-                    return Err(invalid(
-                        "symbolic link passes through an unchanged link or submodule",
-                    ));
-                }
-            }
-        }
-    }
     Ok(())
+}
+
+/// Folded directory components above a path's last component.
+pub(super) fn parent_folded(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = path.split('/').map(fold).collect();
+    parts.pop();
+    parts
 }

@@ -3,9 +3,10 @@
 //! repeated or empty subtrees cannot make the walk run unbounded.
 
 use super::names;
+use super::resolve::{self, Link, Node};
 use crate::error::{CruiseError, Result};
 use crate::trusted_git::{GUEST_LIMITS, ObjectMode, ObjectReader};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -139,32 +140,52 @@ fn check_leaves(
     unchanged: &dyn Fn(&Leaf) -> bool,
 ) -> Result<()> {
     check_collisions(leaves, unchanged)?;
-    // Unchanged links and submodules were not checked by this import. New links may not pass
-    // through them, but may chain through new links, each of which is checked on its own.
-    let exempt: BTreeSet<String> = leaves
-        .iter()
-        .filter(|leaf| unchanged(leaf) && !matches!(leaf.kind, Kind::File))
-        .map(|leaf| names::fold_path(&leaf.path))
-        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for leaf in leaves {
+        *counts.entry(names::fold_path(&leaf.path)).or_insert(0) += 1;
+    }
 
+    // Every entry, changed or not, becomes a node. Unchanged links are read too, because a
+    // changed entry can change where they resolve.
+    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut links: Vec<Link> = Vec::new();
     let mut blob_bytes = 0u64;
     let mut link_count = 0usize;
     let mut link_bytes = 0u64;
-    for leaf in leaves.iter().filter(|leaf| !unchanged(leaf)) {
-        names::check_path(&leaf.path)?;
+    for leaf in leaves {
+        let key = names::fold_path(&leaf.path);
+        let changed = !unchanged(leaf);
+        if changed {
+            names::check_path(&leaf.path)?;
+        }
+        let node = if counts[&key] > 1 {
+            Node::Ambiguous
+        } else {
+            match leaf.kind {
+                Kind::File => Node::Plain,
+                Kind::Gitlink => Node::Gitlink,
+                Kind::Symlink => Node::Link(links.len()),
+            }
+        };
         match leaf.kind {
-            Kind::Gitlink => return Err(invalid("submodules are not supported")),
+            Kind::Gitlink => {
+                if changed {
+                    return Err(invalid("submodules are not supported"));
+                }
+            }
             Kind::File => {
-                let (kind, size) = headers.header(&leaf.oid)?;
-                if kind != "blob" {
-                    return Err(invalid("guest tree entry is not a blob"));
-                }
-                if size > MAX_BLOB_BYTES {
-                    return Err(invalid("guest blob exceeds the size limit"));
-                }
-                blob_bytes += size;
-                if blob_bytes > MAX_TOTAL_BLOB_BYTES {
-                    return Err(invalid("guest blobs exceed the total size limit"));
+                if changed {
+                    let (kind, size) = headers.header(&leaf.oid)?;
+                    if kind != "blob" {
+                        return Err(invalid("guest tree entry is not a blob"));
+                    }
+                    if size > MAX_BLOB_BYTES {
+                        return Err(invalid("guest blob exceeds the size limit"));
+                    }
+                    blob_bytes += size;
+                    if blob_bytes > MAX_TOTAL_BLOB_BYTES {
+                        return Err(invalid("guest blobs exceed the total size limit"));
+                    }
                 }
             }
             Kind::Symlink => {
@@ -172,24 +193,31 @@ fn check_leaves(
                 if link_count > MAX_SYMLINKS {
                     return Err(invalid("guest tree has too many symbolic links"));
                 }
-                names::check_gitmodules_not_symlink(&leaf.path)?;
-                let (kind, size) = headers.header(&leaf.oid)?;
+                if changed {
+                    names::check_gitmodules_not_symlink(&leaf.path)?;
+                }
+                let (kind, target) = content.object(&leaf.oid, names::MAX_SYMLINK_TARGET_BYTES)?;
                 if kind != "blob" {
                     return Err(invalid("guest tree entry is not a blob"));
                 }
-                if size > names::MAX_SYMLINK_TARGET_BYTES {
-                    return Err(invalid("symbolic link target exceeds the length limit"));
-                }
-                link_bytes += size;
+                link_bytes += target.len() as u64;
                 if link_bytes > MAX_SYMLINK_TOTAL_BYTES {
                     return Err(invalid("symbolic links exceed the total target size limit"));
                 }
-                let (_, target) = content.object(&leaf.oid, names::MAX_SYMLINK_TARGET_BYTES)?;
-                names::check_symlink(&leaf.path, &target, &exempt)?;
+                if changed {
+                    names::check_target(&target)?;
+                }
+                links.push(Link {
+                    key: key.clone(),
+                    parent: names::parent_folded(&leaf.path),
+                    target,
+                    changed,
+                });
             }
         }
+        nodes.insert(key, node);
     }
-    Ok(())
+    resolve::check(&nodes, &links)
 }
 
 /// Case-insensitive collisions over the whole tree. A pair counts only when a new entry takes

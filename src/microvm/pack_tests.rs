@@ -1,10 +1,11 @@
 //! Unit tests for the name, symbolic-link, and pack-header rules of guest packs.
 
 use super::names;
+use super::resolve::{self, Link, Node};
 use super::scan;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Write as _;
 
 fn message(result: crate::error::Result<()>) -> String {
@@ -12,10 +13,6 @@ fn message(result: crate::error::Result<()>) -> String {
         Ok(()) => panic!("expected an error"),
         Err(error) => error.to_string(),
     }
-}
-
-fn links(paths: &[&str]) -> BTreeSet<String> {
-    paths.iter().map(|path| names::fold_path(path)).collect()
 }
 
 #[test]
@@ -68,42 +65,67 @@ fn check_path_refuses_names_that_hide_or_spoof_text() {
     assert!(names::check_path("ok/fine.txt").is_ok());
 }
 
-#[test]
-fn symlink_targets_stay_inside_and_climb_only_first() {
-    let none = BTreeSet::new();
-    assert!(names::check_symlink("dir/link", b"../a.txt", &none).is_ok());
-    assert!(names::check_symlink("link", b"./a/b", &none).is_ok());
-    assert!(names::check_symlink("a/b/L", b"../..", &none).is_ok());
-    assert!(message(names::check_symlink("link", b"/etc/passwd", &none)).contains("outside"));
-    assert!(message(names::check_symlink("link", b"C:/x", &none)).contains("outside"));
-    assert!(message(names::check_symlink("link", b"../x", &none)).contains("outside"));
-    assert!(message(names::check_symlink("a/link", b"../../x", &none)).contains("outside"));
-    assert!(message(names::check_symlink("d/link", b"x/../y", &none)).contains("must lead"));
-    assert!(message(names::check_symlink("d/x", b".git/config", &none)).contains(".git paths"));
-    assert!(message(names::check_symlink("d/x", b"..\\x", &none)).contains("disallowed"));
+/// Build a node map and link list from `(path, target, changed)` triples. Paths are folded.
+fn graph(entries: &[(&str, &str, bool)]) -> (BTreeMap<String, Node>, Vec<Link>) {
+    let mut nodes = BTreeMap::new();
+    let mut links = Vec::new();
+    for (path, target, changed) in entries {
+        let key = names::fold_path(path);
+        nodes.insert(key.clone(), Node::Link(links.len()));
+        links.push(Link {
+            key,
+            parent: names::parent_folded(path),
+            target: target.as_bytes().to_vec(),
+            changed: *changed,
+        });
+    }
+    (nodes, links)
 }
 
 #[test]
-fn symlink_passing_through_an_unchanged_link_is_refused_even_by_case_alias() {
-    // `a/b/L` is an unchanged base link; `l` names the same entry on a case-insensitive host.
-    let set = links(&["a/b/L"]);
-    assert!(
-        message(names::check_symlink("a/b/evil", b"l/../outside", &set)).contains("passes through")
-    );
-    assert!(message(names::check_symlink("a/b/evil", b"l/x", &set)).contains("passes through"));
-    assert!(
-        message(names::check_symlink("a/b/evil", b"../b/L/x", &set)).contains("passes through")
-    );
+fn chains_of_new_links_resolve_inside_the_tree() {
+    let (nodes, links) = graph(&[
+        ("skills", ".agents/skills", true),
+        ("latest", "skills/foo", true),
+        ("libx.so", "libx.so.1", true),
+        ("libx.so.1", "libx.so.1.2", true),
+    ]);
+    assert!(resolve::check(&nodes, &links).is_ok());
 }
 
 #[test]
-fn chains_of_new_links_are_allowed_and_leading_dots_are_the_only_climb() {
-    let none = BTreeSet::new();
-    assert!(names::check_symlink("libx.so", b"libx.so.1", &none).is_ok());
-    assert!(names::check_symlink("latest", b"skills/foo", &none).is_ok());
-    assert!(
-        message(names::check_symlink("a/b/evil", b"l/../outside", &none)).contains("must lead")
-    );
+fn a_changed_link_that_resolves_outside_is_refused() {
+    let (nodes, links) = graph(&[("a", ".", true), ("up", "a/../b", false)]);
+    // `up` is unchanged but resolves through the changed `a`, so it is judged and escapes.
+    let error = message(resolve::check(&nodes, &links));
+    assert!(error.contains("points outside"), "{error}");
+}
+
+#[test]
+fn a_new_link_through_an_unchanged_link_is_refused() {
+    let (nodes, links) = graph(&[("ext", "../../etc", false), ("n", "ext/passwd", true)]);
+    let error = message(resolve::check(&nodes, &links));
+    assert!(error.contains("unchanged link or submodule"), "{error}");
+}
+
+#[test]
+fn a_chain_through_changed_links_into_dot_git_is_refused() {
+    let (nodes, links) = graph(&[("d", ".", true), ("n", "d/.git/config", true)]);
+    let error = message(resolve::check(&nodes, &links));
+    assert!(error.contains(".git paths"), "{error}");
+}
+
+#[test]
+fn a_self_referencing_changed_link_is_refused_as_too_long() {
+    let (nodes, links) = graph(&[("x", "x", true)]);
+    let error = message(resolve::check(&nodes, &links));
+    assert!(error.contains("too long"), "{error}");
+}
+
+#[test]
+fn an_unchanged_link_resolving_through_no_change_is_not_judged() {
+    let (nodes, links) = graph(&[("abs", "/etc/passwd", false), ("up", "a/../b", false)]);
+    assert!(resolve::check(&nodes, &links).is_ok());
 }
 
 #[test]
