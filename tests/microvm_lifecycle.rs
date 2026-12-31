@@ -3,7 +3,7 @@
 //! at a chosen controller or workload call, before or after that call's effect.
 //! The record on disk, the launch lock files, and the fake world survive; no
 //! in-memory state does.
-#![cfg(feature = "microvm-experimental")]
+#![cfg(all(unix, feature = "microvm-experimental"))]
 
 use cruise::microvm::controller::{
     Call, CrashPhase, FakeController, FakeWorld, GetOutcome, LaunchScript, TerminateScript,

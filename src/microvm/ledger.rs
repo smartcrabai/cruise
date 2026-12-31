@@ -380,9 +380,7 @@ impl LedgerStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if a directory cannot be created or synced. On
-    /// platforms without directory fsync this refuses to open at all.
-    #[cfg(unix)]
+    /// Returns an error if a directory cannot be created or synced.
     pub fn open(state_root: &Path) -> io::Result<Self> {
         let dir = state_root.join("microvm");
         ensure_durable_dir(&dir)?;
@@ -390,17 +388,6 @@ impl LedgerStore {
             dir,
             fail_sync: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    /// # Errors
-    ///
-    /// Always fails: directory fsync is needed for durable records.
-    #[cfg(not(unix))]
-    pub fn open(_state_root: &Path) -> io::Result<Self> {
-        Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "microVM ledgers need directory fsync, which this platform lacks",
-        ))
     }
 
     /// Open the production ledger directory, `$XDG_STATE_HOME/cruise/microvm`.
@@ -698,7 +685,6 @@ fn write_atomically(
 
 /// Create `path` and any missing parents. Each directory created is fsynced
 /// into its parent before this returns.
-#[cfg(unix)]
 fn ensure_durable_dir(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
@@ -717,15 +703,8 @@ fn ensure_durable_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn sync_directory(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
-}
-
-// Unreachable in practice: `open` refuses platforms without directory fsync.
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
