@@ -46,9 +46,19 @@ resource "aws_iam_policy" "image_build" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid       = "CreateTaggedImage"
+        # CreateMicrovmImage has no resource type in the service authorization
+        # reference, so it can only be allowed on *. The image-build caller is a
+        # dedicated principal, and creation is still confined to the region.
+        Sid       = "CreateImage"
         Effect    = "Allow"
-        Action    = ["lambda:CreateMicrovmImage", "lambda:UpdateMicrovmImage", "lambda:TagResource"]
+        Action    = ["lambda:CreateMicrovmImage"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+      },
+      {
+        Sid       = "UpdateAndTagOwnImage"
+        Effect    = "Allow"
+        Action    = ["lambda:UpdateMicrovmImage", "lambda:TagResource"]
         Resource  = local.image_arns
         Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
       },
