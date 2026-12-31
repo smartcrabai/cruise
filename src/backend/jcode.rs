@@ -3,8 +3,9 @@
 //! Each prompt attempt launches a private jcode runtime, using Bubblewrap
 //! isolation when requested and available. Its session home is private to the
 //! Cruise conversation; concurrent conversations never contend for the user's daemon
-//! socket or mutable home files. Session homes live below the effective ambient
-//! `JCODE_HOME` (or `~/.jcode`) and are reused by session id for follow-up turns.
+//! socket or mutable home files. Ordinary session homes live below the effective
+//! `JCODE_HOME` (or `~/.jcode`). `MicroVM` session homes use a separate private Unix
+//! temporary root. Follow-up turns reuse the home by session ID in the same mode.
 //!
 //! The SDK is blocking and thread-based. [`stream_agent`] runs it on a worker
 //! thread, subscribes before sending the prompt, and answers session-tool calls
@@ -36,9 +37,12 @@ use crate::provider_install::release::JCODE_MIN_VERSION;
 
 mod credential_sync;
 pub(crate) use credential_sync::OAuthStore;
-mod reap;
+pub(crate) mod reap;
 pub(crate) mod step_conversation;
 use step_conversation::StepConversation;
+
+#[cfg(all(unix, feature = "microvm-experimental"))]
+mod microvm;
 
 #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
 mod linux;
@@ -125,8 +129,8 @@ pub(crate) fn bubblewrap_available() -> bool {
 }
 
 struct MaterializedExternalCredential {
-    original_canonical_path: String,
-    copy_canonical_path: String,
+    original_canonical_path: PathBuf,
+    copy_canonical_path: PathBuf,
 }
 
 const ROOT_LOCK_FILE: &str = ".cruise-session-prune.lock";
@@ -213,20 +217,85 @@ pub(crate) fn stream_agent(
     config: JcodeRunnerConfig,
     prompt: String,
 ) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
+    stream_attempt(config, prompt, LaunchMode::Default)
+}
+
+enum LaunchMode {
+    Default,
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    MicroVm(microvm::Guest),
+}
+
+impl LaunchMode {
+    fn sdk_remedy(&self, ordinary_action: &str) -> String {
+        match self {
+            Self::Default => format!(
+                "{ordinary_action} jcode to {JCODE_MIN_VERSION} or newer with `cruise install jcode`"
+            ),
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            Self::MicroVm(_) => {
+                "check the supplied checksum-verified MicroVM host jcode release".into()
+            }
+        }
+    }
+}
+
+fn stream_attempt(
+    mut config: JcodeRunnerConfig,
+    prompt: String,
+    mode: LaunchMode,
+) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
     let (tx, rx) = sync_channel(0);
     let context = crate::telemetry::capture_jcode_context();
     match std::thread::Builder::new().spawn(move || {
         let _context_guard = context.map(opentelemetry::Context::attach);
-        let terminal = match run_attempt(&config, &prompt, &tx) {
-            Ok(terminal) => terminal,
-            Err(message) => StreamChunk::Error(message),
+        let result = match &mode {
+            LaunchMode::Default => run_attempt(&mut config, &prompt, &tx, &mode),
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            LaunchMode::MicroVm(guest) => microvm::prepare_prompt(&mut config, &prompt, guest)
+                .map_err(|error| error.to_string())
+                .and_then(|prompt| run_attempt(&mut config, &prompt, &tx, &mode)),
         };
+        let terminal = result.unwrap_or_else(StreamChunk::Error);
         let _ = tx.send(terminal);
     }) {
         Ok(_worker) => Ok(rx),
         Err(error) => Err(thread_spawn_attempt_error(&error)),
     }
 }
+
+/// Start an isolated SDK attempt with a pinned host release and a trusted
+/// guest worker command supplied by the internal caller.
+#[cfg(all(unix, feature = "microvm-experimental"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "fixtures call the backend directly; hidden admission rejects before SDK or worker startup"
+    )
+)]
+pub(crate) fn stream_microvm_agent(
+    config: JcodeRunnerConfig,
+    prompt: String,
+    worker_command: String,
+    guest_workdir: String,
+    base_commit: String,
+    branch: String,
+) -> std::result::Result<Receiver<StreamChunk>, crate::executor::PromptAttemptError> {
+    stream_attempt(
+        config,
+        prompt,
+        LaunchMode::MicroVm(microvm::Guest {
+            worker_command,
+            workdir: guest_workdir,
+            base_commit,
+            branch,
+        }),
+    )
+}
+
+#[cfg(all(test, unix, feature = "microvm-experimental"))]
+mod microvm_contract_tests;
 
 fn thread_spawn_attempt_error(error: &std::io::Error) -> crate::executor::PromptAttemptError {
     let safe_to_retry = error.kind() == std::io::ErrorKind::WouldBlock;
@@ -261,12 +330,14 @@ mod thread_spawn_tests {
     reason = "one attempt's setup and cleanup stay in their order"
 )]
 fn run_attempt(
-    config: &JcodeRunnerConfig,
+    config: &mut JcodeRunnerConfig,
     prompt: &str,
     tx: &SyncSender<StreamChunk>,
+    mode: &LaunchMode,
 ) -> std::result::Result<StreamChunk, String> {
-    let sandbox_attempt = config.sandbox_access.isolate;
-    let conversation = config.conversation.as_deref();
+    let sandbox_attempt = matches!(mode, LaunchMode::Default) && config.sandbox_access.isolate;
+    let conversation = config.conversation.clone();
+    let conversation = conversation.as_deref();
     let continuation = conversation.and_then(StepConversation::pending);
     let resume_session_id = continuation
         .as_ref()
@@ -280,19 +351,36 @@ fn run_attempt(
         || uuid::Uuid::new_v4().simple().to_string(),
         session_storage_key,
     );
-    let lock_key = source_home.join(SESSION_HOME_DIR).join(&session_key);
-    let lock = session_lock(&lock_key);
+    let storage_root = match mode {
+        LaunchMode::Default => source_home.join(SESSION_HOME_DIR),
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        LaunchMode::MicroVm(_) => microvm::storage_root(
+            &source_home,
+            config
+                .cwd
+                .as_deref()
+                .ok_or("MicroVM mode requires a repository working directory")?,
+        )?,
+    };
+    let lock = session_lock(&storage_root.join(&session_key));
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut turn = TurnState::default();
-    let mut home = prepare_session_home(
-        source_home,
-        &session_key,
-        resume_session_id,
-        &config.mcp_servers,
-        sandbox_attempt,
-    )
+    let (mut home, trusted_sources) = match mode {
+        LaunchMode::Default => prepare_session_home(
+            source_home,
+            &session_key,
+            resume_session_id,
+            &config.mcp_servers,
+            sandbox_attempt,
+        )
+        .map(|home| (home, String::new())),
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        LaunchMode::MicroVm(_) => {
+            microvm::prepare_home(source_home, storage_root, &session_key, config)
+        }
+    }
     .inspect_err(|_error| {
         record_failure(
             &mut turn.failure_recorded,
@@ -303,27 +391,33 @@ fn run_attempt(
             let _ = tx.send(StreamChunk::RetryBarrier);
         }
     })?;
-    // After prepare_session_home: reclaiming a resumed home may restore the only valid login.
-    let launched = match credential_sync::refresh_ahead(config, &home.source_home) {
-        Ok(()) => launch_client(config, &home, &mut turn.failure_recorded, sandbox_attempt)
-            .inspect_err(|_| {
-                record_failure(&mut turn.failure_recorded, "launch", "sdk_launch_failed");
-                if sandbox_attempt {
-                    let _ = tx.send(StreamChunk::RetryBarrier);
-                }
-            }),
-        Err(error) => {
-            record_failure(
-                &mut turn.failure_recorded,
-                "session",
-                "credential_refresh_failed",
-            );
-            Err(error)
-        }
-    };
+    let launched = start_attempt_runtime(
+        config,
+        &home,
+        mode,
+        &trusted_sources,
+        &mut turn.failure_recorded,
+        tx,
+        sandbox_attempt,
+    );
     let run_result = match launched {
         Ok(runtime) => {
-            let result = run_client_turn(&runtime.client, config, prompt, tx, &mut home, &mut turn);
+            let result = run_client_turn(
+                &runtime.client,
+                (config, mode),
+                prompt,
+                tx,
+                &mut home,
+                &mut turn,
+            );
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            let result = match (result, &runtime.staged_host) {
+                (Ok(done @ StreamChunk::Done(_)), Some(staged)) => {
+                    microvm::check_tool_calls(config, &turn.tool_calls, &staged.records())
+                        .map(|()| done)
+                }
+                (result, _) => result,
+            };
             if result.is_err() {
                 record_failure(
                     &mut turn.failure_recorded,
@@ -415,6 +509,8 @@ struct TurnState {
     /// The runtime's own processes, known once a prompt is about to be sent.
     runtime_processes: Vec<reap::Identity>,
     prompt_sent: bool,
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    tool_calls: microvm::ToolCalls,
 }
 
 /// What has to be known about an attempt to stop what it left running.
@@ -462,10 +558,41 @@ fn stop_attempt<T>(
     (stopped, unconfirmed)
 }
 
+fn start_attempt_runtime(
+    config: &JcodeRunnerConfig,
+    home: &SessionHome,
+    mode: &LaunchMode,
+    trusted_sources: &str,
+    failure_recorded: &mut bool,
+    tx: &SyncSender<StreamChunk>,
+    sandbox_attempt: bool,
+) -> std::result::Result<Runtime, String> {
+    // Reclaiming a resumed home may restore the only valid login.
+    credential_sync::refresh_ahead(config, &home.source_home).inspect_err(|_| {
+        record_failure(failure_recorded, "session", "credential_refresh_failed");
+    })?;
+    launch_client(
+        config,
+        home,
+        mode,
+        trusted_sources,
+        failure_recorded,
+        sandbox_attempt,
+    )
+    .inspect_err(|_| {
+        record_failure(failure_recorded, "launch", "sdk_launch_failed");
+        if sandbox_attempt {
+            let _ = tx.send(StreamChunk::RetryBarrier);
+        }
+    })
+}
+
 struct Runtime {
     client: JcodeClient,
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     sandbox: Option<linux::Runtime>,
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    staged_host: Option<microvm::StagedHostRelease>,
 }
 
 impl Runtime {
@@ -560,14 +687,19 @@ fn client_environment(
 fn launch_client(
     config: &JcodeRunnerConfig,
     home: &SessionHome,
+    mode: &LaunchMode,
+    trusted_sources: &str,
     failure_recorded: &mut bool,
     isolated: bool,
 ) -> std::result::Result<Runtime, String> {
+    #[cfg(not(all(unix, feature = "microvm-experimental")))]
+    let _ = trusted_sources;
+    // The directory jcode starts in: in MicroVM mode its private empty repository.
     crate::trust::check_with(config.cwd.as_deref(), config.trust_workspace)
         .map_err(|error| error.to_string())?;
     if !isolated {
         #[cfg(unix)]
-        validate_sdk_socket_paths(&home.sdk_home).inspect_err(|_| {
+        validate_sdk_socket_paths(home.sdk_home()).inspect_err(|_| {
             record_failure(failure_recorded, "launch", "launch_setup_failed");
         })?;
         clear_private_daemon(&home.storage_home).map_err(|error| {
@@ -575,7 +707,30 @@ fn launch_client(
             format!("could not clean up stale private jcode runtime: {error}")
         })?;
     }
-    let env = client_environment(config, home, isolated);
+    let binary = config.binary.clone();
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    let (staged_host, binary) = if matches!(mode, LaunchMode::MicroVm(_)) {
+        let (staged, binary) = microvm::StagedHostRelease::new(
+            binary
+                .as_deref()
+                .ok_or("missing verified MicroVM host jcode path")?,
+            &home.storage_root,
+        )?;
+        (Some(staged), Some(binary))
+    } else {
+        (None, binary)
+    };
+    let env = match mode {
+        LaunchMode::Default => client_environment(config, home, isolated),
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        LaunchMode::MicroVm(guest) => {
+            let records = staged_host
+                .as_ref()
+                .map(microvm::StagedHostRelease::records)
+                .ok_or("missing staged MicroVM host jcode release")?;
+            microvm::launch_environment(config, home, guest, trusted_sources, &records)
+        }
+    };
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     if isolated {
         let (client, sandbox) = linux::launch(config, home, env).inspect_err(|_| {
@@ -584,40 +739,51 @@ fn launch_client(
         return Ok(Runtime {
             client,
             sandbox: Some(sandbox),
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            staged_host: None,
         });
     }
-    let mut options = LaunchOptions {
-        binary: config.binary.clone(),
-        jcode_home: Some(home.sdk_home.clone()),
+    // The short alias selects sockets, not jcode's real auth directory.
+    let mut env = env;
+    env.insert(JCODE_HOME_ENV.into(), home.storage_home.as_os_str().into());
+    let options = LaunchOptions {
+        binary,
+        jcode_home: Some(home.sdk_home().to_path_buf()),
         working_dir: config.cwd.clone(),
         inherit_logins: false,
         env,
         ..Default::default()
     };
-    // The short alias selects sockets, not jcode's real auth directory.
-    options
-        .env
-        .insert(JCODE_HOME_ENV.into(), home.storage_home.as_os_str().into());
+    #[cfg(all(test, unix, feature = "microvm-experimental"))]
+    if matches!(mode, LaunchMode::MicroVm(_)) {
+        microvm_contract_tests::observe_launch(&options);
+    }
     JcodeClient::launch(options)
         .map(|client| Runtime {
             client,
             #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
             sandbox: None,
+            #[cfg(all(unix, feature = "microvm-experimental"))]
+            staged_host,
         })
         .map_err(|error| {
-            let hint = if matches!(
-                &error.kind,
-                jcode_sdk::ErrorKind::JcodeNotFound
-                    | jcode_sdk::ErrorKind::HandshakeFailed
-                    | jcode_sdk::ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnsupportedVersion)
-            ) {
-                format!("; install or upgrade jcode to {JCODE_MIN_VERSION} or newer with `cruise install jcode`")
-            } else {
-                String::new()
-            };
             record_sdk_failure(failure_recorded, "launch", &error);
-            format!("could not start the jcode SDK runtime{hint}: {error}")
+            sdk_startup_error(mode, &error)
         })
+}
+
+fn sdk_startup_error(mode: &LaunchMode, error: &jcode_sdk::Error) -> String {
+    let hint = if matches!(
+        &error.kind,
+        jcode_sdk::ErrorKind::JcodeNotFound
+            | jcode_sdk::ErrorKind::HandshakeFailed
+            | jcode_sdk::ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnsupportedVersion)
+    ) {
+        format!("; {}", mode.sdk_remedy("install or upgrade"))
+    } else {
+        String::new()
+    };
+    format!("could not start the jcode SDK runtime{hint}: {error}")
 }
 
 fn sdk_failure_reason(kind: &jcode_sdk::ErrorKind) -> &'static str {
@@ -900,13 +1066,33 @@ fn configured_disabled_tools(config_toml: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn check_sdk_capabilities(
+    client: &JcodeClient,
+    needs_tools: bool,
+    mode: &LaunchMode,
+    failure_recorded: &mut bool,
+) -> std::result::Result<(), String> {
+    let (capability, reason) = if !client.supports("sessions") {
+        ("sessions", "sdk_sessions_unsupported")
+    } else if needs_tools && !client.supports("session_tools") {
+        ("session tools", "sdk_session_tools_unsupported")
+    } else {
+        return Ok(());
+    };
+    record_failure(failure_recorded, "session", reason);
+    Err(format!(
+        "the jcode harness does not support {capability}; {}",
+        mode.sdk_remedy("upgrade")
+    ))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one ordered loop handles text, tools, stops, and cancellation"
 )]
 fn run_client_turn(
     client: &JcodeClient,
-    config: &JcodeRunnerConfig,
+    (config, mode): (&JcodeRunnerConfig, &LaunchMode),
     prompt: &str,
     tx: &SyncSender<StreamChunk>,
     home: &mut SessionHome,
@@ -917,19 +1103,16 @@ fn run_client_turn(
         failure_recorded,
         runtime_processes,
         prompt_sent,
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        tool_calls,
     } = turn;
-    if !client.supports("sessions") {
-        record_failure(failure_recorded, "session", "sdk_sessions_unsupported");
-        return Err(format!(
-            "the jcode harness does not support sessions; upgrade jcode to {JCODE_MIN_VERSION} or newer with `cruise install jcode`"
-        ));
-    }
-    if !config.tools.is_empty() && !client.supports("session_tools") {
-        record_failure(failure_recorded, "session", "sdk_session_tools_unsupported");
-        return Err(format!(
-            "the jcode harness does not support session tools; upgrade jcode to {JCODE_MIN_VERSION} or newer with `cruise install jcode`"
-        ));
-    }
+    #[cfg(all(test, unix, feature = "microvm-experimental"))]
+    let fixture_client = matches!(mode, LaunchMode::MicroVm(_))
+        .then(tests::microvm_attached_fixture)
+        .flatten();
+    #[cfg(all(test, unix, feature = "microvm-experimental"))]
+    let client = fixture_client.as_ref().unwrap_or(client);
+    check_sdk_capabilities(client, !config.tools.is_empty(), mode, failure_recorded)?;
     let working_dir = config
         .cwd
         .as_deref()
@@ -942,7 +1125,19 @@ fn run_client_turn(
         .or(config.resume_session_id.as_deref());
     let session = match resume_session_id {
         Some(id) => match client.attach_session(id) {
-            Ok(session) => session,
+            Ok(session) => {
+                #[cfg(all(unix, feature = "microvm-experimental"))]
+                if matches!(mode, LaunchMode::MicroVm(_))
+                    && !config.cwd.as_deref().is_some_and(|cwd| {
+                        microvm::working_dir_matches(session.working_dir.as_deref(), cwd)
+                    })
+                {
+                    return Err(
+                        "MicroVM attached jcode session has missing or invalid working_dir".into(),
+                    );
+                }
+                session
+            }
             Err(error)
                 if continuation.is_none()
                     && !home.resume_session_found
@@ -1157,6 +1352,10 @@ fn run_client_turn(
             }
             continue;
         };
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        if matches!(mode, LaunchMode::MicroVm(_)) {
+            tool_calls.observe(&event, permission_disabled_tools(config.permission))?;
+        }
         match event {
             ApiEvent::TokenUsage {
                 input,
@@ -1407,12 +1606,19 @@ struct SessionHome {
     storage_root: PathBuf,
     storage_home: PathBuf,
     expected_home: Option<PathBuf>,
-    sdk_home: PathBuf,
     temporary_alias: Option<PathBuf>,
     stable_alias_root: Option<PathBuf>,
     fresh: bool,
     resume_session_found: bool,
     active_lock: Option<std::fs::File>,
+}
+
+impl SessionHome {
+    fn sdk_home(&self) -> &Path {
+        self.temporary_alias
+            .as_deref()
+            .unwrap_or(&self.storage_home)
+    }
 }
 
 impl Drop for SessionHome {
@@ -1444,32 +1650,21 @@ fn prepare_session_home(
     isolated: bool,
 ) -> std::result::Result<SessionHome, String> {
     let storage_root = source_home.join(SESSION_HOME_DIR);
-    ensure_private_dir(&storage_root).map_err(|error| error.to_string())?;
-    let root_lock = lock_session_root(&storage_root).map_err(|error| error.to_string())?;
-    prune_unclaimed_session_homes_locked(&storage_root, SystemTime::now())
+    let home = claim_session_home(source_home, storage_root, session_key, resume_session_id)
         .map_err(|error| error.to_string())?;
-    let expected_home = resume_session_id.map(|_| storage_root.join(session_key));
-    let existing_home = match (resume_session_id, expected_home.as_ref()) {
-        (Some(id), Some(expected)) => find_session_home(&storage_root, expected, id),
-        _ => None,
-    };
-    let resume_session_found = existing_home.is_some();
-    let storage_home = existing_home.unwrap_or_else(|| {
-        expected_home
-            .clone()
-            .unwrap_or_else(|| storage_root.join(session_key))
-    });
-    let fresh = !storage_home.exists();
-    ensure_private_dir(&storage_home).map_err(|error| error.to_string())?;
-    let active_lock = lock_session_home(&storage_home).map_err(|error| error.to_string())?;
-    drop(root_lock);
+    let SessionHome {
+        source_home,
+        storage_home,
+        fresh,
+        ..
+    } = &home;
     if isolated && !mcp_servers.is_empty() {
         return Err(
             "workflow MCP servers are not supported by the Bubblewrap jcode backend".into(),
         );
     }
     let has_isolation_marker =
-        session_is_bubblewrapped(&storage_home).map_err(|error| error.to_string())?;
+        session_is_bubblewrapped(storage_home).map_err(|error| error.to_string())?;
     if !fresh && has_isolation_marker != isolated {
         return Err("a saved jcode conversation cannot be resumed in a different isolation mode; start a new conversation".into());
     }
@@ -1484,48 +1679,66 @@ fn prepare_session_home(
         // only valid rotation if a previous attempt ended before reclaiming it.
         if !fresh
             && let Err(error) =
-                credential_sync::reclaim_rotated_credentials(&source_home, &storage_home)
+                credential_sync::reclaim_rotated_credentials(source_home, storage_home)
         {
             eprintln!("cruise: warning: could not persist a rotated jcode login: {error}");
         }
-        let linked_credentials = jcode_sdk::inherit_credentials(&source_home, &storage_home)
+        let linked_credentials = jcode_sdk::inherit_credentials(source_home, storage_home)
             .map_err(|error| error.to_string())?;
-        copy_private_model_catalog_caches(&source_home, &storage_home)
+        copy_private_model_catalog_caches(source_home, storage_home)
             .map_err(|error| error.to_string())?;
         let copied_external_credentials =
-            materialize_external_credentials(&storage_home, &linked_credentials)
+            materialize_external_credentials(storage_home, &linked_credentials)
                 .map_err(|error| error.to_string())?;
-        copy_external_auth_trust(&storage_home, &copied_external_credentials)
+        copy_external_auth_trust(storage_home, &copied_external_credentials)
             .map_err(|error| error.to_string())?;
-        write_session_mcp(&source_home, &storage_home, mcp_servers)
+        write_session_mcp(source_home, storage_home, mcp_servers)
             .map_err(|error| error.to_string())?;
     }
 
     #[cfg(unix)]
-    let (sdk_home, temporary_alias, stable_alias_root) = if isolated {
-        (storage_home.clone(), None, None)
-    } else {
+    if !isolated {
         let alias_root = short_home_alias_root();
         ensure_private_alias_root(&alias_root).map_err(|error| error.to_string())?;
         let alias_key = resume_session_id.map_or_else(
             || session_key[..16].to_string(),
-            |id| stable_alias_key(&source_home, id),
+            |id| stable_alias_key(source_home, id),
         );
         let alias = alias_root.join(alias_key);
-        ensure_home_alias(&alias, &storage_home).map_err(|error| error.to_string())?;
-        (alias.clone(), Some(alias), Some(alias_root))
-    };
-    #[cfg(not(unix))]
-    let (sdk_home, temporary_alias, stable_alias_root) = (storage_home.clone(), None, None);
+        ensure_home_alias(&alias, storage_home).map_err(|error| error.to_string())?;
+        let mut home = home;
+        home.temporary_alias = Some(alias);
+        home.stable_alias_root = Some(alias_root);
+        return Ok(home);
+    }
+    Ok(home)
+}
 
+fn claim_session_home(
+    source_home: PathBuf,
+    storage_root: PathBuf,
+    session_key: &str,
+    resume_session_id: Option<&str>,
+) -> std::io::Result<SessionHome> {
+    ensure_private_dir(&storage_root)?;
+    let root_lock = lock_session_root(&storage_root)?;
+    prune_unclaimed_session_homes_locked(&storage_root, SystemTime::now())?;
+    let expected = storage_root.join(session_key);
+    let existing_home =
+        resume_session_id.and_then(|id| find_session_home(&storage_root, &expected, id));
+    let resume_session_found = existing_home.is_some();
+    let storage_home = existing_home.unwrap_or_else(|| expected.clone());
+    let fresh = !storage_home.exists();
+    ensure_private_dir(&storage_home)?;
+    let active_lock = lock_session_home(&storage_home)?;
+    drop(root_lock);
     Ok(SessionHome {
         source_home,
         storage_root,
         storage_home,
-        expected_home,
-        sdk_home,
-        temporary_alias,
-        stable_alias_root,
+        expected_home: resume_session_id.map(|_| expected),
+        temporary_alias: None,
+        stable_alias_root: None,
         fresh,
         resume_session_found,
         active_lock,
@@ -1535,11 +1748,7 @@ fn copy_private_model_catalog_caches(
     source_home: &Path,
     storage_home: &Path,
 ) -> std::io::Result<()> {
-    let source_dir = if std::env::var_os(JCODE_HOME_ENV).is_some() {
-        source_home.join("config/jcode")
-    } else {
-        jcode_sdk::user_app_config_dir()
-    };
+    let source_dir = source_app_config_dir(source_home);
     let destination_dir = storage_home.join("config/jcode");
     ensure_private_dir(&destination_dir)?;
     for name in MODEL_CATALOG_CACHE_FILES {
@@ -1553,6 +1762,14 @@ fn copy_private_model_catalog_caches(
         set_private_file(&destination)?;
     }
     Ok(())
+}
+
+fn source_app_config_dir(source_home: &Path) -> PathBuf {
+    if std::env::var_os(JCODE_HOME_ENV).is_some() {
+        source_home.join("config/jcode")
+    } else {
+        jcode_sdk::user_app_config_dir()
+    }
 }
 
 fn materialize_external_credentials(
@@ -1580,8 +1797,8 @@ fn materialize_external_credential(
     set_private_file(link_path)?;
     let copy = fs::canonicalize(link_path)?;
     Ok(MaterializedExternalCredential {
-        original_canonical_path: original.to_string_lossy().to_ascii_lowercase(),
-        copy_canonical_path: copy.to_string_lossy().to_ascii_lowercase(),
+        original_canonical_path: original,
+        copy_canonical_path: copy,
     })
 }
 
@@ -1644,11 +1861,18 @@ fn copy_external_auth_trust(
             if source_id.trim().is_empty()
                 || !source_path
                     .trim()
-                    .eq_ignore_ascii_case(&credential.original_canonical_path)
+                    .eq_ignore_ascii_case(&credential.original_canonical_path.to_string_lossy())
             {
                 continue;
             }
-            let instance_entry = format!("{}|{}", source_id.trim(), credential.copy_canonical_path);
+            let instance_entry = format!(
+                "{}|{}",
+                source_id.trim(),
+                credential
+                    .copy_canonical_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            );
             if !trusted_instance_paths.iter().any(|entry| {
                 entry
                     .as_str()
@@ -2535,7 +2759,6 @@ mod windows_tests {
             storage_root: home.clone(),
             storage_home: home.clone(),
             expected_home: None,
-            sdk_home: home.clone(),
             temporary_alias: None,
             stable_alias_root: None,
             fresh: true,

@@ -297,6 +297,7 @@ spec_scripts=(
   check_ui_locale_specs.sh
   check_trust_specs.sh
   check_continue_run_specs.sh
+  check_microvm_specs.sh
 )
 for script in "${spec_scripts[@]}"; do
   run_check "spec-$script" bash "scripts/$script"
@@ -401,6 +402,7 @@ if ((run_prompt_eval)); then
 else
   echo 'NOT RUN: paid prompt evaluation (manual workflow; pass --prompt-eval explicitly; provider usage may incur charges).' | tee -a "$RUN/results.log"
 fi
+echo 'NOT RUN: microVM isolation suite (CI runs it in the microvm-isolation job; run scripts/check_microvm_isolation.sh with CRUISE_MICROVM_GUEST_RUNTIME and CRUISE_MICROVM_DOCKER_DRIVER set).' | tee -a "$RUN/results.log"
 
 if [[ $(uname -s) == Linux ]]; then
   echo 'OS matrix note: Linux checks ran on this host; macOS and Windows matrix variants require separate native-host runs.' | tee -a "$RUN/results.log"

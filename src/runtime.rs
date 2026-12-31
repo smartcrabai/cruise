@@ -32,6 +32,33 @@ pub fn entry() {
     ) {
         std::process::exit(crate::backend::devin::bridge::run_acp_tools_stdio());
     }
+    #[cfg(feature = "microvm-experimental")]
+    if matches!(
+        &cli.command,
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::MicrovmIsolation,
+        }))
+    ) {
+        crate::microvm::isolation::reject_launch();
+    }
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    let cli = match cli {
+        cli::Cli {
+            command:
+                Some(cli::Commands::Internal(cli::InternalArgs {
+                    command: cli::InternalCommand::MicrovmBridge(args),
+                })),
+            ..
+        } => std::process::exit(crate::microvm::bridge::run(args)),
+        cli => cli,
+    };
+    #[cfg(all(unix, feature = "microvm-experimental"))]
+    if let Some(cli::Commands::Internal(cli::InternalArgs {
+        command: cli::InternalCommand::MicrovmGuest(args),
+    })) = &cli.command
+    {
+        std::process::exit(crate::microvm::guest::run(args));
+    }
     #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
     if let Some(cli::Commands::Internal(cli::InternalArgs {
         command:
@@ -431,6 +458,14 @@ async fn run(cli: cli::Cli) -> error::Result<()> {
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::AcpTools,
         })) => unreachable!("acp tools server exits before runtime initialization"),
+        #[cfg(feature = "microvm-experimental")]
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::MicrovmIsolation,
+        })) => unreachable!("microVM isolation admission exits before runtime initialization"),
+        #[cfg(all(unix, feature = "microvm-experimental"))]
+        Some(cli::Commands::Internal(cli::InternalArgs {
+            command: cli::InternalCommand::MicrovmBridge(_) | cli::InternalCommand::MicrovmGuest(_),
+        })) => unreachable!("microVM tool boundary exits before runtime initialization"),
         #[cfg(all(target_os = "linux", feature = "jcode-bubblewrap"))]
         Some(cli::Commands::Internal(cli::InternalArgs {
             command: cli::InternalCommand::JcodeRelay { .. },

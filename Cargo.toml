@@ -69,6 +69,12 @@ path = ".agents/skills/verify-cruise/scripts/verify_pty.rs"
 
 [features]
 jcode-bubblewrap = []
+microvm-experimental = [
+  "dep:rcgen",
+  "dep:tokio-rustls",
+  "dep:webpki-root-certs",
+  "tokio/io-std",
+]
 test-utils = []
 
 [dependencies]
@@ -151,7 +157,16 @@ notify-rust = "=4.19.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rcgen = { version = "=0.14.12", default-features = false, optional = true, features = [
+  "aws_lc_rs",
+  "pem",
+] }
+tokio-rustls = { version = "=0.26.6", default-features = false, optional = true, features = [
+  "aws_lc_rs",
+  "tls12",
+] }
 users = "0.11"
+webpki-root-certs = { version = "=1.0.12", optional = true }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = [

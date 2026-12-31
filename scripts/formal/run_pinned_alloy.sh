@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MODEL="$ROOT/${1:?relative Alloy model path required}"
 REPORT_NAME=${2:?report name required}
+CACHE_MODE=${3:-}
 TOOLS="$ROOT/target/formal-tools"
 DOWNLOADS="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/cruise-formal-tools"
 mkdir -p "$TOOLS" "$DOWNLOADS" "$ROOT/target/formal-reports"
@@ -13,6 +14,10 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{
 fetch() {
   local url=$1 dest=$2 digest=$3 part
   if [[ ! -f "$dest" ]] || [[ $(sha256 "$dest") != "$digest" ]]; then
+    if [[ "$CACHE_MODE" == --cache-only ]]; then
+      echo "Missing or invalid pinned cache entry: $dest (provision with scripts/setup_formal.sh)" >&2
+      return 1
+    fi
     part=$(mktemp "$DOWNLOADS/download.XXXXXX")
     if ! curl --fail --location --silent --show-error --retry 3 "$url" -o "$part"; then rm -f "$part"; return 1; fi
     if [[ $(sha256 "$part") != "$digest" ]]; then echo "Checksum mismatch: $url" >&2; rm -f "$part"; return 1; fi

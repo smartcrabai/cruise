@@ -110,6 +110,17 @@ const VERIFIER: &[Site] = &[
 /// Reached only through `launch_client`, which checks first.
 const SANDBOX: &[Site] = &[("src/backend/jcode/linux.rs", "launch", 1)];
 
+/// The experimental microVM tool boundary. The bridge is started by the jcode
+/// that `launch_client` checked, and its guest command comes from its own
+/// arguments, not the repository. The guest agent starts the pinned worker
+/// inside the guest, where no host trust record exists. Before that it runs the
+/// guest system's own tool to add the certificate that the bridge sent.
+const MICROVM: &[Site] = &[
+    ("src/microvm/bridge.rs", "start_guest", 1),
+    ("src/microvm/guest.rs", "extend_trust_store", 1),
+    ("src/microvm/guest.rs", "start_worker", 1),
+];
+
 /// Probes of the installed bubblewrap itself.
 const SANDBOX_PROBE: &[Site] = &[
     ("src/backend/jcode/linux_sandbox.rs", "find_bwrap", 1),
@@ -277,6 +288,7 @@ fn every_process_launch_is_gated_or_listed_as_plumbing() {
         GIT_AND_FORGE,
         VERIFIER,
         SANDBOX,
+        MICROVM,
         SANDBOX_PROBE,
         PROCESS_LIST,
         SELF,
