@@ -55,7 +55,7 @@ pub(super) const QUEUE: usize = 16;
 type ChunkSink<'a> = &'a mut (dyn FnMut(Stream, &str) + Send);
 /// Base64 bytes per `write` call. One frame holds far more, but a smaller chunk
 /// keeps one failure cheap to repeat and bounds memory per call.
-const WRITE_CHUNK: usize = 4 * 1024 * 1024;
+const WRITE_CHUNK: usize = 256 * 1024;
 /// Bytes read back per `dd` call. Below the guest's per-message output cap.
 const READ_CHUNK: u64 = 1024 * 1024;
 /// The worker is given this long to answer a file transfer or housekeeping call.
@@ -846,8 +846,14 @@ impl GuestChannel {
             .await
             .map_err(CruiseError::from)?;
         if outcome.exit_code != 0 || outcome.stdout.trim() != expected_sha {
+            let detail = outcome
+                .stderr
+                .lines()
+                .next()
+                .map(|line| format!(": {line}"))
+                .unwrap_or_default();
             return Err(CruiseError::Other(format!(
-                "microVM guest: the pack did not survive the transfer (exit {})",
+                "microVM guest: the pack did not survive the transfer (exit {}){detail}",
                 outcome.exit_code
             )));
         }
