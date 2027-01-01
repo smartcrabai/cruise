@@ -91,14 +91,36 @@ pub fn run(launch: &GuestLaunch) -> i32 {
     }
 }
 
+/// Names the setup step an error came from; the raw OS error alone does not.
+#[cfg(target_os = "linux")]
+fn at(step: &'static str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::other(format!("{step}: {error}"))
+}
+
 #[cfg(target_os = "linux")]
 fn enter_and_run(launch: &GuestLaunch) -> io::Result<ExitStatus> {
     launch.validate()?;
     let mut guest = guest_command(launch)?;
-    unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID)?;
-    make_mounts_private()?;
-    bring_up_loopback()?;
-    install_loopback_resolver()?;
+    unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID).map_err(at("unshare"))?;
+    make_mounts_private().map_err(at("make mounts private"))?;
+    bring_up_loopback().map_err(at("bring up loopback"))?;
+    // The VM's root filesystem is read-only (measured). The workspace and the
+    // guest's home must take writes, and the platform's own mounts cannot be
+    // relied on, so both are fresh tmpfs here. Nothing is lost: a VM serves one
+    // session and the result is imported before it is destroyed.
+    // The scratch tmpfs comes first: tools need a writable /tmp and the
+    // resolver file lives there. Sticky and world-writable like a real /tmp.
+    mount_tmpfs(std::path::Path::new("/tmp"), 0, 0, 0o1777).map_err(at("mount tmpfs over /tmp"))?;
+    mount_tmpfs(&launch.workdir, launch.guest_uid, launch.guest_gid, 0o0750)
+        .map_err(at("mount tmpfs over the workspace"))?;
+    // The image always has the guest's home; a test harness may not. A missing
+    // path has nothing to shadow, so it is simply not mounted over.
+    let home = std::path::Path::new("/home/cruise");
+    if home.is_dir() {
+        mount_tmpfs(home, launch.guest_uid, launch.guest_gid, 0o0750)
+            .map_err(at("mount tmpfs over home"))?;
+    }
+    install_loopback_resolver().map_err(at("install loopback resolver"))?;
     guest.spawn()?.wait()
 }
 
@@ -165,6 +187,27 @@ fn make_mounts_private() -> io::Result<()> {
             std::ptr::null(),
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),
+        )
+    })
+}
+
+/// A fresh tmpfs owned by the guest user. Mode 0750 keeps the host's root out
+/// only in the original namespace, which never sees this mount at all.
+#[cfg(target_os = "linux")]
+fn mount_tmpfs(path: &std::path::Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    let target =
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+    let options = std::ffi::CString::new(format!("mode={mode:04o},uid={uid},gid={gid}"))
+        .map_err(io::Error::other)?;
+    // SAFETY: every string outlives the call, and the data pointer is the
+    // tmpfs option string the syscall expects.
+    check(unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            target.as_ptr(),
+            c"tmpfs".as_ptr(),
+            0,
+            options.as_ptr().cast(),
         )
     })
 }
@@ -262,18 +305,33 @@ fn check_fd(result: libc::c_int) -> io::Result<OwnedFd> {
 /// namespace only.
 #[cfg(target_os = "linux")]
 fn install_loopback_resolver() -> io::Result<()> {
-    let source = std::env::temp_dir().join(format!("cruise-resolver-{}", std::process::id()));
-    std::fs::write(&source, LOOPBACK_RESOLVER)?;
-    // A missing system file is created empty, so that the bind mount has a target.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(RESOLVER_FILE)?;
+    // The source is a plain file in the scratch tmpfs: a memfd was tried first
+    // and the kernel refused the bind mount with EINVAL, and a read-only root
+    // means the scratch tmpfs is the only writable filesystem in reach.
+    let source =
+        std::path::Path::new("/tmp").join(format!("cruise-resolver-{}", std::process::id()));
+    std::fs::write(&source, LOOPBACK_RESOLVER)
+        .map_err(|error| io::Error::other(format!("write {}: {error}", source.display())))?;
+    // The bind mount needs a target file. Where the file exists, even on a
+    // read-only root, the mount needs no write at all. Where it is missing and
+    // cannot be created, the mount is simply skipped: the resolver then falls
+    // back to the loopback default, which is the blackhole being installed.
+    if std::fs::metadata(RESOLVER_FILE).is_err()
+        && std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(RESOLVER_FILE)
+            .is_err()
+    {
+        let _ = std::fs::remove_file(&source);
+        return Ok(());
+    }
     let mounted = std::ffi::CString::new(RESOLVER_FILE).map_err(io::Error::other)?;
     let from =
         std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
     // SAFETY: both paths are valid C strings that outlive the call.
-    check(unsafe {
+    let result = check(unsafe {
         libc::mount(
             from.as_ptr(),
             mounted.as_ptr(),
@@ -281,6 +339,8 @@ fn install_loopback_resolver() -> io::Result<()> {
             libc::MS_BIND,
             std::ptr::null(),
         )
-    })?;
-    std::fs::remove_file(source)
+    })
+    .map_err(|error| io::Error::other(format!("bind the resolver: {error}")));
+    let _ = std::fs::remove_file(&source);
+    result
 }
