@@ -91,7 +91,12 @@ pub enum FailureReason {
     /// The VM returned by launch did not prove the nonce we sent.
     IdentityMismatch,
     /// The workflow was abandoned before it finished.
-    Interrupted,
+    Interrupted {
+        /// Why the interruption happened. Empty on records written before the
+        /// reason was recorded.
+        #[serde(default)]
+        detail: String,
+    },
     /// The workflow ended, but its results could not be collected.
     CollectFailed { detail: String },
     /// No VM was ever identified, so the launch closed without termination proof.
@@ -240,7 +245,7 @@ impl Ledger {
             LaunchState::Rejected => matches!(self.failure, Some(FailureReason::Rejected { .. })),
             LaunchState::ClosedUnconfirmed => self.failure == Some(FailureReason::Unconfirmed),
             LaunchState::Interrupted => {
-                self.failure == Some(FailureReason::Interrupted) && !self.unconfirmed
+                matches!(self.failure, Some(FailureReason::Interrupted { .. })) && !self.unconfirmed
             }
             LaunchState::Terminated => self.failure.is_none() && !self.unconfirmed,
             LaunchState::Failed => self.failure.is_some() || self.unconfirmed,

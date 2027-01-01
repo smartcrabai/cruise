@@ -516,10 +516,10 @@ async fn a_restart_before_workflow_done_interrupts_and_never_resumes_the_workflo
         "partial results are collected once"
     );
     assert_eq!(harness.world.running_count(IMAGE), 0);
-    assert_eq!(
+    assert!(matches!(
         harness.store.load(&launch_id).must("load").failure,
-        Some(FailureReason::Interrupted)
-    );
+        Some(FailureReason::Interrupted { .. })
+    ));
 }
 
 #[tokio::test]
