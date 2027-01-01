@@ -56,8 +56,9 @@ type ChunkSink<'a> = &'a mut (dyn FnMut(Stream, &str) + Send);
 /// Base64 bytes per `write` call. One frame holds far more, but a smaller chunk
 /// keeps one failure cheap to repeat and bounds memory per call.
 const WRITE_CHUNK: usize = 256 * 1024;
-/// Bytes read back per `dd` call. Below the guest's per-message output cap.
-const READ_CHUNK: u64 = 1024 * 1024;
+/// Bytes read back per `dd` call. The pinned worker cuts a `bash` answer after
+/// 30000 characters, so one read plus the exit marker stays below that.
+const READ_CHUNK: u64 = 24 * 1024;
 /// The worker is given this long to answer a file transfer or housekeeping call.
 const TRANSFER_TIMEOUT_MS: u64 = 120_000;
 /// Time the transport child may take to exit once its input is closed.
@@ -70,9 +71,9 @@ const CONTROL_TIMEOUT_MS: u64 = 30_000;
 /// How often a running command's output and status files are read.
 const DETACHED_POLL: Duration = Duration::from_secs(1);
 /// Output bytes of one stream one poll reads at most. Base64 of both streams
-/// stays far under the worker's per-call output limit, and a busy command
-/// drains over several polls instead of breaking one.
-const POLL_CHUNK: u64 = 256 * 1024;
+/// stays under the 30000 characters the worker keeps of one answer, and a busy
+/// command drains over several polls instead of breaking one.
+const POLL_CHUNK: u64 = 9 * 1024;
 /// Output bytes of one stream the host keeps in total. Beyond it the text is
 /// dropped once noted; the command itself is never truncated.
 const OUTPUT_TOTAL_CAP: usize = 64 * 1024 * 1024;
@@ -260,8 +261,7 @@ impl TunnelInner {
     }
 
     /// One exec-worker call. Chunks go to `on_chunk` as they arrive. The
-    /// answer is the worker's result; only the harness's own marker inside the
-    /// streamed output is interpreted, never the result's text.
+    /// answer is the worker's result: its text and its error.
     pub(super) async fn call(
         self: &Arc<Self>,
         name: &str,
@@ -686,7 +686,6 @@ impl GuestChannel {
                 &format!("mkdir -m 700 {}", shell_quote(&directory)),
                 &HashMap::new(),
                 TRANSFER_TIMEOUT_MS,
-                None,
             )
             .await
             .map_err(CruiseError::from)?;
@@ -717,7 +716,6 @@ impl GuestChannel {
         command: &str,
         env: &HashMap<String, String>,
         timeout_ms: u64,
-        mut on_output: Option<ChunkSink<'_>>,
     ) -> std::result::Result<BashOutcome, GuestError> {
         let marker = format!("CRUISE_RESULT_{}", uuid::Uuid::new_v4().simple());
         let env_prefix = env
@@ -737,23 +735,24 @@ impl GuestChannel {
         );
         let mut stdout = String::new();
         let mut stderr = String::new();
-        let (.., error) = self
+        let (output, error) = self
             .tunnel
             .call(
                 "bash",
                 json!({"command": harness, "timeout": timeout_ms, "run_in_background": false}),
                 timeout_ms,
-                Some(&mut |stream: Stream, data: &str| {
-                    match stream {
-                        Stream::Stdout => stdout.push_str(data),
-                        Stream::Stderr => stderr.push_str(data),
-                    }
-                    if let Some(on_output) = on_output.as_deref_mut() {
-                        on_output(stream, data);
-                    }
+                Some(&mut |stream: Stream, data: &str| match stream {
+                    Stream::Stdout => stdout.push_str(data),
+                    Stream::Stderr => stderr.push_str(data),
                 }),
             )
             .await?;
+        // The pinned worker answers `bash` with the whole output in the result:
+        // stdout, then stderr. Chunks take precedence where a worker streams.
+        let streamed = !stdout.is_empty() || !stderr.is_empty();
+        if !streamed {
+            stdout = output;
+        }
         let marker_line = format!("{marker}=");
         let Some(position) = stdout.rfind(&marker_line) else {
             let detail = error.unwrap_or_else(|| {
@@ -769,10 +768,16 @@ impl GuestChannel {
             });
         };
         let tail = &stdout[position + marker_line.len()..];
-        let code: i32 = tail
+        let (code, rest) = tail.split_once('\n').unwrap_or((tail, ""));
+        let code: i32 = code
             .trim()
             .parse()
             .map_err(|_| GuestError::Transport("a malformed result marker".into()))?;
+        if !streamed {
+            rest.strip_prefix('\n')
+                .unwrap_or(rest)
+                .clone_into(&mut stderr);
+        }
         // The marker is the harness's own output, not the command's. The
         // harness always prints one newline before the marker line, so exactly
         // one trailing newline belongs to the harness.
@@ -813,7 +818,6 @@ impl GuestChannel {
             &format!("mkdir -p {}", shell_quote(&scratch)),
             &HashMap::new(),
             TRANSFER_TIMEOUT_MS,
-            None,
         )
         .await
         .map_err(CruiseError::from)?;
@@ -840,7 +844,7 @@ impl GuestChannel {
             shell_quote(&expected_sha),
         );
         let outcome = self
-            .bash(&assemble, &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
+            .bash(&assemble, &HashMap::new(), TRANSFER_TIMEOUT_MS)
             .await
             .map_err(CruiseError::from)?;
         if outcome.exit_code != 0 {
@@ -862,7 +866,7 @@ impl GuestChannel {
             shell_quote(&format!("{scratch}/pack.bin")),
         );
         let outcome = self
-            .bash(&unpack, &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
+            .bash(&unpack, &HashMap::new(), TRANSFER_TIMEOUT_MS)
             .await
             .map_err(CruiseError::from)?;
         if outcome.exit_code != 0 {
@@ -892,7 +896,7 @@ impl GuestChannel {
             shell_quote(&pack_path),
         );
         let outcome = self
-            .bash(&export, &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
+            .bash(&export, &HashMap::new(), TRANSFER_TIMEOUT_MS)
             .await
             .map_err(CruiseError::from)?;
         if outcome.exit_code != 0 {
@@ -925,7 +929,7 @@ impl GuestChannel {
                 shell_quote(&format!("{pack_path}.b64")),
             );
             let outcome = self
-                .bash(&read, &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
+                .bash(&read, &HashMap::new(), TRANSFER_TIMEOUT_MS)
                 .await
                 .map_err(CruiseError::from)?;
             if outcome.exit_code != 0 {
@@ -963,7 +967,6 @@ impl GuestChannel {
                 ),
                 &HashMap::new(),
                 TRANSFER_TIMEOUT_MS,
-                None,
             )
             .await
             .map_err(|error| CruiseError::Other(format!("microVM guest: {error}")))?;
@@ -983,7 +986,6 @@ impl GuestChannel {
                 "git rev-parse --verify HEAD 2>/dev/null || true",
                 &HashMap::new(),
                 TRANSFER_TIMEOUT_MS,
-                None,
             )
             .await
             .map_err(|error| CruiseError::Other(format!("microVM guest: {error}")))?;
@@ -1006,7 +1008,7 @@ impl GuestChannel {
         env: &HashMap<String, String>,
         timeout_ms: u64,
     ) -> std::result::Result<BashOutcome, GuestError> {
-        self.bash(command, env, timeout_ms, None).await
+        self.bash(command, env, timeout_ms).await
     }
 
     /// Start `command` detached in the guest workspace and return its control
@@ -1053,7 +1055,7 @@ impl GuestChannel {
             wrapper = shell_quote(&wrapper),
         );
         let outcome = self
-            .bash(&starter, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
+            .bash(&starter, &HashMap::new(), CONTROL_TIMEOUT_MS)
             .await?;
         if outcome.exit_code != 0 || !outcome.stdout.lines().any(|line| line == "started") {
             return Err(GuestError::Tool(format!(
@@ -1083,7 +1085,7 @@ impl GuestChannel {
             "pgid=$(cat {quoted_dir}/pgid 2>/dev/null); st=$(cat {quoted_dir}/status 2>/dev/null | tr -d '\\n'); if [ -z \"$st\" ] && {{ [ -z \"$pgid\" ] || [ ! -r /proc/$pgid/stat ] || grep -q ') Z ' /proc/$pgid/stat; }}; then st=$(cat {quoted_dir}/status 2>/dev/null | tr -d '\\n'); [ -n \"$st\" ] || st=LOST; fi; printf 'S%s\\n' \"$st\"; printf 'O'; tail -c +{out_pos} {quoted_dir}/out 2>/dev/null | head -c {POLL_CHUNK} | base64 | tr -d '\\n'; printf '\\nE'; tail -c +{err_pos} {quoted_dir}/err 2>/dev/null | head -c {POLL_CHUNK} | base64 | tr -d '\\n'; printf '\\n'",
         );
         let outcome = self
-            .bash(&poll, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
+            .bash(&poll, &HashMap::new(), CONTROL_TIMEOUT_MS)
             .await?;
         if outcome.exit_code != 0 {
             return Err(GuestError::Tool(
@@ -1143,9 +1145,7 @@ impl GuestChannel {
         let kill = format!(
             "pgid=$(cat {quoted_dir}/pgid 2>/dev/null); if [ -n \"$pgid\" ]; then kill -TERM -\"$pgid\" 2>/dev/null && sleep 2; kill -KILL -\"$pgid\" 2>/dev/null; fi; if [ -d /proc ]; then for proc in /proc/[0-9]*; do if tr '\\0' '\\n' <\"$proc/environ\" 2>/dev/null | grep -qx 'CRUISE_JOB_TOKEN={token}'; then kill -KILL \"${{proc#/proc/}}\" 2>/dev/null; fi; done; fi; rm -rf {quoted_dir}; true"
         );
-        let _ = self
-            .bash(&kill, &HashMap::new(), CONTROL_TIMEOUT_MS, None)
-            .await;
+        let _ = self.bash(&kill, &HashMap::new(), CONTROL_TIMEOUT_MS).await;
     }
 
     /// Run one step command in the guest. There is no per-command ceiling:
@@ -1675,7 +1675,7 @@ impl MicrovmWorkload {
         let channel = GuestChannel::new(tunnel, workdir, home.clone());
         // The session is proven open by a real exchange.
         channel
-            .bash("true", &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
+            .bash("true", &HashMap::new(), TRANSFER_TIMEOUT_MS)
             .await
             .map_err(|error| HookError(format!("the tunnel handshake failed: {error}")))?;
         if let Some(launch_state) = state.as_mut() {
@@ -2027,5 +2027,71 @@ mod tests {
             lines * LINE_LOG_OVERHEAD <= OUTPUT_TOTAL_CAP,
             "forwarded {lines} lines past the logged budget"
         );
+    }
+
+    #[tokio::test]
+    async fn bash_reads_the_marker_from_a_result_that_streamed_no_chunk() {
+        let (host_read, guest_write) = tokio::io::duplex(1 << 16);
+        let (guest_read, host_write) = tokio::io::duplex(1 << 16);
+        let (incoming, mut requests) = mpsc::channel(8);
+        let (replies, outgoing) = mpsc::channel(8);
+        tokio::spawn(read_frames(guest_read, incoming));
+        tokio::spawn(write_frames(guest_write, outgoing));
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = requests.recv().await {
+                if frame.channel != Channel::Tool {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&frame.payload).unwrap_or_default();
+                let marker = request["input"]["command"]
+                    .as_str()
+                    .and_then(|command| {
+                        command
+                            .split("\\n")
+                            .find(|part| part.starts_with("CRUISE_RESULT_"))
+                    })
+                    .and_then(|part| part.split('=').next())
+                    .unwrap_or_default();
+                // The pinned worker's shape: stdout, then stderr, in one result.
+                let reply = json!({
+                    "type": "result",
+                    "id": request["id"],
+                    "output": format!("out\n\n{marker}=3\n\noops\n"),
+                    "title": null,
+                    "metadata": null,
+                    "images": [],
+                    "error": null,
+                });
+                let payload = serde_json::to_vec(&reply).unwrap_or_default();
+                let frame = Frame {
+                    channel: Channel::Tool,
+                    payload,
+                };
+                if replies.send(frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let session = TransportSession {
+            read: Box::new(host_read),
+            write: Box::new(host_write),
+            reaper: Box::new(|| -> BoxFuture<'static, io::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }),
+        };
+        let policy =
+            policy_for(&NetworkConfig::default()).unwrap_or_else(|error| panic!("{error:?}"));
+        let relay = proxy::Relay::new(policy, Upstream::system(), refusal_record())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let tunnel =
+            Tunnel::start(session, Arc::new(relay)).unwrap_or_else(|error| panic!("{error}"));
+        let channel = GuestChannel::new(tunnel, "/workspace".into(), std::env::temp_dir());
+        let outcome = channel
+            .bash("true", &HashMap::new(), CONTROL_TIMEOUT_MS)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(outcome.exit_code, 3);
+        assert_eq!(outcome.stdout, "out\n");
+        assert_eq!(outcome.stderr, "oops\n");
     }
 }
