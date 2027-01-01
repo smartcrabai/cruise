@@ -174,9 +174,25 @@ impl GuestRun {
             ));
         };
         let woke = tokio::select! {
-            outcome = receiver => Some(outcome.map_err(|_| {
-                CruiseError::Other("microVM launch ended before the workflow started".into())
-            })),
+            outcome = receiver => Some(match outcome {
+                Ok(channel) => Ok(channel),
+                Err(_) => {
+                    // The sender lives inside the driver future: its drop means
+                    // the driver is done or dying. The driver's own error is the
+                    // diagnosis, so wait for it rather than blaming the channel.
+                    match tokio::time::timeout(SETTLE_LIMIT, &mut self.driver).await {
+                        Ok(Ok(Ok(finished))) => Err(CruiseError::Other(format!(
+                            "microVM launch settled as {:?} before the workflow started",
+                            finished.settled
+                        ))),
+                        Ok(Ok(Err(error))) => Err(error),
+                        Ok(Err(error)) => Err(CruiseError::Other(format!(
+                            "microVM launch driver failed: {error}"
+                        ))),
+                        Err(_) => Err(CruiseError::Other(UNSETTLED.into())),
+                    }
+                }
+            }),
             joined = &mut self.driver => {
                 let detail = match joined {
                     Ok(Ok(finished)) => format!("microVM launch settled as {:?} before the workflow started", finished.settled),
