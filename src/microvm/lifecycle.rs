@@ -508,7 +508,12 @@ pub async fn drive(env: &Env<'_>, launch: &mut Launch) -> Result<Settled, Ledger
 /// Returns an error if a write fails.
 pub async fn recover(env: &Env<'_>, launch: &mut Launch) -> Result<Settled, LedgerError> {
     if abandons_workflow(launch.ledger().state) {
-        interrupt(env, launch).await?;
+        interrupt(
+            env,
+            launch,
+            "the workflow was abandoned before it finished".into(),
+        )
+        .await?;
     }
     drive(env, launch).await
 }
@@ -545,7 +550,12 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
         (ledger.state, ledger.launch_id.clone(), ledger.cutoff())
     };
     if abandons_workflow(state) && cutoff.is_some_and(|cutoff| now >= cutoff) {
-        return interrupt(env, launch).await;
+        return interrupt(
+            env,
+            launch,
+            "the workflow did not finish before the driver cutoff".into(),
+        )
+        .await;
     }
     match state {
         LaunchState::Intent | LaunchState::Launching => {
@@ -586,31 +596,25 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
                     if proof_due {
                         // An accepted VM that never proves its identity is not
                         // ours to keep running until its cutoff.
-                        interrupt(env, launch).await
+                        interrupt(
+                            env,
+                            launch,
+                            "the VM did not prove its identity in time".into(),
+                        )
+                        .await
                     } else {
                         Ok(Step::Waiting)
                     }
                 }
             }
         }
-        LaunchState::Verified => match bounded(env.workload.deliver_input(&launch_id)).await {
-            Ok(()) => {
-                advance(env, launch, |next| next.state = LaunchState::InputOk)?;
-                Ok(Step::Moved)
-            }
-            Err(_) => interrupt(env, launch).await,
-        },
+        LaunchState::Verified => deliver_input_step(env, launch, &launch_id).await,
         LaunchState::InputOk => start_workload(env, launch).await,
         // A retry after a failed commit can find this without a start.
-        LaunchState::Executing if !launch.started => interrupt(env, launch).await,
-        LaunchState::Executing => match bounded(env.workload.poll(&launch_id)).await {
-            Ok(WorkloadPoll::Running) => Ok(Step::Waiting),
-            Ok(WorkloadPoll::Done) => {
-                advance(env, launch, |next| next.state = LaunchState::WorkflowDone)?;
-                Ok(Step::Moved)
-            }
-            Ok(WorkloadPoll::Failed(_)) | Err(_) => interrupt(env, launch).await,
-        },
+        LaunchState::Executing if !launch.started => {
+            interrupt(env, launch, "the workflow was never started".into()).await
+        }
+        LaunchState::Executing => poll_step(env, launch, &launch_id).await,
         LaunchState::WorkflowDone => workflow_done_step(env, launch).await,
         LaunchState::Collected => {
             advance(env, launch, |next| next.state = LaunchState::Terminating)?;
@@ -628,6 +632,52 @@ pub async fn step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErro
 
 /// The workflow is over: collect its results, unless the run was cancelled
 /// first, and record a failed collection without stopping the wind-down.
+async fn deliver_input_step(
+    env: &Env<'_>,
+    launch: &mut Launch,
+    launch_id: &str,
+) -> Result<Step, LedgerError> {
+    match bounded(env.workload.deliver_input(launch_id)).await {
+        Ok(()) => {
+            advance(env, launch, |next| next.state = LaunchState::InputOk)?;
+            Ok(Step::Moved)
+        }
+        Err(error) => {
+            interrupt(
+                env,
+                launch,
+                format!("the workflow input could not be delivered: {}", error.0),
+            )
+            .await
+        }
+    }
+}
+
+async fn poll_step(
+    env: &Env<'_>,
+    launch: &mut Launch,
+    launch_id: &str,
+) -> Result<Step, LedgerError> {
+    match bounded(env.workload.poll(launch_id)).await {
+        Ok(WorkloadPoll::Running) => Ok(Step::Waiting),
+        Ok(WorkloadPoll::Done) => {
+            advance(env, launch, |next| next.state = LaunchState::WorkflowDone)?;
+            Ok(Step::Moved)
+        }
+        Ok(WorkloadPoll::Failed(reason)) => {
+            interrupt(env, launch, format!("the workflow failed: {reason}")).await
+        }
+        Err(error) => {
+            interrupt(
+                env,
+                launch,
+                format!("the workflow could not be polled: {}", error.0),
+            )
+            .await
+        }
+    }
+}
+
 async fn workflow_done_step(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
     let launch_id = launch.ledger().launch_id.clone();
     // A run cancelled after its workflow ended keeps no results.
@@ -683,14 +733,26 @@ async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, Ledg
                 launch.started = true;
                 Ok(Step::Moved)
             }
-            Err(_) => interrupt(env, launch).await,
+            Err(error) => {
+                interrupt(
+                    env,
+                    launch,
+                    format!("the workflow could not start: {}", error.0),
+                )
+                .await
+            }
         },
         // The Executing record may have reached the disk before the sync
         // failed. Memory then says executing, but start never ran here, so
         // the workflow must not be polled. Wind it down instead.
         Err(error) => {
             if launch.ledger().state == LaunchState::Executing {
-                interrupt(env, launch).await
+                interrupt(
+                    env,
+                    launch,
+                    "the workflow start could not be recorded".into(),
+                )
+                .await
             } else {
                 Err(error)
             }
@@ -707,7 +769,12 @@ async fn start_workload(env: &Env<'_>, launch: &mut Launch) -> Result<Step, Ledg
 /// Returns an error if a write fails.
 pub async fn abandon(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerError> {
     if abandons_workflow(launch.ledger().state) {
-        interrupt(env, launch).await?;
+        interrupt(
+            env,
+            launch,
+            "the workflow was abandoned before it finished".into(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -715,7 +782,11 @@ pub async fn abandon(env: &Env<'_>, launch: &mut Launch) -> Result<(), LedgerErr
 /// Stop the workload and keep its partial results, then move to teardown with
 /// an interruption failure. A VM whose identity was never proven gets no
 /// workload hooks at all: it is not known to be ours.
-async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerError> {
+async fn interrupt(
+    env: &Env<'_>,
+    launch: &mut Launch,
+    detail: String,
+) -> Result<Step, LedgerError> {
     let (launch_id, proven) = {
         let ledger = launch.ledger();
         (ledger.launch_id.clone(), ledger.identity_proven)
@@ -731,7 +802,9 @@ async fn interrupt(env: &Env<'_>, launch: &mut Launch) -> Result<Step, LedgerErr
         }
     }
     advance(env, launch, |next| {
-        next.failure = Some(FailureReason::Interrupted);
+        next.failure = Some(FailureReason::Interrupted {
+            detail: detail.chars().take(500).collect(),
+        });
         next.state = LaunchState::Terminating;
     })?;
     Ok(Step::Moved)
@@ -878,7 +951,7 @@ fn closing_state(ledger: &Ledger) -> LaunchState {
     }
     match ledger.failure {
         None => LaunchState::Terminated,
-        Some(FailureReason::Interrupted) => LaunchState::Interrupted,
+        Some(FailureReason::Interrupted { .. }) => LaunchState::Interrupted,
         Some(_) => LaunchState::Failed,
     }
 }
