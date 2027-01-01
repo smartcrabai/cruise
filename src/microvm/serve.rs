@@ -179,12 +179,12 @@ async fn tunnel(
         .and_then(|offered| offered.split(',').next().map(str::trim))
         .filter(|first| !first.is_empty())
         .map(str::to_owned);
-    if let Some(first) = offered {
-        if let Ok(value) = axum::http::HeaderValue::from_str(&first) {
-            response
-                .headers_mut()
-                .insert(axum::http::header::SEC_WEBSOCKET_PROTOCOL, value);
-        }
+    if let Some(first) = offered
+        && let Ok(value) = axum::http::HeaderValue::from_str(&first)
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::SEC_WEBSOCKET_PROTOCOL, value);
     }
     response
 }
