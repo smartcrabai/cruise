@@ -810,11 +810,7 @@ impl GuestChannel {
         let _guard = self.transfer.lock().await;
         let scratch = self.scratch();
         self.bash(
-            &format!(
-                "rm -rf {} && mkdir -p {}",
-                shell_quote(&scratch),
-                shell_quote(&scratch)
-            ),
+            &format!("mkdir -p {}", shell_quote(&scratch)),
             &HashMap::new(),
             TRANSFER_TIMEOUT_MS,
             None,
@@ -838,14 +834,16 @@ impl GuestChannel {
         }
         let expected_sha = pack::sha256_hex(pack_bytes);
         let assemble = format!(
-            "cd {} && cat pack.b64.part* | base64 -d > pack.bin && sha256sum pack.bin | cut -d' ' -f1 && rm -f pack.b64.part*",
+            "cruise-runtime internal microvm-pack assemble --scratch {} --out {} --sha256 {}",
             shell_quote(&scratch),
+            shell_quote(&format!("{scratch}/pack.bin")),
+            shell_quote(&expected_sha),
         );
         let outcome = self
             .bash(&assemble, &HashMap::new(), TRANSFER_TIMEOUT_MS, None)
             .await
             .map_err(CruiseError::from)?;
-        if outcome.exit_code != 0 || outcome.stdout.trim() != expected_sha {
+        if outcome.exit_code != 0 {
             let detail = outcome
                 .stderr
                 .lines()
@@ -887,10 +885,9 @@ impl GuestChannel {
         let scratch = self.scratch();
         let pack_path = format!("{scratch}/export.pack");
         let export = format!(
-            "cruise-runtime internal microvm-pack export --workspace {} --base-commit {} --out {} && base64 {} | tr -d '\\n' > {}.b64",
+            "cruise-runtime internal microvm-pack export --workspace {} --base-commit {} --out {} --base64-out {}.b64",
             shell_quote(&self.workdir),
             shell_quote(&base.commit),
-            shell_quote(&pack_path),
             shell_quote(&pack_path),
             shell_quote(&pack_path),
         );
