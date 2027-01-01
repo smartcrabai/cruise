@@ -305,20 +305,19 @@ fn install_loopback_resolver() -> io::Result<()> {
     let mut file = std::fs::File::from(fd);
     file.write_all(LOOPBACK_RESOLVER.as_bytes())?;
     let source = format!("/proc/self/fd/{}", file.as_raw_fd());
-    // The bind mount needs a target file, but it is never written: opening it
-    // for writing fails on a read-only root even when it exists. Create it only
-    // where it is missing and the filesystem allows it.
-    if std::fs::metadata(RESOLVER_FILE).is_err() {
-        std::fs::OpenOptions::new()
+    // The bind mount needs a target file. Where the file exists, even on a
+    // read-only root, the mount needs no write at all. Where it is missing and
+    // cannot be created, the mount is simply skipped: the resolver then falls
+    // back to the loopback default, which is the blackhole being installed.
+    if std::fs::metadata(RESOLVER_FILE).is_err()
+        && std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(RESOLVER_FILE)
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "{RESOLVER_FILE} is missing and cannot be created on this filesystem: {error}"
-                ))
-            })?;
+            .is_err()
+    {
+        return Ok(());
     }
     let mounted = std::ffi::CString::new(RESOLVER_FILE).map_err(io::Error::other)?;
     let from = std::ffi::CString::new(source).map_err(io::Error::other)?;
