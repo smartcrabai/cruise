@@ -91,13 +91,16 @@ pub fn run(launch: &GuestLaunch) -> i32 {
     }
 }
 
+/// Names the setup step an error came from; the raw OS error alone does not.
+#[cfg(target_os = "linux")]
+fn at(step: &'static str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::other(format!("{step}: {error}"))
+}
+
 #[cfg(target_os = "linux")]
 fn enter_and_run(launch: &GuestLaunch) -> io::Result<ExitStatus> {
     launch.validate()?;
     let mut guest = guest_command(launch)?;
-    fn at(step: &'static str) -> impl Fn(io::Error) -> io::Error {
-        move |error| io::Error::other(format!("{step}: {error}"))
-    }
     unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID).map_err(at("unshare"))?;
     make_mounts_private().map_err(at("make mounts private"))?;
     bring_up_loopback().map_err(at("bring up loopback"))?;
