@@ -514,7 +514,13 @@ mod platform {
 
     #[cfg(unix)]
     pub(super) fn stop(marker: &OsStr, runtime: &[Identity], known: &[Identity]) -> io::Result<()> {
-        super::unix::stop(runtime, known, &HashSet::new(), || list(marker), signal)
+        super::unix::stop(
+            runtime,
+            known,
+            &std::collections::HashSet::new(),
+            || list(marker),
+            signal,
+        )
     }
 
     #[cfg(unix)]
