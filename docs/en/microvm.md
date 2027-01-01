@@ -1,6 +1,6 @@
 # MicroVM isolation (experimental)
 
-MicroVM isolation is an experimental, unfinished feature behind the `microvm-experimental` build feature. Released builds do not include it, and it cannot run on AWS yet.
+MicroVM isolation is an experimental, unfinished feature behind the `microvm-experimental` build feature. Released builds do not include it. It has been run end to end on AWS in a dedicated test harness; the verification and what is still unverified are at the end of this page.
 
 ## Status
 
@@ -144,13 +144,26 @@ Limits:
 - The agent runs as a non-root user and does not install the proxy CA into the system trust store. Tools that ignore the CA environment variables will reject the proxy's certificates.
 - Arm64 only.
 
-Open items, unverified on AWS. They MUST be checked on AWS before any isolation claim:
+## Verified on AWS
 
-- Whether `RunMicrovm` without a connector defaults to `INTERNET_EGRESS`, and whether `lambda:PassNetworkConnector` is checked on that default. If it defaults to `INTERNET_EGRESS` and the permission is not checked, the run policy does not stop a run that omits the isolated connector. No condition key is assumed.
-- Whether `GetMicrovm`, `TerminateMicrovm` and `CreateMicrovmAuthToken` are authorized on the image ARN or on a VM ARN. The policy uses the image ARN.
-- Whether a run must name `NO_INGRESS`, and whether the build writes to `/aws/lambda-microvms/<image name>`. The run policy grants `HTTP_INGRESS` for the tunnel and keeps `NO_INGRESS` until this is known.
-- Whether the platform delivers the `/run` hook to port 8080 at `/run` with the nonce as its body, as the AWS SDK documents for `run_hook_payload`. The endpoint refuses a different nonce for a VM that already has one.
-- The WebSocket's lifetime, the token's expiry, and whether a session survives them.
-- The connector operator role's trust policy, and the IAM actions as a whole.
+Measured end to end on AWS with the image and the harness above (2027-01-01):
 
-Checks run for this change: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The endpoint and the host relay were run as the real binaries in a privileged Linux container, with a stand-in for the worker, and the guest's isolation checks passed inside the namespaces. The Dockerfile was never built. Nothing was started on AWS.
+- A task's workflow runs inside the VM: its input is delivered as a pack, its output is imported back on the host, and the host worktree stays at the base commit.
+- Direct egress from the workload's commands is blocked for TCP, UDP 53 (both the VPC resolver and otherwise), DNS, IPv6 and instance metadata. Relayed traffic to allowlisted hosts passes; unlisted hosts get HTTP 403, and the refusal is visible on the host.
+- The posture inside the workload's namespaces: uid 10001, every capability set empty, `no_new_privs`, the seccomp filter installed, loopback-only networking, and vsock not openable.
+- An overrun launch is interrupted at the driver's cutoff, and VMs are terminated afterwards. AWS itself enforces the maximum lifetime: a platform-launched VM ends with the reason "MicroVM exceeded maximum lifetime." A VM that is never connected suspends after the documented 900 seconds of idleness and is terminated about 60 seconds later.
+- A daemon killed with SIGKILL leaves its VM running, and the restarted daemon's reconciler terminates the orphan. Interrupting the client terminates the VM promptly.
+- The one-minute auth token is enforced, but with slack: measured probes saw HTTP 200 at 61 seconds and HTTP 403 at 181 seconds after minting. The AWS documentation names no grace period. Plan for expiry plus a few minutes, not expiry, as the lifetime of a leaked token. The token is scoped to one VM's endpoint and ports, it exists only on the host, and it dies with the VM.
+
+## Not verified on AWS
+
+These remain unchecked. Do not claim them:
+
+- Anything in the VM's root namespace. The platform offers no shell access, so the endpoint process, its memory protection and the PID-1 kill ordering are unobserved there. The posture checks above ran inside the workload's namespaces only.
+- Whether a session's WebSocket survives the token's expiry. It is structurally unobservable: cruise mints tokens that outlive every session.
+- Where VM output goes when no logging is configured.
+- The IAM details: whether `RunMicrovm` without a connector defaults to `INTERNET_EGRESS` and whether `lambda:PassNetworkConnector` is checked on that default; whether `GetMicrovm`, `TerminateMicrovm` and `CreateMicrovmAuthToken` are authorized on the image ARN or on a VM ARN (the policy uses the image ARN); whether a run must name `NO_INGRESS`; the connector operator role's trust policy. The test harness ran with broader operator policies, so the module's exact policies are untested.
+- Whether a token minted for a different VM or port is rejected. No-token and wrong-shape requests are refused; a foreign valid token was never tried.
+- Manual operator review of the deployment before any production use.
+
+Earlier checks: `terraform fmt`, `validate` and `test` against a mocked provider, with no AWS credentials. The endpoint and the host relay were run as the real binaries in a privileged Linux container, with a stand-in for the worker, and the guest's isolation checks passed inside the namespaces.

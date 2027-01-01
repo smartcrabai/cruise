@@ -1,12 +1,12 @@
 # MicroVM 隔離 (experimental)
 
-MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成機能です。release した build には含まれず、AWS ではまだ動きません。
+MicroVM 隔離は `microvm-experimental` build feature の実験的な未完成機能です。release した build には含まれません。専用の試験環境で AWS 上を端から端まで動かした実績があります。検証済みの内容と未検証の内容はこのページの終わりにあります。
 
 ## 状態
 
 `runner: microvm` は session の prompt step と command step を MicroVM 内で実行します。run ごとに launch を 1 つ起動し、driver が決着させ、結果は `refs/microvm/<session>/<launch>` として取り込まれます (launch ごとに 1 つの reference。re-run が前回の attempt と衝突しません)。pull request を作る run は、取り込んだ結果を公開します。host の worktree は最後まで base commit のままです。host に依存する step は run の開始前に[拒否されます](#拒否される-run)。
 
-この経路は、AWS と VM の代役を使って test しています。AWS 上ではまだ動かしていません。
+この経路は、AWS と VM の代役を使った test に加えて、AWS 上でも端から端まで検証しています。
 
 ## 設定
 
@@ -144,11 +144,26 @@ host 側は `cruise internal microvm-connect --config <file>` です。endpoint 
 - agent は非 root で動くため、proxy の CA を system trust store に入れません。CA の環境変数を無視する tool は proxy の証明書を拒否します。
 - arm64 のみです。
 
-AWS 上で未検証の未決事項。isolation を主張する前に AWS で必ず確認してください:
+## AWS で検証済み
 
-- connector を指定しない `RunMicrovm` が `INTERNET_EGRESS` を既定にするか、その既定に対して `lambda:PassNetworkConnector` が検査されるか。既定が `INTERNET_EGRESS` で権限が検査されない場合、run policy は隔離 connector を省いた起動を止めません。条件キーは仮定していません。
-- `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` が image ARN と VM ARN のどちらで認可されるか。policy は image ARN を使っています。
-- run で `NO_INGRESS` の指定が必要か、build が `/aws/lambda-microvms/<image 名>` に書くか。
-- connector operator role の trust policy と IAM action 全体。
+上記の image と試験環境で AWS 上を端から端まで実測しました (2027-01-01)。
 
-この変更で行った検査: mock provider に対する `terraform fmt`、`validate`、`test` です (AWS 認証情報なし)。Dockerfile は一度も build していません。AWS へは何も適用していません。
+- task の workflow が VM 内で動きます。入力は pack で届き、結果は host に取り込まれ、host の worktree は最後まで base commit のままです。
+- workload のコマンドからの直接の egress は、TCP、UDP 53 (VPC resolver 含む)、DNS、IPv6、instance metadata のすべてで塞がれています。許可 host への relay は通り、未許可の host は HTTP 403 になり、拒否は host 側にも見えます。
+- workload の namespace 内の姿勢: uid 10001、capability はすべて空、`no_new_privs`、seccomp filter あり、network は loopback のみ、vsock は開けません。
+- 上限を超えた launch は driver の打ち切りで interrupted になり、その後 VM は終了します。AWS 自身も最大寿命を強制します。platform が起動した VM は "MicroVM exceeded maximum lifetime." で終わります。接続されない VM は仕様どおり 900 秒の idle で suspend し、約 60 秒後に終了します。
+- SIGKILL で殺した daemon は VM を残し、再起動した daemon の reconciler が孤児を終了します。client を中断すると VM はすぐ終了します。
+- 1 分の auth token は効きますが、余裕があります。実測では mint の 61 秒後は HTTP 200、181 秒後は HTTP 403 でした。AWS の公式資料に猶予の記載はありません。漏れた token の寿命は、期限ではなく期限に数分を足したものとして扱ってください。token は 1 つの VM の endpoint と port に限られ、host にだけ存在し、VM とともに消えます。
+
+## AWS で未検証
+
+次は確かめていません。主張しないでください。
+
+- VM の root namespace の中。platform には shell 経路がないため、endpoint の process、そのメモリ保護、PID 1 の kill の順序は観測していません。上の姿勢の検査は workload の namespace の内側だけです。
+- session の WebSocket が token の失効を越えて生きるか。構造上観測できません。cruise は session より長い token を発行するためです。
+- logging を設定しないとき VM の出力がどこへ行くか。
+- IAM の細部。connector を指定しない `RunMicrovm` が `INTERNET_EGRESS` を既定にするかと `lambda:PassNetworkConnector` の検査、`GetMicrovm`・`TerminateMicrovm`・`CreateMicrovmAuthToken` が image ARN と VM ARN のどちらで認可されるか (policy は image ARN)、`NO_INGRESS` の指定の要否、connector operator role の trust policy。試験環境はより広い operator policy で動かしたため、module の policy そのものは未検証です。
+- 別の VM や port 用に発行された token が拒否されるか。token なしと不正な形は拒否されますが、正しい他の token は試していません。
+- 本番利用の前の、operator による人手の点検。
+
+以前の検査: mock provider に対する `terraform fmt`、`validate`、`test` (AWS 認証情報なし)。endpoint と host relay は実際の binary を特権 Linux コンテナで動かし、worker の代役を使って、guest の隔離検査が namespace の内側で通ることを確かめました。
