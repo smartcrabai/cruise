@@ -1,6 +1,6 @@
 # MicroVM 隔离 (experimental)
 
-MicroVM 隔离是 `microvm-experimental` 构建 feature 下的实验性未完成功能。发布版本不包含它，也还不能在 AWS 上运行。
+MicroVM 隔离是 `microvm-experimental` 构建 feature 下的实验性未完成功能。发布版本不包含它。已在专用测试环境中于 AWS 上端到端运行过；已验证与未验证的内容见本页末尾。
 
 ## 网络规则
 
@@ -63,13 +63,26 @@ host 端是 `cruise internal microvm-connect --config <file>`。它以 `X-aws-pr
 - agent 以非 root 运行，因此不会把 proxy 的 CA 安装到系统 trust store。忽略 CA 环境变量的 tool 会拒绝 proxy 的证书。
 - 仅支持 arm64。
 
-在 AWS 上未验证的未决事项。在声称隔离之前，必须先在 AWS 上确认：
+## 已在 AWS 上验证
 
-- 不指定 connector 的 `RunMicrovm` 是否默认使用 `INTERNET_EGRESS`，以及该默认值是否会检查 `lambda:PassNetworkConnector`。如果默认使用 `INTERNET_EGRESS` 且不检查该权限，run policy 无法阻止省略隔离 connector 的运行。本文未假设任何条件键。
-- `GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` 是按 image ARN 还是按 VM ARN 授权。policy 使用的是 image ARN。
-- 运行时是否必须指定 `NO_INGRESS`，以及构建是否写入 `/aws/lambda-microvms/<镜像名>`。
-- connector operator role 的 trust policy，以及整体 IAM action。
+使用上述镜像和测试环境在 AWS 上端到端实测（2027-01-01）：
 
-尚不可用：`cruise microvm build-image` 与 `cruise microvm doctor` 命令，以及在 MicroVM 中运行 task。在它们存在之前，本节的步骤不会启动任何 task。
+- task 的 workflow 在 VM 内运行：输入以 pack 送达，结果被取回 host，host 的 worktree 始终停留在 base commit。
+- workload 命令的直接 egress 在 TCP、UDP 53（含 VPC resolver）、DNS、IPv6、instance metadata 上全部被阻断。指向许可 host 的 relay 流量可通过；未许可的 host 返回 HTTP 403，且拒绝在 host 侧可见。
+- workload namespace 内的姿态：uid 10001、所有 capability 为空、`no_new_privs`、已安装 seccomp 过滤器、仅 loopback 网络、vsock 不可打开。
+- 超时的 launch 在 driver 截断处被 interrupted，随后 VM 被终止。AWS 自身也强制执行最大寿命：平台启动的 VM 以 “MicroVM exceeded maximum lifetime.” 结束。从未连接的 VM 按文档在 900 秒空闲后 suspend，约 60 秒后终止。
+- 被 SIGKILL 杀死的 daemon 会留下 VM，重启后的 daemon 的 reconciler 会终止这些孤儿。中断 client 会使 VM 立即终止。
+- 1 分钟的 auth token 生效但存在宽限：实测 mint 后 61 秒为 HTTP 200，181 秒为 HTTP 403。AWS 官方文档未提及宽限期。泄露 token 的寿命应按“过期再加数分钟”而非过期本身估计。token 仅限单个 VM 的 endpoint 与 port，只存在于 host，并随 VM 消失。
 
-本次变更已完成的检查：在无 AWS 凭据、使用 mock provider 的情况下运行 `terraform fmt`、`validate`、`test`。Dockerfile 从未构建。未向 AWS 应用任何内容。
+## 未在 AWS 上验证
+
+以下内容未经确认，请勿声称：
+
+- VM 的 root namespace 内部。平台不提供 shell 访问，因此 endpoint 进程、其内存保护和 PID 1 的 kill 顺序均未观测。上述姿态检查仅在 workload 的 namespace 内进行。
+- session 的 WebSocket 能否跨越 token 过期而存活。这在结构上无法观测：cruise 签发的 token 始终比 session 更长。
+- 未配置 logging 时 VM 输出的去向。
+- IAM 细节：不指定 connector 的 `RunMicrovm` 是否默认 `INTERNET_EGRESS` 及是否检查 `lambda:PassNetworkConnector`；`GetMicrovm`、`TerminateMicrovm`、`CreateMicrovmAuthToken` 按 image ARN 还是 VM ARN 授权（policy 使用 image ARN）；运行是否必须指定 `NO_INGRESS`；connector operator role 的 trust policy。测试环境使用了更宽松的 operator policy，因此 module 的 policy 本身未经验证。
+- 为其他 VM 或 port 签发的 token 是否被拒绝。无 token 和格式错误的请求会被拒绝，但从未尝试过合法的他者 token。
+- 生产使用前由 operator 进行的人工检查。
+
+此前的检查：在无 AWS 凭据、使用 mock provider 的情况下运行 `terraform fmt`、`validate`、`test`。endpoint 与 host relay 以真实二进制在特权 Linux 容器中运行，并使用 worker 替身验证了 guest 隔离检查在 namespace 内通过。
