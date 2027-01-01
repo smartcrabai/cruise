@@ -62,7 +62,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 cruise \
     && useradd --system --uid 10001 --gid cruise --home-dir /home/cruise --shell /bin/bash cruise \
-    && install -d -o cruise -g cruise -m 0750 /home/cruise /home/cruise/.local/state/jcode /workspace
+    && install -d -o cruise -g cruise -m 0750 /home/cruise /home/cruise/.local/state/jcode /workspace \
+    && install -m 0644 /dev/null /etc/resolv.conf
 COPY --from=build /usr/local/bin/cruise-runtime /usr/local/bin/cruise-runtime
 COPY --from=jcode /opt/jcode/jcode /opt/jcode/jcode
 # jcode state lives outside the task workspace, so it never lands in the repo.

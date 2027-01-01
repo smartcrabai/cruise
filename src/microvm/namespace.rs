@@ -99,6 +99,17 @@ fn enter_and_run(launch: &GuestLaunch) -> io::Result<ExitStatus> {
     make_mounts_private()?;
     bring_up_loopback()?;
     install_loopback_resolver()?;
+    // The VM's root filesystem is read-only (measured). The workspace and the
+    // guest's home must take writes, and the platform's own mounts cannot be
+    // relied on, so both are fresh tmpfs here. Nothing is lost: a VM serves one
+    // session and the result is imported before it is destroyed.
+    mount_tmpfs(&launch.workdir, launch.guest_uid, launch.guest_gid)?;
+    // The image always has the guest's home; a test harness may not. A missing
+    // path has nothing to shadow, so it is simply not mounted over.
+    let home = std::path::Path::new("/home/cruise");
+    if home.is_dir() {
+        mount_tmpfs(home, launch.guest_uid, launch.guest_gid)?;
+    }
     guest.spawn()?.wait()
 }
 
@@ -165,6 +176,27 @@ fn make_mounts_private() -> io::Result<()> {
             std::ptr::null(),
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),
+        )
+    })
+}
+
+/// A fresh tmpfs owned by the guest user. Mode 0750 keeps the host's root out
+/// only in the original namespace, which never sees this mount at all.
+#[cfg(target_os = "linux")]
+fn mount_tmpfs(path: &std::path::Path, uid: u32, gid: u32) -> io::Result<()> {
+    let target =
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+    let options = std::ffi::CString::new(format!("mode=0750,uid={uid},gid={gid}"))
+        .map_err(io::Error::other)?;
+    // SAFETY: every string outlives the call, and the data pointer is the
+    // tmpfs option string the syscall expects.
+    check(unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            target.as_ptr(),
+            c"tmpfs".as_ptr(),
+            0,
+            options.as_ptr().cast(),
         )
     })
 }
@@ -262,17 +294,36 @@ fn check_fd(result: libc::c_int) -> io::Result<OwnedFd> {
 /// namespace only.
 #[cfg(target_os = "linux")]
 fn install_loopback_resolver() -> io::Result<()> {
-    let source = std::env::temp_dir().join(format!("cruise-resolver-{}", std::process::id()));
-    std::fs::write(&source, LOOPBACK_RESOLVER)?;
-    // A missing system file is created empty, so that the bind mount has a target.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(RESOLVER_FILE)?;
+    // The source is a memfd, not a temp file: the VM's root filesystem is
+    // read-only, and even /tmp cannot be assumed writable. Measured on real AWS
+    // as `guest could not start: Read-only file system`.
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the name is a static C string and flags are zero. A success
+    // returns a new descriptor that nothing else owns.
+    let fd = check_fd(unsafe { libc::memfd_create(c"cruise-resolver".as_ptr(), 0) })?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(LOOPBACK_RESOLVER.as_bytes())?;
+    let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+    // The bind mount needs a target file, but it is never written: opening it
+    // for writing fails on a read-only root even when it exists. Create it only
+    // where it is missing and the filesystem allows it.
+    if std::fs::metadata(RESOLVER_FILE).is_err() {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(RESOLVER_FILE)
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "{RESOLVER_FILE} is missing and cannot be created on this filesystem: {error}"
+                ))
+            })?;
+    }
     let mounted = std::ffi::CString::new(RESOLVER_FILE).map_err(io::Error::other)?;
-    let from =
-        std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
-    // SAFETY: both paths are valid C strings that outlive the call.
+    let from = std::ffi::CString::new(source).map_err(io::Error::other)?;
+    // SAFETY: both paths are valid C strings that outlive the call. The file
+    // outlives it too: it is closed only when the function returns.
     check(unsafe {
         libc::mount(
             from.as_ptr(),
@@ -281,6 +332,5 @@ fn install_loopback_resolver() -> io::Result<()> {
             libc::MS_BIND,
             std::ptr::null(),
         )
-    })?;
-    std::fs::remove_file(source)
+    })
 }
