@@ -240,8 +240,18 @@ where
                 stdout.flush().await?;
             }
             Message::Close(Some(frame)) if frame.code == CloseCode::Normal => return Ok(()),
-            Message::Close(_) => {
-                return Err(io::Error::other("the VM ended the session with an error"));
+            Message::Close(frame) => {
+                // The endpoint puts the guest's own error in the reason. It is the
+                // only diagnosis channel, so it must reach the user.
+                let detail = frame
+                    .and_then(|frame| {
+                        let reason = frame.reason.to_string();
+                        (!reason.is_empty()).then_some(reason)
+                    })
+                    .unwrap_or_else(|| "no reason given".to_owned());
+                return Err(io::Error::other(format!(
+                    "the VM ended the session with an error: {detail}"
+                )));
             }
             Message::Text(_) => {
                 return Err(io::Error::other("the VM sent a text message"));
