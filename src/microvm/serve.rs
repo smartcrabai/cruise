@@ -156,15 +156,37 @@ fn accept_run_hook(slot: &Mutex<Option<String>>, body: &[u8]) -> StatusCode {
     }
 }
 
-async fn tunnel(State(state): State<Arc<Endpoint>>, upgrade: WebSocketUpgrade) -> Response {
+async fn tunnel(
+    State(state): State<Arc<Endpoint>>,
+    headers: axum::http::HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     if state.session_started.swap(true, Ordering::AcqRel) {
         return StatusCode::CONFLICT.into_response();
     }
-    upgrade.on_upgrade(move |socket| async move {
+    let mut response = upgrade.on_upgrade(move |socket| async move {
         if let Err(error) = session(socket, &state.launch).await {
             eprintln!("cruise: microVM session failed: {error}");
         }
-    })
+    });
+    // Strict clients (tungstenite among them) reject a handshake that answers
+    // offered subprotocols with silence. Echoing the first offer is correct
+    // either way: the ingress proxy consumes its own subprotocols before they
+    // reach here, so in production nothing is ever echoed.
+    let offered = headers
+        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|offered| offered.split(',').next().map(str::trim))
+        .filter(|first| !first.is_empty())
+        .map(str::to_owned);
+    if let Some(first) = offered {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&first) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::SEC_WEBSOCKET_PROTOCOL, value);
+        }
+    }
+    response
 }
 
 /// Runs the guest agent for one session and relays its stdio over the socket.
